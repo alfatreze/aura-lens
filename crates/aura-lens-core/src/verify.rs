@@ -55,21 +55,60 @@ fn is_hex_len(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Validates a migration plan identifier (1..=64 ASCII chars from `[a-zA-Z0-9_-]`).
+pub fn validate_plan_id(id: &str) -> Result<(), CoreError> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(CoreError::new(
+            ErrorCode::InvalidPathReference,
+            format!("Invalid plan_id '{id}': expected 1..=64 ASCII chars from [a-zA-Z0-9_-]."),
+        ));
+    }
+    Ok(())
+}
+
+fn is_official_home_menu_extdata_id(id: &str) -> bool {
+    matches!(
+        id.to_ascii_lowercase().as_str(),
+        "00000082" | "0000008f" | "00000098" | "000000a1" | "000000a9" | "000000b1"
+    )
+}
+
 /// Validates that `rel` is safe to delete on a 3DS SD card.
 ///
 /// Critical safety invariant:
 /// - Never allows deleting `Nintendo 3DS`, any ID0/ID1 folder, or anything inside `Nintendo 3DS/`
-///   EXCEPT the exact HOME Menu extdata leaf:
+///   EXCEPT the exact official HOME Menu region extdata leaf:
 ///   `Nintendo 3DS/<32-hex-id0>/<32-hex-id1>/extdata/00000000/<8-hex-region>`
+///   where `<8-hex-region>` is one of the 6 official HOME Menu extdata IDs.
 /// - Never allows deleting protected modern directories/files (`luma`, `gm9`, `boot.firm`,
-///   `boot.3dsx`, `boot9strap`, `DCIM`).
+///   `boot.3dsx`, `boot9strap`, `DCIM`, `Games`, `roms`), save/profile roots, or `.sav` files.
 pub fn validate_safe_delete_path(rel: &str) -> Result<(), CoreError> {
+    if rel != rel.trim() {
+        return Err(CoreError::new(
+            ErrorCode::InvalidPathReference,
+            format!("Delete path cannot have leading or trailing whitespace: '{rel}'"),
+        ));
+    }
     validate_rel_path(rel)?;
     let segments: Vec<&str> = rel.split('/').collect();
-    let first_lower = segments[0].to_ascii_lowercase();
+    let segments_lower: Vec<String> = segments.iter().map(|s| s.to_ascii_lowercase()).collect();
+    let first_lower = segments_lower[0].as_str();
+    let full_lower = segments_lower.join("/");
+
+    if full_lower.ends_with(".sav") {
+        return Err(CoreError::new(
+            ErrorCode::UnsafeDeletion,
+            format!("Refusing to delete save file: {rel}"),
+        ));
+    }
 
     if matches!(
-        first_lower.as_str(),
+        first_lower,
         "dcim" | "luma" | "gm9" | "boot9strap" | "boot.firm" | "boot.3dsx" | "games" | "roms"
     ) {
         return Err(CoreError::new(
@@ -85,7 +124,41 @@ pub fn validate_safe_delete_path(rel: &str) -> Result<(), CoreError> {
         ));
     }
 
-    let full_lower = rel.to_ascii_lowercase();
+    if matches!(full_lower.as_str(), "_aura" | "_pico") {
+        return Err(CoreError::new(
+            ErrorCode::UnsafeDeletion,
+            format!("Refusing to delete protected system root: {rel}"),
+        ));
+    }
+
+    const PROTECTED_SAVE_PROFILE_PREFIXES: &[&str] = &[
+        "_aura/p",
+        "_aura/saves",
+        "_aura/quarantine",
+        "_aura/state",
+        "_aura/profiles",
+        "_pico/saves",
+        "saves",
+        "checkpoint",
+    ];
+    for prefix in PROTECTED_SAVE_PROFILE_PREFIXES {
+        if full_lower == *prefix || full_lower.starts_with(&format!("{prefix}/")) {
+            return Err(CoreError::new(
+                ErrorCode::UnsafeDeletion,
+                format!("Refusing to delete protected save/profile path: {rel}"),
+            ));
+        }
+    }
+    if segments_lower
+        .iter()
+        .any(|seg| matches!(seg.as_str(), "saves" | "checkpoint"))
+    {
+        return Err(CoreError::new(
+            ErrorCode::UnsafeDeletion,
+            format!("Refusing to delete save/checkpoint path: {rel}"),
+        ));
+    }
+
     if matches!(
         full_lower.as_str(),
         "_pico/biosnds7.rom" | "_pico/usrcheat.dat"
@@ -102,12 +175,12 @@ pub fn validate_safe_delete_path(rel: &str) -> Result<(), CoreError> {
             && is_hex_len(segments[2], 32)
             && segments[3].eq_ignore_ascii_case("extdata")
             && segments[4] == "00000000"
-            && is_hex_len(segments[5], 8);
+            && is_official_home_menu_extdata_id(segments[5]);
         if !valid_menuhax_extdata {
             return Err(CoreError::new(
                 ErrorCode::UnsafeDeletion,
                 format!(
-                    "Refusing to delete inside 'Nintendo 3DS/' unless it is a specific region HOME Menu extdata folder: {rel}"
+                    "Refusing to delete inside 'Nintendo 3DS/' unless it is a specific official region HOME Menu extdata folder: {rel}"
                 ),
             ));
         }
@@ -134,5 +207,54 @@ mod tests {
         assert!(validate_safe_delete_path("TTMenu").is_ok());
         assert!(validate_safe_delete_path("_nds/akmenunext").is_ok());
         assert!(validate_safe_delete_path("_pico/themes").is_ok());
+    }
+
+    #[test]
+    fn protects_saves_profiles_extdata_and_validates_plan_id() {
+        assert!(validate_plan_id("phase1_install-b9s_01").is_ok());
+        assert!(validate_plan_id("").is_err());
+        assert!(validate_plan_id("../evil").is_err());
+        assert!(validate_plan_id(&"a".repeat(65)).is_err());
+        assert!(validate_plan_id("plan with spaces").is_err());
+
+        for protected in [
+            "_aura",
+            "_pico",
+            "_aura/p",
+            "_aura/p/owner001",
+            "_aura/saves",
+            "_aura/saves/slot1",
+            "_aura/quarantine",
+            "_aura/state",
+            "_aura/profiles",
+            "_aura/profiles/profiles.json",
+            "_pico/saves",
+            "_pico/saves/Mario.sav",
+            "saves",
+            "saves/Mario",
+            "checkpoint",
+            "3ds/Checkpoint",
+            "3ds/Checkpoint/saves/Zelda",
+            "misc/saves/data",
+            "Pokemon.sav",
+            "_nds/Mario.SAV",
+        ] {
+            assert!(
+                validate_safe_delete_path(protected).is_err(),
+                "expected {protected} to be protected"
+            );
+        }
+
+        let id0 = "a9def58231467d96fef0909d6ea9986d";
+        let id1 = "0123456789abcdef0123456789abcdef";
+        for ok_ext in [
+            "00000082", "0000008f", "00000098", "000000A1", "000000a9", "000000B1",
+        ] {
+            let p = format!("Nintendo 3DS/{id0}/{id1}/extdata/00000000/{ok_ext}");
+            assert!(validate_safe_delete_path(&p).is_ok(), "expected {p} allowed");
+        }
+        // Non-HOME-Menu extdata ID must be rejected
+        let game_ext = format!("Nintendo 3DS/{id0}/{id1}/extdata/00000000/000014d1");
+        assert!(validate_safe_delete_path(&game_ext).is_err());
     }
 }

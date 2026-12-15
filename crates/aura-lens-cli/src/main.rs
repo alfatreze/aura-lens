@@ -581,6 +581,7 @@ fn main() {
                 front_source: front,
                 spine_source: flag_val("--spine"),
                 back_source: flag_val("--back"),
+                target_filter: None,
             };
             let rt = tokio::runtime::Runtime::new().unwrap_or_else(|e| {
                 eprintln!("Failed starting async runtime: {e}");

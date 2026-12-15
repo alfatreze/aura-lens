@@ -475,6 +475,7 @@ export interface EffectPackValidation {
   sprite_path: string | null;
   sprite_dims: [number, number] | null;
   layer_count: number;
+  sprite_paths?: string[];
 }
 
 export interface PushReport {
@@ -567,6 +568,8 @@ export interface SaveExportReport {
   export_dir: string;
   file_count: number;
   total_bytes: number;
+  excluded_entries?: string[];
+  provenance_path?: string;
 }
 
 export interface ArtCompileRequest {
@@ -574,6 +577,16 @@ export interface ArtCompileRequest {
   front_source: string;
   spine_source: string | null;
   back_source: string | null;
+  target_filter?: string[] | null;
+}
+
+export type ArtTargetStatus = 'ok' | 'failed' | 'skipped';
+
+export interface ArtTargetResult {
+  target_id: string;
+  rel_path: string;
+  status: ArtTargetStatus;
+  error: string | null;
 }
 
 export interface ArtCompileReport {
@@ -584,6 +597,8 @@ export interface ArtCompileReport {
   has_spine: boolean;
   has_back: boolean;
   dominant_accent_rgb: [number, number, number];
+  overall_status?: string;
+  targets?: ArtTargetResult[];
 }
 
 export interface RosalinaScreenshotPair {

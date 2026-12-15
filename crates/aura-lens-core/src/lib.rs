@@ -38,19 +38,26 @@ pub use plan::{
     ResolvedArtifact, build_migration_plan, soundhax_filename,
 };
 pub use profiles::{
-    AURA_DEFAULT_QUICK_RETURN, ACTIVE_SAVE_OWNER_REL, ActiveSaveOwnerRecord, LAUNCH_STATE_REL,
-    MAX_AVATAR_ID, MAX_CANON_ROM_PATH_BYTES, MAX_PROFILES, PENDING_QUARANTINE_RECONCILE_REL,
-    PROFILE_QUARANTINE_REL, PROFILE_SWAP_JOURNAL_REL, PROFILES_MANIFEST_REL, PROFILES_ROOT_REL,
-    PROFILES_SCHEMA_VERSION, PendingQuarantineReconcileDoc, PendingQuarantineReconcileEntry,
-    PendingSwapJournal, ProfileInventoryItem, ProfilesInventory, ProfilesManifest,
-    QuarantinedSaveEntry, SaveSnapshotManifest, SaveTreeEntry, UserProfile, canonicalize_rom_path,
-    clamp_user_profile, collect_3ds_save_tree, compute_3ds_save_tree_sha256, crc8_path,
+    ACTIVE_SAVE_OWNER_REL, AURA_DEFAULT_QUICK_RETURN, AURA_KEY_SDK_SOFT_RESET,
+    AURA_KEY_SLIPPERSTREE_RTS_A, AURA_KEY_SLIPPERSTREE_RTS_B, ActiveSaveOwnerRecord,
+    FAVORITES_SCHEMA_VERSION, LAUNCH_STATE_REL, MAX_APPLIED_PLAYTIME_SESSIONS, MAX_AVATAR_ID,
+    MAX_CANON_ROM_PATH_BYTES, MAX_PROFILES, PENDING_QUARANTINE_RECONCILE_REL,
+    PLAYTIME_SCHEMA_VERSION, PROFILES_MANIFEST_REL, PROFILES_ROOT_REL, PROFILES_SCHEMA_VERSION,
+    PROFILE_QUARANTINE_REL, PROFILE_SWAP_JOURNAL_REL, PendingQuarantineReconcileDoc,
+    PendingQuarantineReconcileEntry, PendingSwapJournal, ProfileFavoritesDoc,
+    ProfileInventoryItem, ProfilePlaytimeDoc, ProfilePlaytimeEntry, ProfilesInventory,
+    ProfilesManifest, QuarantinedSaveEntry, SaveSnapshotManifest, SaveTreeEntry, UserProfile,
+    canonicalize_rom_path, clamp_user_profile, collect_3ds_save_tree,
+    compute_3ds_save_tree_sha256, crc8_path, credit_playtime_session_idempotent,
     default_owner_profile, default_profiles_manifest, fnv32_path, generate_uid8, inspect_profiles,
-    is_valid_kid_lock_pin, parse_active_save_owner_manifest, parse_pending_quarantine_reconcile,
-    parse_pending_swap_journal, parse_profiles_manifest, parse_quarantine_save_dir_name,
-    profile_avatar_preset_color, resolve_ds_save_rel_path, resolve_effective_ds_sav_path,
-    resolve_effective_ds_sav_rel_path, resolve_legacy_crc8_ds_sav_rel_path, sanitize_gamecode4,
-    sanitize_uid8, strip_drive_prefix, validate_and_normalize_manifest, validate_kid_lock_pin,
+    is_valid_kid_lock_pin, lookup_playtime_minutes, parse_active_save_owner_manifest,
+    parse_legacy_playtime_txt, parse_pending_quarantine_reconcile, parse_pending_swap_journal,
+    parse_profile_favorites_json, parse_profile_playtime_json, parse_profiles_manifest,
+    parse_quarantine_save_dir_name, profile_avatar_preset_color, resolve_ds_save_rel_path,
+    resolve_effective_ds_sav_path, resolve_effective_ds_sav_rel_path,
+    resolve_legacy_crc8_ds_sav_rel_path, sanitize_gamecode4, sanitize_uid8,
+    serialize_profile_favorites_json, serialize_profile_playtime_json, strip_drive_prefix,
+    validate_and_normalize_manifest, validate_hotkey_set, validate_kid_lock_pin,
     validate_save_snapshot_manifest, validate_swap_journal_strict,
 };
 pub use saves::{
@@ -67,4 +74,4 @@ pub use switcher::{
     contains_switcher_marker, inspect_switcher, is_ysmenu_brick_risk, normalize_nds_sd_path,
     sanitize_shell_id, validate_switcher_config,
 };
-pub use verify::{sha256_hex, validate_rel_path, validate_safe_delete_path};
+pub use verify::{sha256_hex, validate_plan_id, validate_rel_path, validate_safe_delete_path};

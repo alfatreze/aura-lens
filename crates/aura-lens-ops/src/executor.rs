@@ -1,14 +1,15 @@
+use crate::atomic_fs::write_validated_atomic;
 use crate::github::{cached_artifact_path, verify_cached_artifact_file};
 use crate::loaders::install_pico_loader_binaries_tx_inner;
 use aura_lens_core::{
     MigrationPlan, PlanOp, ResolvedArtifact, sha256_hex, validate_editable_config_path,
-    validate_rel_path, validate_safe_delete_path,
+    validate_plan_id, validate_rel_path, validate_safe_delete_path,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sysinfo::Disks;
@@ -716,6 +717,61 @@ fn is_root_boot_binary(rel: &str) -> bool {
     rel.eq_ignore_ascii_case("_picoboot.nds") || rel.eq_ignore_ascii_case("boot.nds")
 }
 
+fn validate_json_object(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(bytes).is_ok_and(|v| v.is_object())
+}
+
+/// Resolves `rel_path` inside `card_root`, rejecting any traversal, symlink component,
+/// or canonicalized path that escapes `card_root`.
+pub fn resolve_confined_card_path(card_root: &Path, rel_path: &str) -> Result<PathBuf, String> {
+    if rel_path != rel_path.trim() {
+        return Err(format!(
+            "Relative path cannot have leading or trailing whitespace: '{rel_path}'"
+        ));
+    }
+    validate_rel_path(rel_path).map_err(|e| e.message)?;
+    let canon_card = fs::canonicalize(card_root)
+        .map_err(|e| format!("Failed resolving card root {}: {e}", card_root.display()))?;
+
+    let mut cur = canon_card.clone();
+    for comp in Path::new(rel_path).components() {
+        let Component::Normal(part) = comp else {
+            return Err(format!("Unsupported path component in '{rel_path}'"));
+        };
+        cur = cur.join(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "Symlink rejected in card path '{}': {}",
+                        rel_path,
+                        cur.display()
+                    ));
+                }
+                let canon_cur = fs::canonicalize(&cur).map_err(|e| {
+                    format!("Failed resolving card component {}: {e}", cur.display())
+                })?;
+                if !canon_cur.starts_with(&canon_card) {
+                    return Err(format!(
+                        "Resolved card path escapes card root '{}': {}",
+                        rel_path,
+                        canon_cur.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => {
+                return Err(format!(
+                    "Failed inspecting card path component {}: {e}",
+                    cur.display()
+                ));
+            }
+        }
+    }
+
+    Ok(canon_card.join(rel_path))
+}
+
 fn version_existing_boot_file_if_needed(
     card_path: &Path,
     dest_rel: &str,
@@ -725,7 +781,7 @@ fn version_existing_boot_file_if_needed(
     if !is_root_boot_binary(dest_rel) {
         return Ok(());
     }
-    let dest_abs = card_path.join(dest_rel);
+    let dest_abs = resolve_confined_card_path(card_path, dest_rel)?;
     if !dest_abs.is_file() {
         return Ok(());
     }
@@ -743,9 +799,9 @@ fn version_existing_boot_file_if_needed(
         Some(dir) => dir.clone(),
         None => {
             let ts = unix_timestamp();
-            let base = card_path.join("_lumen/backups");
-            let mut cand = base.join(format!("boot_{ts}"));
+            let base = resolve_confined_card_path(card_path, "_lumen/backups")?;
             let mut suffix = 0u32;
+            let mut cand = base.join(format!("boot_{ts}"));
             while cand.exists() {
                 suffix += 1;
                 cand = base.join(format!("boot_{ts}_{suffix}"));
@@ -847,10 +903,22 @@ pub fn execute_plan<F>(
 where
     F: FnMut(ProgressEvent),
 {
+    validate_plan_id(&plan.plan_id).map_err(|e| e.message)?;
+
+    let actual_has_deletions = plan
+        .operations
+        .iter()
+        .any(|op| matches!(op, PlanOp::DeleteRelPath { .. }));
+    if plan.has_deletions != actual_has_deletions {
+        return Err(
+            "Execution refused: plan has_deletions summary contradicts planned operations.".into(),
+        );
+    }
+
     if !confirmation.confirm_writes {
         return Err("Execution refused: explicit write confirmation is required.".into());
     }
-    if plan.has_deletions && !confirmation.confirm_deletes {
+    if actual_has_deletions && !confirmation.confirm_deletes {
         return Err(
             "Execution refused: this plan includes deletions and requires delete confirmation."
                 .into(),
@@ -861,13 +929,19 @@ where
     }
 
     let _guard = VolumeWriteGuard::acquire(card_path)?;
+    let canon_card = fs::canonicalize(card_path)
+        .map_err(|e| format!("Failed resolving card path {}: {e}", card_path.display()))?;
 
-    // Pre-validate every path in the plan before performing any disk write or delete.
+    // Pre-validate every path and physical containment in the plan before performing any disk write or delete.
     for op in &plan.operations {
         match op {
-            PlanOp::Mkdir { rel_path } => validate_rel_path(rel_path).map_err(|e| e.message)?,
+            PlanOp::Mkdir { rel_path } => {
+                validate_rel_path(rel_path).map_err(|e| e.message)?;
+                resolve_confined_card_path(&canon_card, rel_path)?;
+            }
             PlanOp::StageArtifact { dest_rel, .. } => {
-                validate_rel_path(dest_rel).map_err(|e| e.message)?
+                validate_rel_path(dest_rel).map_err(|e| e.message)?;
+                resolve_confined_card_path(&canon_card, dest_rel)?;
             }
             PlanOp::ExtractArchiveEntry {
                 archive_path,
@@ -876,6 +950,7 @@ where
             } => {
                 validate_rel_path(archive_path).map_err(|e| e.message)?;
                 validate_rel_path(dest_rel).map_err(|e| e.message)?;
+                resolve_confined_card_path(&canon_card, dest_rel)?;
             }
             PlanOp::ExtractArchiveDir {
                 archive_prefix,
@@ -884,6 +959,7 @@ where
             } => {
                 validate_rel_path(archive_prefix).map_err(|e| e.message)?;
                 validate_rel_path(dest_rel).map_err(|e| e.message)?;
+                resolve_confined_card_path(&canon_card, dest_rel)?;
             }
             PlanOp::ExtractArchiveRoot { .. } => {}
             PlanOp::CopyRelPath {
@@ -891,21 +967,43 @@ where
             } => {
                 validate_rel_path(from_rel).map_err(|e| e.message)?;
                 validate_rel_path(to_rel).map_err(|e| e.message)?;
+                resolve_confined_card_path(&canon_card, from_rel)?;
+                resolve_confined_card_path(&canon_card, to_rel)?;
             }
             PlanOp::DeleteRelPath { rel_path, .. } => {
-                validate_safe_delete_path(rel_path).map_err(|e| e.message)?
+                validate_safe_delete_path(rel_path).map_err(|e| e.message)?;
+                resolve_confined_card_path(&canon_card, rel_path)?;
             }
         }
     }
 
-    let plan_journal_dir = journal_root.join(format!("{}-{}", plan.plan_id, unix_timestamp()));
+    let started_unix = unix_timestamp();
+    let plan_journal_dir = journal_root.join(format!("{}-{started_unix}", plan.plan_id));
     fs::create_dir_all(&plan_journal_dir)
         .map_err(|e| format!("Failed creating journal dir: {e}"))?;
+
+    let rollback_intent_path = plan_journal_dir.join("rollback_intent.json");
+    let rollback_intent_bytes = serde_json::to_vec_pretty(&serde_json::json!({
+        "plan_id": plan.plan_id,
+        "phase": plan.phase,
+        "card_path": canon_card.display().to_string(),
+        "started_unix": started_unix,
+        "status": "in_progress",
+        "has_deletions": actual_has_deletions,
+        "operations": plan.operations,
+    }))
+    .map_err(|e| format!("Failed serializing rollback intent: {e}"))?;
+    write_validated_atomic(
+        &rollback_intent_path,
+        &rollback_intent_bytes,
+        validate_json_object,
+    )
+    .map_err(|e| format!("Failed persisting rollback intent: {e}"))?;
 
     let mut records = Vec::new();
     let mut warnings = Vec::new();
     let mut touched_dirs = HashSet::new();
-    touched_dirs.insert(card_path.to_path_buf());
+    touched_dirs.insert(canon_card.clone());
     let mut pending_pico = PendingPicoPair::default();
     let mut boot_backup_dir: Option<PathBuf> = None;
 
@@ -914,7 +1012,7 @@ where
     for (idx, op) in plan.operations.iter().enumerate() {
         match op {
             PlanOp::Mkdir { rel_path } => {
-                let dest = card_path.join(rel_path);
+                let dest = resolve_confined_card_path(&canon_card, rel_path)?;
                 fs::create_dir_all(&dest)
                     .map_err(|e| format!("Failed creating directory {rel_path}: {e}"))?;
                 touched_dirs.insert(dest);
@@ -944,10 +1042,10 @@ where
                         art.filename
                     ));
                 }
-                let dest = card_path.join(dest_rel);
+                let dest = resolve_confined_card_path(&canon_card, dest_rel)?;
                 if plan.phase.is_uf2_phase()
                     || (dest_rel.to_ascii_lowercase().ends_with(".uf2")
-                        && card_path.join("INFO_UF2.TXT").is_file())
+                        && canon_card.join("INFO_UF2.TXT").is_file())
                 {
                     if bytes.len() < 512 || &bytes[0..4] != b"UF2\n" {
                         return Err(format!(
@@ -963,7 +1061,7 @@ where
                             "Flashed UF2 directly to RPI-RP2 ({} bytes; device auto-reboots)",
                             bytes.len()
                         ),
-                        Err(e) if !card_path.exists() => format!(
+                        Err(e) if !canon_card.exists() => format!(
                             "Flashed UF2 to RPI-RP2 and device auto-ejected ({} bytes; {e})",
                             bytes.len()
                         ),
@@ -979,7 +1077,7 @@ where
                         detail,
                     });
                 } else if pending_pico.maybe_stage_and_commit(
-                    card_path,
+                    &canon_card,
                     dest_rel,
                     &art.id,
                     bytes.clone(),
@@ -996,7 +1094,7 @@ where
                         touched_dirs.insert(p.to_path_buf());
                     }
                     version_existing_boot_file_if_needed(
-                        card_path,
+                        &canon_card,
                         dest_rel,
                         &bytes,
                         &mut boot_backup_dir,
@@ -1049,7 +1147,8 @@ where
                 })?;
                 let expected = sha256_hex(&bytes);
                 let byte_len = bytes.len();
-                if pending_pico.maybe_stage_and_commit(card_path, dest_rel, &art.id, bytes.clone())? {
+                let dest = resolve_confined_card_path(&canon_card, dest_rel)?;
+                if pending_pico.maybe_stage_and_commit(&canon_card, dest_rel, &art.id, bytes.clone())? {
                     records.push(ExecutedOpRecord {
                         label: description.clone(),
                         status: OpStatus::Verified,
@@ -1058,12 +1157,11 @@ where
                         detail: format!("Extracted & staged via v2 Pico-Loader tx ({byte_len} bytes)"),
                     });
                 } else {
-                    let dest = card_path.join(dest_rel);
                     if let Some(p) = dest.parent() {
                         touched_dirs.insert(p.to_path_buf());
                     }
                     version_existing_boot_file_if_needed(
-                        card_path,
+                        &canon_card,
                         dest_rel,
                         &bytes,
                         &mut boot_backup_dir,
@@ -1107,7 +1205,7 @@ where
                     }
                     let target_rel = Path::new(dest_rel).join(sub_rel);
                     let target_rel_str = target_rel.to_string_lossy().replace('\\', "/");
-                    let target_path = card_path.join(&target_rel);
+                    let target_path = resolve_confined_card_path(&canon_card, &target_rel_str)?;
                     if entry.is_dir() {
                         fs::create_dir_all(&target_path).map_err(|e| {
                             format!("Failed creating dir {}: {e}", target_path.display())
@@ -1119,7 +1217,7 @@ where
                             .read_to_end(&mut buf)
                             .map_err(|e| format!("Failed reading archive file: {e}"))?;
                         if pending_pico.maybe_stage_and_commit(
-                            card_path,
+                            &canon_card,
                             &target_rel_str,
                             &art.id,
                             buf.clone(),
@@ -1132,7 +1230,7 @@ where
                             touched_dirs.insert(p.to_path_buf());
                         }
                         version_existing_boot_file_if_needed(
-                            card_path,
+                            &canon_card,
                             &target_rel_str,
                             &buf,
                             &mut boot_backup_dir,
@@ -1190,8 +1288,7 @@ where
                     {
                         continue;
                     }
-                    validate_rel_path(trimmed).map_err(|e| e.message)?;
-                    let target_path = card_path.join(trimmed);
+                    let target_path = resolve_confined_card_path(&canon_card, trimmed)?;
                     if entry.is_dir() {
                         fs::create_dir_all(&target_path).map_err(|e| {
                             format!("Failed creating dir {}: {e}", target_path.display())
@@ -1203,7 +1300,7 @@ where
                             .read_to_end(&mut buf)
                             .map_err(|e| format!("Failed reading archive file: {e}"))?;
                         if pending_pico.maybe_stage_and_commit(
-                            card_path,
+                            &canon_card,
                             trimmed,
                             &art.id,
                             buf.clone(),
@@ -1216,7 +1313,7 @@ where
                             touched_dirs.insert(p.to_path_buf());
                         }
                         version_existing_boot_file_if_needed(
-                            card_path,
+                            &canon_card,
                             trimmed,
                             &buf,
                             &mut boot_backup_dir,
@@ -1242,7 +1339,8 @@ where
                 to_rel,
                 description,
             } => {
-                let src = card_path.join(from_rel);
+                let src = resolve_confined_card_path(&canon_card, from_rel)?;
+                let dest = resolve_confined_card_path(&canon_card, to_rel)?;
                 if !src.is_file() {
                     records.push(ExecutedOpRecord {
                         label: description.clone(),
@@ -1255,7 +1353,6 @@ where
                     let bytes =
                         fs::read(&src).map_err(|e| format!("Failed reading /{from_rel}: {e}"))?;
                     let expected = sha256_hex(&bytes);
-                    let dest = card_path.join(to_rel);
                     if let Some(p) = dest.parent() {
                         touched_dirs.insert(p.to_path_buf());
                     }
@@ -1272,7 +1369,7 @@ where
             PlanOp::DeleteRelPath {
                 rel_path, reason, ..
             } => {
-                let target = card_path.join(rel_path);
+                let target = resolve_confined_card_path(&canon_card, rel_path)?;
                 if !target.exists() {
                     records.push(ExecutedOpRecord {
                         label: format!("Remove /{rel_path}"),
@@ -1322,7 +1419,7 @@ where
         });
     }
 
-    pending_pico.flush_remaining(card_path)?;
+    pending_pico.flush_remaining(&canon_card)?;
 
     if !plan.phase.is_uf2_phase() {
         for dir in touched_dirs {
@@ -1334,17 +1431,18 @@ where
     let journal_bytes = serde_json::to_vec_pretty(&serde_json::json!({
         "plan_id": plan.plan_id,
         "phase": plan.phase,
-        "card_path": card_path.display().to_string(),
+        "card_path": canon_card.display().to_string(),
         "executed_unix": unix_timestamp(),
         "records": records,
         "warnings": warnings,
     }))
     .map_err(|e| format!("Failed serializing journal: {e}"))?;
-    fs::write(&journal_path, journal_bytes).map_err(|e| format!("Failed writing journal: {e}"))?;
+    write_validated_atomic(&journal_path, &journal_bytes, validate_json_object)
+        .map_err(|e| format!("Failed writing journal: {e}"))?;
 
     Ok(ExecutionReport {
         plan_id: plan.plan_id.clone(),
-        card_path: card_path.display().to_string(),
+        card_path: canon_card.display().to_string(),
         journal_path: journal_path.display().to_string(),
         records,
         warnings,
@@ -1377,7 +1475,7 @@ pub fn save_config_file(
     }
 
     let _guard = VolumeWriteGuard::acquire(card_path)?;
-    let dest = card_path.join(rel_path);
+    let dest = resolve_confined_card_path(card_path, rel_path)?;
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed creating config parent dir: {e}"))?;
@@ -2031,5 +2129,182 @@ mod tests {
             fs::read(backup_dirs[0].join("_picoboot.nds")).unwrap(),
             old_boot
         );
+    }
+
+    #[test]
+    fn execute_plan_enforces_plan_id_summary_consistency_symlink_containment_and_rollback_intent() {
+        let root = tempdir().unwrap();
+        let card = root.path().join("card");
+        let outside = root.path().join("outside");
+        let cache = root.path().join("cache");
+        let journal = root.path().join("journal");
+        fs::create_dir_all(&card).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir_all(&journal).unwrap();
+        fs::write(outside.join("secret.txt"), b"DO_NOT_TOUCH").unwrap();
+
+        let dummy_art_bytes = b"payload";
+        let art_path = cached_artifact_path(&cache, "dummy", "1.0", "dummy.bin");
+        fs::create_dir_all(art_path.parent().unwrap()).unwrap();
+        fs::write(&art_path, dummy_art_bytes).unwrap();
+        let mut artifacts = BTreeMap::new();
+        artifacts.insert(
+            "dummy".to_string(),
+            ResolvedArtifact {
+                id: "dummy".into(),
+                version_tag: "1.0".into(),
+                filename: "dummy.bin".into(),
+                sha256: sha256_hex(dummy_art_bytes),
+                size_bytes: dummy_art_bytes.len() as u64,
+                download_url: "https://github.com/example/dummy".into(),
+            },
+        );
+
+        // 1. Contradictory plan summary (has_deletions=false while DeleteRelPath is present)
+        let contradictory_plan = MigrationPlan {
+            plan_id: "valid_plan-1".into(),
+            phase: MigrationPhaseId::Phase3FinalizeAndCleanup,
+            title: "Contradictory".into(),
+            summary: "test".into(),
+            guide_url: "https://3ds.hacks.guide/".into(),
+            operations: vec![PlanOp::DeleteRelPath {
+                rel_path: "TTMenu".into(),
+                reason: "test".into(),
+                is_menuhax_extdata: false,
+            }],
+            has_deletions: false,
+            safety_notices: vec![],
+            console_steps: vec![],
+            notes: vec![],
+        };
+        let err = execute_plan(
+            &card,
+            &contradictory_plan,
+            &artifacts,
+            &cache,
+            &journal,
+            ExecuteConfirmation {
+                confirm_writes: true,
+                confirm_deletes: true,
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.contains("contradicts"));
+
+        // 2. Invalid plan_id rejected before any journal/disk access
+        let mut bad_id_plan = contradictory_plan.clone();
+        bad_id_plan.has_deletions = true;
+        bad_id_plan.plan_id = "../escape".into();
+        assert!(
+            execute_plan(
+                &card,
+                &bad_id_plan,
+                &artifacts,
+                &cache,
+                &journal,
+                ExecuteConfirmation {
+                    confirm_writes: true,
+                    confirm_deletes: true,
+                },
+                |_| {},
+            )
+            .is_err()
+        );
+
+        // 3. Symlink ancestor escape rejected without mutating outside target
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, card.join("escape_link")).unwrap();
+            let symlink_plan = MigrationPlan {
+                plan_id: "symlink-escape-test".into(),
+                phase: MigrationPhaseId::FlashcartWoodR4,
+                title: "Symlink".into(),
+                summary: "test".into(),
+                guide_url: "https://sanrax.github.io/flashcart-guides/".into(),
+                operations: vec![PlanOp::StageArtifact {
+                    artifact_id: "dummy".into(),
+                    dest_rel: "escape_link/secret.txt".into(),
+                    expected_sha256: sha256_hex(dummy_art_bytes),
+                    size_bytes: dummy_art_bytes.len() as u64,
+                    description: "Should fail symlink confinement".into(),
+                }],
+                has_deletions: false,
+                safety_notices: vec![],
+                console_steps: vec![],
+                notes: vec![],
+            };
+            let err = execute_plan(
+                &card,
+                &symlink_plan,
+                &artifacts,
+                &cache,
+                &journal,
+                ExecuteConfirmation {
+                    confirm_writes: true,
+                    confirm_deletes: false,
+                },
+                |_| {},
+            )
+            .unwrap_err();
+            assert!(err.contains("Symlink"));
+            assert_eq!(fs::read(outside.join("secret.txt")).unwrap(), b"DO_NOT_TOUCH");
+        }
+
+        // 4. Valid execution persists rollback_intent.json before mutation even if op later fails
+        let failing_plan = MigrationPlan {
+            plan_id: "intent-before-fail".into(),
+            phase: MigrationPhaseId::FlashcartWoodR4,
+            title: "Fail mid-way".into(),
+            summary: "test".into(),
+            guide_url: "https://sanrax.github.io/flashcart-guides/".into(),
+            operations: vec![
+                PlanOp::Mkdir {
+                    rel_path: "ok_dir".into(),
+                },
+                PlanOp::StageArtifact {
+                    artifact_id: "missing_art".into(),
+                    dest_rel: "ok_dir/file.bin".into(),
+                    expected_sha256: "00".repeat(32),
+                    size_bytes: 1,
+                    description: "Missing artifact fails after intent written".into(),
+                },
+            ],
+            has_deletions: false,
+            safety_notices: vec![],
+            console_steps: vec![],
+            notes: vec![],
+        };
+        assert!(
+            execute_plan(
+                &card,
+                &failing_plan,
+                &artifacts,
+                &cache,
+                &journal,
+                ExecuteConfirmation {
+                    confirm_writes: true,
+                    confirm_deletes: false,
+                },
+                |_| {},
+            )
+            .is_err()
+        );
+        let intent_dir = fs::read_dir(&journal)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("intent-before-fail-"))
+            })
+            .expect("journal dir created");
+        let intent_json: serde_json::Value =
+            serde_json::from_slice(&fs::read(intent_dir.join("rollback_intent.json")).unwrap())
+                .unwrap();
+        assert_eq!(intent_json["plan_id"], "intent-before-fail");
+        assert_eq!(intent_json["status"], "in_progress");
+        assert_eq!(intent_json["operations"].as_array().unwrap().len(), 2);
     }
 }

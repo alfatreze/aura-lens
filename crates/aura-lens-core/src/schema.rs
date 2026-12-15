@@ -218,6 +218,7 @@ pub struct BackdropEffectDoc {
 fn is_valid_effect_slug(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 40
+        && !s.contains("__")
         && s.bytes()
             .next()
             .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
@@ -231,6 +232,9 @@ fn validate_safe_sprite_name(raw: &str) -> Result<(), String> {
     }
     if raw.starts_with('.') || raw.contains("..") {
         return Err("Sprite filename cannot start with '.' or contain '..'".into());
+    }
+    if raw.contains("__") {
+        return Err("Sprite filename cannot contain '__' delimiter".into());
     }
     if !raw
         .bytes()
@@ -381,5 +385,13 @@ mod tests {
         too_many_layers.layers.push(too_many_layers.layers[0].clone());
         too_many_layers.layers.push(too_many_layers.layers[0].clone());
         assert!(validate_effect_doc(&too_many_layers).is_err());
+
+        let mut double_underscore_id: BackdropEffectDoc = serde_json::from_str(builtins[0]).unwrap();
+        double_underscore_id.id = "bad__slug".into();
+        assert!(validate_effect_doc(&double_underscore_id).is_err());
+
+        let mut double_underscore_sprite: BackdropEffectDoc = serde_json::from_str(builtins[1]).unwrap();
+        double_underscore_sprite.layers[1].sprite = Some("bad__petal.png".into());
+        assert!(validate_effect_doc(&double_underscore_sprite).is_err());
     }
 }

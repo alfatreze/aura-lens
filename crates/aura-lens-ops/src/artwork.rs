@@ -13,6 +13,24 @@ pub struct ArtCompileRequest {
     pub front_source: String,
     pub spine_source: Option<String>,
     pub back_source: Option<String>,
+    #[serde(default)]
+    pub target_filter: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtTargetStatus {
+    Ok,
+    Failed,
+    Skipped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtTargetResult {
+    pub target_id: String,
+    pub rel_path: String,
+    pub status: ArtTargetStatus,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,6 +42,10 @@ pub struct ArtCompileReport {
     pub has_spine: bool,
     pub has_back: bool,
     pub dominant_accent_rgb: [u8; 3],
+    #[serde(default)]
+    pub overall_status: String,
+    #[serde(default)]
+    pub targets: Vec<ArtTargetResult>,
 }
 
 struct RgbaImage {
@@ -235,7 +257,7 @@ fn encode_ds_indexed_bmp_128x96(img: &RgbaImage) -> Vec<u8> {
         *freq.entry((qr, qg, qb)).or_insert(0) += 1;
     }
     let mut ranked: Vec<((u8, u8, u8), usize)> = freq.into_iter().collect();
-    ranked.sort_by(|a, b| b.1.cmp(&a.1));
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     let mut palette = Vec::with_capacity(256);
     for (col, _) in ranked.into_iter().take(256) {
@@ -425,69 +447,310 @@ fn compile_3ds_face(img: &RgbaImage, w: u32, h: u32, dir: &Path, stem: &str) -> 
     Ok(compiled_t3x)
 }
 
+const ALL_ART_TARGETS: &[&str] = &[
+    "pico_nds_bmp",
+    "aura_nds_mirror",
+    "ctr_front",
+    "ctr_spine",
+    "ctr_back",
+    "ctr_manifest",
+];
+
+fn validate_target_filter(filter: Option<&Vec<String>>) -> Result<(), String> {
+    let Some(list) = filter else {
+        return Ok(());
+    };
+    if list.is_empty() {
+        return Err("target_filter cannot be empty when specified".into());
+    }
+    for t in list {
+        if !ALL_ART_TARGETS.contains(&t.as_str()) {
+            return Err(format!("Unsupported artwork target '{t}'"));
+        }
+    }
+    Ok(())
+}
+
 fn compile_dual_target_art_images(
     card_path: &Path,
     code: String,
     front_img: RgbaImage,
     spine_img: Option<RgbaImage>,
     back_img: Option<RgbaImage>,
+    target_filter: Option<&Vec<String>>,
 ) -> Result<ArtCompileReport, String> {
+    validate_target_filter(target_filter)?;
+    let is_enabled = |id: &str| -> bool {
+        target_filter.is_none_or(|list| list.iter().any(|t| t == id))
+    };
+
     let accent = dominant_accent(&front_img);
+    let ds_bmp = encode_ds_indexed_bmp_128x96(&front_img);
+    let ds_bmp_rel_path = format!("_pico/covers/nds/{code}.bmp");
+    let aura_nds_rel_path = format!("_aura/covers/nds/{code}.bmp");
+    let ctr_dir_rel_path = format!("_aura/covers/3ds/{code}");
+
+    let mut targets = Vec::with_capacity(6);
 
     // 1. DS target: 128x96 8-bit indexed BMP for Aura Lite (/_pico/covers/nds/<CODE>.bmp)
-    let ds_bmp = encode_ds_indexed_bmp_128x96(&front_img);
-    let ds_dir = card_path.join("_pico/covers/nds");
-    fs::create_dir_all(&ds_dir).map_err(|e| format!("Failed creating DS cover dir: {e}"))?;
-    let ds_bmp_rel_path = format!("_pico/covers/nds/{code}.bmp");
-    write_validated_atomic(&card_path.join(&ds_bmp_rel_path), &ds_bmp, validate_ds_bmp)
-        .map_err(|e| format!("Failed writing DS BMP cover: {e}"))?;
+    if is_enabled("pico_nds_bmp") {
+        let ds_dir = card_path.join("_pico/covers/nds");
+        let res = fs::create_dir_all(&ds_dir)
+            .map_err(|e| format!("Failed creating DS cover dir: {e}"))
+            .and_then(|()| {
+                write_validated_atomic(&card_path.join(&ds_bmp_rel_path), &ds_bmp, validate_ds_bmp)
+                    .map_err(|e| format!("Failed writing DS BMP cover: {e}"))
+            });
+        match res {
+            Ok(()) => targets.push(ArtTargetResult {
+                target_id: "pico_nds_bmp".into(),
+                rel_path: ds_bmp_rel_path.clone(),
+                status: ArtTargetStatus::Ok,
+                error: None,
+            }),
+            Err(err) => targets.push(ArtTargetResult {
+                target_id: "pico_nds_bmp".into(),
+                rel_path: ds_bmp_rel_path.clone(),
+                status: ArtTargetStatus::Failed,
+                error: Some(err),
+            }),
+        }
+    } else {
+        targets.push(ArtTargetResult {
+            target_id: "pico_nds_bmp".into(),
+            rel_path: ds_bmp_rel_path.clone(),
+            status: ArtTargetStatus::Skipped,
+            error: None,
+        });
+    }
 
-    // Also mirror DS BMP into /_aura/covers/nds/ for Aura 3DS DS cover fallback.
-    let aura_nds_dir = card_path.join("_aura/covers/nds");
-    fs::create_dir_all(&aura_nds_dir).map_err(|e| format!("Failed creating Aura DS cover dir: {e}"))?;
-    write_validated_atomic(
-        &aura_nds_dir.join(format!("{code}.bmp")),
-        &ds_bmp,
-        validate_ds_bmp,
-    )
-    .map_err(|e| format!("Failed writing Aura DS BMP cover mirror: {e}"))?;
+    // 2. Mirror DS BMP into /_aura/covers/nds/ for Aura 3DS DS cover fallback.
+    if is_enabled("aura_nds_mirror") {
+        let aura_nds_dir = card_path.join("_aura/covers/nds");
+        let res = fs::create_dir_all(&aura_nds_dir)
+            .map_err(|e| format!("Failed creating Aura DS cover dir: {e}"))
+            .and_then(|()| {
+                write_validated_atomic(
+                    &card_path.join(&aura_nds_rel_path),
+                    &ds_bmp,
+                    validate_ds_bmp,
+                )
+                .map_err(|e| format!("Failed writing Aura DS BMP cover mirror: {e}"))
+            });
+        match res {
+            Ok(()) => targets.push(ArtTargetResult {
+                target_id: "aura_nds_mirror".into(),
+                rel_path: aura_nds_rel_path.clone(),
+                status: ArtTargetStatus::Ok,
+                error: None,
+            }),
+            Err(err) => targets.push(ArtTargetResult {
+                target_id: "aura_nds_mirror".into(),
+                rel_path: aura_nds_rel_path.clone(),
+                status: ArtTargetStatus::Failed,
+                error: Some(err),
+            }),
+        }
+    } else {
+        targets.push(ArtTargetResult {
+            target_id: "aura_nds_mirror".into(),
+            rel_path: aura_nds_rel_path,
+            status: ArtTargetStatus::Skipped,
+            error: None,
+        });
+    }
 
-    // 2. 3DS target: PICA200 .t3x (or RGB565 fallback) front + optional spine + back
-    let ctr_dir_rel_path = format!("_aura/covers/3ds/{code}");
+    // 3-6. 3DS targets: PICA200 .t3x (or RGB565 fallback) front + optional spine + back + manifest
     let ctr_dir = card_path.join(&ctr_dir_rel_path);
-    fs::create_dir_all(&ctr_dir).map_err(|e| format!("Failed creating 3DS cover dir: {e}"))?;
-    let ctr_t3x_compiled = compile_3ds_face(&front_img, 128, 128, &ctr_dir, "front")?;
-
-    let has_spine = if let Some(sp_img) = spine_img {
-        compile_3ds_face(&sp_img, 32, 128, &ctr_dir, "spine")?;
-        true
+    let ctr_dir_ready = if is_enabled("ctr_front")
+        || (is_enabled("ctr_spine") && spine_img.is_some())
+        || (is_enabled("ctr_back") && back_img.is_some())
+        || is_enabled("ctr_manifest")
+    {
+        fs::create_dir_all(&ctr_dir).map_err(|e| format!("Failed creating 3DS cover dir: {e}"))
     } else {
-        false
-    };
-    let has_back = if let Some(bk_img) = back_img {
-        compile_3ds_face(&bk_img, 128, 128, &ctr_dir, "back")?;
-        true
-    } else {
-        false
+        Ok(())
     };
 
-    let manifest = serde_json::json!({
-        "gameCode": code,
-        "dsBmp": ds_bmp_rel_path,
-        "dsBmpSha256": sha256_hex(&ds_bmp),
-        "t3xCompiled": ctr_t3x_compiled,
-        "hasSpine": has_spine,
-        "hasBack": has_back,
-        "dominantAccentRgb": accent,
-    });
-    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
-        .map_err(|e| format!("Failed serializing art manifest: {e}"))?;
-    write_validated_atomic(
-        &ctr_dir.join("art_manifest.json"),
-        &manifest_bytes,
-        validate_json_object,
-    )
-    .map_err(|e| format!("Failed writing art manifest: {e}"))?;
+    let mut ctr_t3x_compiled = false;
+    if is_enabled("ctr_front") {
+        let res = ctr_dir_ready
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|()| compile_3ds_face(&front_img, 128, 128, &ctr_dir, "front"));
+        match res {
+            Ok(t3x) => {
+                ctr_t3x_compiled = t3x;
+                let ext = if t3x { "t3x" } else { "rgb565" };
+                targets.push(ArtTargetResult {
+                    target_id: "ctr_front".into(),
+                    rel_path: format!("{ctr_dir_rel_path}/front.{ext}"),
+                    status: ArtTargetStatus::Ok,
+                    error: None,
+                });
+            }
+            Err(err) => targets.push(ArtTargetResult {
+                target_id: "ctr_front".into(),
+                rel_path: format!("{ctr_dir_rel_path}/front"),
+                status: ArtTargetStatus::Failed,
+                error: Some(err),
+            }),
+        }
+    } else {
+        targets.push(ArtTargetResult {
+            target_id: "ctr_front".into(),
+            rel_path: format!("{ctr_dir_rel_path}/front"),
+            status: ArtTargetStatus::Skipped,
+            error: None,
+        });
+    }
+
+    let mut has_spine = false;
+    if is_enabled("ctr_spine")
+        && let Some(sp_img) = spine_img
+    {
+        let res = ctr_dir_ready
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|()| compile_3ds_face(&sp_img, 32, 128, &ctr_dir, "spine"));
+        match res {
+            Ok(t3x) => {
+                has_spine = true;
+                let ext = if t3x { "t3x" } else { "rgb565" };
+                targets.push(ArtTargetResult {
+                    target_id: "ctr_spine".into(),
+                    rel_path: format!("{ctr_dir_rel_path}/spine.{ext}"),
+                    status: ArtTargetStatus::Ok,
+                    error: None,
+                });
+            }
+            Err(err) => targets.push(ArtTargetResult {
+                target_id: "ctr_spine".into(),
+                rel_path: format!("{ctr_dir_rel_path}/spine"),
+                status: ArtTargetStatus::Failed,
+                error: Some(err),
+            }),
+        }
+    } else {
+        targets.push(ArtTargetResult {
+            target_id: "ctr_spine".into(),
+            rel_path: format!("{ctr_dir_rel_path}/spine"),
+            status: ArtTargetStatus::Skipped,
+            error: None,
+        });
+    }
+
+    let mut has_back = false;
+    if is_enabled("ctr_back")
+        && let Some(bk_img) = back_img
+    {
+        let res = ctr_dir_ready
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|()| compile_3ds_face(&bk_img, 128, 128, &ctr_dir, "back"));
+        match res {
+            Ok(t3x) => {
+                has_back = true;
+                let ext = if t3x { "t3x" } else { "rgb565" };
+                targets.push(ArtTargetResult {
+                    target_id: "ctr_back".into(),
+                    rel_path: format!("{ctr_dir_rel_path}/back.{ext}"),
+                    status: ArtTargetStatus::Ok,
+                    error: None,
+                });
+            }
+            Err(err) => targets.push(ArtTargetResult {
+                target_id: "ctr_back".into(),
+                rel_path: format!("{ctr_dir_rel_path}/back"),
+                status: ArtTargetStatus::Failed,
+                error: Some(err),
+            }),
+        }
+    } else {
+        targets.push(ArtTargetResult {
+            target_id: "ctr_back".into(),
+            rel_path: format!("{ctr_dir_rel_path}/back"),
+            status: ArtTargetStatus::Skipped,
+            error: None,
+        });
+    }
+
+    let manifest_rel_path = format!("{ctr_dir_rel_path}/art_manifest.json");
+    if is_enabled("ctr_manifest") {
+        let manifest = serde_json::json!({
+            "gameCode": code,
+            "dsBmp": ds_bmp_rel_path,
+            "dsBmpSha256": sha256_hex(&ds_bmp),
+            "t3xCompiled": ctr_t3x_compiled,
+            "hasSpine": has_spine,
+            "hasBack": has_back,
+            "dominantAccentRgb": accent,
+        });
+        let res = ctr_dir_ready
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|()| {
+                serde_json::to_vec_pretty(&manifest)
+                    .map_err(|e| format!("Failed serializing art manifest: {e}"))
+            })
+            .and_then(|manifest_bytes| {
+                write_validated_atomic(
+                    &ctr_dir.join("art_manifest.json"),
+                    &manifest_bytes,
+                    validate_json_object,
+                )
+                .map_err(|e| format!("Failed writing art manifest: {e}"))
+            });
+        match res {
+            Ok(()) => targets.push(ArtTargetResult {
+                target_id: "ctr_manifest".into(),
+                rel_path: manifest_rel_path,
+                status: ArtTargetStatus::Ok,
+                error: None,
+            }),
+            Err(err) => targets.push(ArtTargetResult {
+                target_id: "ctr_manifest".into(),
+                rel_path: manifest_rel_path,
+                status: ArtTargetStatus::Failed,
+                error: Some(err),
+            }),
+        }
+    } else {
+        targets.push(ArtTargetResult {
+            target_id: "ctr_manifest".into(),
+            rel_path: manifest_rel_path,
+            status: ArtTargetStatus::Skipped,
+            error: None,
+        });
+    }
+
+    let ok_count = targets
+        .iter()
+        .filter(|t| t.status == ArtTargetStatus::Ok)
+        .count();
+    let failed: Vec<&ArtTargetResult> = targets
+        .iter()
+        .filter(|t| t.status == ArtTargetStatus::Failed)
+        .collect();
+
+    if ok_count == 0 {
+        let details = if failed.is_empty() {
+            "No artwork targets were enabled.".to_string()
+        } else {
+            failed
+                .iter()
+                .map(|t| format!("{}: {}", t.target_id, t.error.as_deref().unwrap_or("failed")))
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+        return Err(format!("All enabled artwork targets failed: {details}"));
+    }
+
+    let overall_status = if failed.is_empty() {
+        "ok".to_string()
+    } else {
+        "partial".to_string()
+    };
 
     Ok(ArtCompileReport {
         game_code: code,
@@ -497,6 +760,8 @@ fn compile_dual_target_art_images(
         has_spine,
         has_back,
         dominant_accent_rgb: accent,
+        overall_status,
+        targets,
     })
 }
 
@@ -507,6 +772,7 @@ pub fn compile_dual_target_art_local(
     if !card_path.is_dir() {
         return Err(format!("Card path does not exist: {}", card_path.display()));
     }
+    validate_target_filter(req.target_filter.as_ref())?;
     let code = sanitize_game_code(&req.game_code)?;
     let front_img = load_local_image(req.front_source.trim())?;
     let spine_img = req
@@ -521,7 +787,14 @@ pub fn compile_dual_target_art_local(
         .filter(|s| !s.trim().is_empty())
         .map(|s| load_local_image(s.trim()))
         .transpose()?;
-    compile_dual_target_art_images(card_path, code, front_img, spine_img, back_img)
+    compile_dual_target_art_images(
+        card_path,
+        code,
+        front_img,
+        spine_img,
+        back_img,
+        req.target_filter.as_ref(),
+    )
 }
 
 pub async fn compile_dual_target_art(
@@ -531,6 +804,7 @@ pub async fn compile_dual_target_art(
     if !card_path.is_dir() {
         return Err(format!("Card path does not exist: {}", card_path.display()));
     }
+    validate_target_filter(req.target_filter.as_ref())?;
     let code = sanitize_game_code(&req.game_code)?;
     let front_img = load_image_from_source(&req.front_source).await?;
     let spine_img = match req.spine_source.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -541,7 +815,14 @@ pub async fn compile_dual_target_art(
         Some(src) => Some(load_image_from_source(src).await?),
         None => None,
     };
-    compile_dual_target_art_images(card_path, code, front_img, spine_img, back_img)
+    compile_dual_target_art_images(
+        card_path,
+        code,
+        front_img,
+        spine_img,
+        back_img,
+        req.target_filter.as_ref(),
+    )
 }
 
 #[cfg(test)]
@@ -587,11 +868,13 @@ mod tests {
                 front_source: src_png.display().to_string(),
                 spine_source: None,
                 back_source: Some(back_png.display().to_string()),
+                target_filter: None,
             },
         )
         .unwrap();
 
         assert_eq!(rep.game_code, "AENE");
+        assert_eq!(rep.overall_status, "ok");
         assert!(rep.has_back && !rep.has_spine);
 
         // Verify DS 128x96 8-bit BMP matches Aura Lite BmpHeader::Validate invariants exactly
@@ -656,7 +939,7 @@ mod tests {
     }
 
     #[test]
-    fn artwork_mirror_write_failure_returns_err_and_preserves_valid_bak() {
+    fn artwork_mirror_write_failure_reports_partial_preserves_bak_and_allows_selective_retry() {
         let tmp = TempDir::new().unwrap();
         let src_png = tmp.path().join("cover.png");
         let img = make_test_rgba(120, 240);
@@ -672,16 +955,84 @@ mod tests {
         // Block mirror .part creation so mirror write fails
         fs::create_dir_all(part_path_for(&mirror_path)).unwrap();
 
-        let res = compile_dual_target_art_local(
+        let rep = compile_dual_target_art_local(
             &card,
             &ArtCompileRequest {
                 game_code: "AENE".into(),
                 front_source: src_png.display().to_string(),
                 spine_source: None,
                 back_source: None,
+                target_filter: None,
             },
+        )
+        .unwrap();
+        assert_eq!(rep.overall_status, "partial");
+        let mirror_res = rep
+            .targets
+            .iter()
+            .find(|t| t.target_id == "aura_nds_mirror")
+            .unwrap();
+        assert_eq!(mirror_res.status, ArtTargetStatus::Failed);
+        assert!(mirror_res.error.is_some());
+        assert_eq!(
+            rep.targets
+                .iter()
+                .find(|t| t.target_id == "pico_nds_bmp")
+                .unwrap()
+                .status,
+            ArtTargetStatus::Ok
         );
-        assert!(res.is_err(), "mirror write failure must return Err instead of being ignored");
         assert_eq!(fs::read(bak_path_for(&mirror_path)).unwrap(), prior_valid_bmp);
+
+        // If ONLY the blocked target is enabled, all enabled targets fail -> Err
+        let err = compile_dual_target_art_local(
+            &card,
+            &ArtCompileRequest {
+                game_code: "AENE".into(),
+                front_source: src_png.display().to_string(),
+                spine_source: None,
+                back_source: None,
+                target_filter: Some(vec!["aura_nds_mirror".into()]),
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("aura_nds_mirror"));
+
+        // Unblock mirror and retry ONLY aura_nds_mirror -> succeeds cleanly
+        fs::remove_dir_all(part_path_for(&mirror_path)).unwrap();
+        let retry_rep = compile_dual_target_art_local(
+            &card,
+            &ArtCompileRequest {
+                game_code: "AENE".into(),
+                front_source: src_png.display().to_string(),
+                spine_source: None,
+                back_source: None,
+                target_filter: Some(vec!["aura_nds_mirror".into()]),
+            },
+        )
+        .unwrap();
+        assert_eq!(retry_rep.overall_status, "ok");
+        assert_eq!(
+            retry_rep
+                .targets
+                .iter()
+                .find(|t| t.target_id == "aura_nds_mirror")
+                .unwrap()
+                .status,
+            ArtTargetStatus::Ok
+        );
+        assert_eq!(
+            retry_rep
+                .targets
+                .iter()
+                .find(|t| t.target_id == "pico_nds_bmp")
+                .unwrap()
+                .status,
+            ArtTargetStatus::Skipped
+        );
+        assert_eq!(
+            fs::read(&mirror_path).unwrap(),
+            fs::read(card.join("_pico/covers/nds/AENE.bmp")).unwrap()
+        );
     }
 }

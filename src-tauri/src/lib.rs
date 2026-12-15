@@ -262,7 +262,10 @@ async fn browse_card(card_path: String) -> Result<CardInventory, String> {
 async fn read_config_file(card_path: String, rel_path: String) -> Result<String, String> {
     let task = tauri::async_runtime::spawn_blocking(move || {
         validate_editable_config_path(&rel_path).map_err(|e| e.message)?;
-        let path = Path::new(&card_path).join(&rel_path);
+        let path = aura_lens_ops::executor::resolve_confined_card_path(
+            Path::new(&card_path),
+            &rel_path,
+        )?;
         let meta = std::fs::metadata(&path)
             .map_err(|e| format!("Failed reading config {rel_path}: {e}"))?;
         if meta.len() > 256 * 1024 {

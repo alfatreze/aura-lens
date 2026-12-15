@@ -1,8 +1,11 @@
+use crate::atomic_fs::write_validated_atomic;
+use crate::executor::resolve_confined_card_path;
 use aura_lens_core::{sha256_hex, validate_save_snapshot_rel_path};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CardHealthReport {
@@ -35,6 +38,17 @@ pub struct SaveExportReport {
     pub export_dir: String,
     pub file_count: usize,
     pub total_bytes: u64,
+    #[serde(default)]
+    pub excluded_entries: Vec<String>,
+    #[serde(default)]
+    pub provenance_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportedFileRecord {
+    pub rel_path: String,
+    pub size_bytes: u64,
+    pub sha256: String,
 }
 
 #[cfg(target_os = "macos")]
@@ -216,14 +230,37 @@ pub fn sweep_apple_double(card_path: &Path, dry_run: bool) -> Result<AppleDouble
     })
 }
 
-fn copy_dir_verified(src: &Path, dst: &Path) -> Result<(usize, u64), String> {
-    fs::create_dir_all(dst).map_err(|e| format!("Failed creating {}: {e}", dst.display()))?;
-    let mut files = 0usize;
-    let mut bytes = 0u64;
+fn is_os_metadata_junk(name: &str) -> bool {
+    name == ".DS_Store"
+        || name.starts_with("._")
+        || name == ".Spotlight-V100"
+        || name == ".Trashes"
+        || name == ".fseventsd"
+}
+
+struct CopyInventory {
+    files: Vec<ExportedFileRecord>,
+    excluded_entries: Vec<String>,
+    total_bytes: u64,
+}
+
+fn check_export_conflicts(src: &Path, dst: &Path) -> Result<(), String> {
+    if !dst.exists() {
+        return Ok(());
+    }
+    let dst_meta = fs::symlink_metadata(dst)
+        .map_err(|e| format!("Failed inspecting export target {}: {e}", dst.display()))?;
+    if dst_meta.file_type().is_symlink() || !dst_meta.is_dir() {
+        return Err(format!(
+            "Export conflict: destination {} already exists and is not a directory",
+            dst.display()
+        ));
+    }
+
     let entries = fs::read_dir(src).map_err(|e| format!("Failed reading {}: {e}", src.display()))?;
     for ent in entries.flatten() {
         let name = ent.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') || name.starts_with("._") {
+        if is_os_metadata_junk(&name) {
             continue;
         }
         let sp = ent.path();
@@ -234,9 +271,58 @@ fn copy_dir_verified(src: &Path, dst: &Path) -> Result<(usize, u64), String> {
             continue;
         }
         if meta.is_dir() {
-            let (cf, cb) = copy_dir_verified(&sp, &dp)?;
-            files += cf;
-            bytes = bytes.saturating_add(cb);
+            check_export_conflicts(&sp, &dp)?;
+        } else if meta.is_file() && dp.exists() {
+            let dmeta = fs::symlink_metadata(&dp)
+                .map_err(|e| format!("Metadata error {}: {e}", dp.display()))?;
+            if dmeta.file_type().is_symlink() || !dmeta.is_file() {
+                return Err(format!(
+                    "Export conflict: destination {} already exists with non-file entry",
+                    dp.display()
+                ));
+            }
+            let src_bytes = fs::read(&sp).map_err(|e| format!("Read error {}: {e}", sp.display()))?;
+            let dst_bytes = fs::read(&dp).map_err(|e| format!("Read error {}: {e}", dp.display()))?;
+            if sha256_hex(&src_bytes) != sha256_hex(&dst_bytes) {
+                return Err(format!(
+                    "Export conflict: destination file {} already exists with different contents",
+                    dp.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn copy_dir_verified(
+    src: &Path,
+    dst: &Path,
+    rel_prefix: &str,
+    inv: &mut CopyInventory,
+) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("Failed creating {}: {e}", dst.display()))?;
+    let entries = fs::read_dir(src).map_err(|e| format!("Failed reading {}: {e}", src.display()))?;
+    for ent in entries.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        let rel = if rel_prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        if is_os_metadata_junk(&name) {
+            inv.excluded_entries.push(rel);
+            continue;
+        }
+        let sp = ent.path();
+        let dp = dst.join(&name);
+        let meta = fs::symlink_metadata(&sp)
+            .map_err(|e| format!("Metadata error {}: {e}", sp.display()))?;
+        if meta.file_type().is_symlink() {
+            inv.excluded_entries.push(rel);
+            continue;
+        }
+        if meta.is_dir() {
+            copy_dir_verified(&sp, &dp, &rel, inv)?;
         } else if meta.is_file() {
             let data = fs::read(&sp).map_err(|e| format!("Read error {}: {e}", sp.display()))?;
             let expect = sha256_hex(&data);
@@ -245,11 +331,16 @@ fn copy_dir_verified(src: &Path, dst: &Path) -> Result<(usize, u64), String> {
             if sha256_hex(&read_back) != expect {
                 return Err(format!("Export verification mismatch for {}", dp.display()));
             }
-            files += 1;
-            bytes = bytes.saturating_add(data.len() as u64);
+            let sz = data.len() as u64;
+            inv.total_bytes = inv.total_bytes.saturating_add(sz);
+            inv.files.push(ExportedFileRecord {
+                rel_path: rel,
+                size_bytes: sz,
+                sha256: expect,
+            });
         }
     }
-    Ok((files, bytes))
+    Ok(())
 }
 
 pub fn export_save_snapshot(
@@ -266,23 +357,64 @@ pub fn export_save_snapshot(
         return Err("Refusing to export save backups inside the source SD card".into());
     }
 
-    let src = card_path.join(&clean_rel);
+    let src = resolve_confined_card_path(card_path, &clean_rel)?;
     if !src.is_dir() {
         return Err(format!("Snapshot directory not found: {clean_rel}"));
     }
 
-    let snap_folder = src
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("save_snapshot");
-    let target = dest_dir.join(snap_folder);
-    let (file_count, total_bytes) = copy_dir_verified(&src, &target)?;
+    let target = dest_dir.join(&clean_rel);
+    check_export_conflicts(&src, &target)?;
+
+    let provenance_path = if src.join("provenance.json").exists() {
+        PathBuf::from(format!("{}.provenance.json", target.display()))
+    } else {
+        target.join("provenance.json")
+    };
+    if provenance_path.is_file()
+        && let Ok(existing_raw) = fs::read_to_string(&provenance_path)
+        && let Ok(existing_val) = serde_json::from_str::<serde_json::Value>(&existing_raw)
+        && existing_val
+            .get("source_rel_path")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s != clean_rel)
+    {
+        return Err(format!(
+            "Export conflict: provenance at {} belongs to a different snapshot",
+            provenance_path.display()
+        ));
+    }
+
+    let mut inv = CopyInventory {
+        files: Vec::new(),
+        excluded_entries: Vec::new(),
+        total_bytes: 0,
+    };
+    copy_dir_verified(&src, &target, "", &mut inv)?;
+    inv.files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    inv.excluded_entries.sort();
+
+    let exported_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let provenance_bytes = serde_json::to_vec_pretty(&serde_json::json!({
+        "source_rel_path": clean_rel,
+        "exported_unix": exported_unix,
+        "files": inv.files,
+        "excluded_entries": inv.excluded_entries,
+    }))
+    .map_err(|e| format!("Failed serializing save provenance: {e}"))?;
+    write_validated_atomic(&provenance_path, &provenance_bytes, |b| {
+        serde_json::from_slice::<serde_json::Value>(b).is_ok_and(|v| v.is_object())
+    })?;
 
     Ok(SaveExportReport {
         snapshot_rel_path: clean_rel,
         export_dir: target.display().to_string(),
-        file_count,
-        total_bytes,
+        file_count: inv.files.len(),
+        total_bytes: inv.total_bytes,
+        excluded_entries: inv.excluded_entries,
+        provenance_path: provenance_path.display().to_string(),
     })
 }
 
@@ -322,5 +454,74 @@ mod tests {
         let rep = export_save_snapshot(card.path(), "3ds/Checkpoint/saves/0x000EC300 Zelda/20261215", mac_dest.path()).unwrap();
         assert_eq!(rep.file_count, 1);
         assert_eq!(rep.total_bytes, 9);
+        assert!(Path::new(&rep.provenance_path).is_file());
+    }
+
+    #[test]
+    fn save_export_preserves_rel_paths_keeps_hidden_save_state_inventories_junk_and_refuses_conflicts() {
+        let card = TempDir::new().unwrap();
+        let dest = TempDir::new().unwrap();
+
+        let snap_a_rel = "3ds/Checkpoint/saves/0x000EC300 Zelda/20261215";
+        let snap_b_rel = "3ds/Checkpoint/saves/0x000AA100 Mario/20261215";
+        let snap_a = card.path().join(snap_a_rel);
+        let snap_b = card.path().join(snap_b_rel);
+        fs::create_dir_all(&snap_a).unwrap();
+        fs::create_dir_all(&snap_b).unwrap();
+
+        // Same-named snapshots in different subtrees + hidden save state + OS junk
+        fs::write(snap_a.join("save.dat"), b"ZELDA_DATA").unwrap();
+        fs::write(snap_a.join(".meta"), b"META_V1").unwrap();
+        fs::write(snap_a.join(".save_cfg"), b"CFG=1").unwrap();
+        fs::write(snap_a.join(".DS_Store"), b"JUNK").unwrap();
+        fs::write(snap_a.join("._save.dat"), b"APPLEDOUBLE").unwrap();
+
+        fs::write(snap_b.join("save.dat"), b"MARIO_DATA").unwrap();
+
+        let rep_a = export_save_snapshot(card.path(), snap_a_rel, dest.path()).unwrap();
+        let rep_b = export_save_snapshot(card.path(), snap_b_rel, dest.path()).unwrap();
+
+        assert_ne!(rep_a.export_dir, rep_b.export_dir);
+        assert_eq!(
+            fs::read(dest.path().join(snap_a_rel).join("save.dat")).unwrap(),
+            b"ZELDA_DATA"
+        );
+        assert_eq!(
+            fs::read(dest.path().join(snap_b_rel).join("save.dat")).unwrap(),
+            b"MARIO_DATA"
+        );
+        // Legitimate hidden save state MUST be preserved
+        assert_eq!(
+            fs::read(dest.path().join(snap_a_rel).join(".meta")).unwrap(),
+            b"META_V1"
+        );
+        assert_eq!(
+            fs::read(dest.path().join(snap_a_rel).join(".save_cfg")).unwrap(),
+            b"CFG=1"
+        );
+        // OS junk MUST be skipped and inventoried
+        assert!(!dest.path().join(snap_a_rel).join(".DS_Store").exists());
+        assert!(!dest.path().join(snap_a_rel).join("._save.dat").exists());
+        assert_eq!(rep_a.file_count, 3);
+        assert_eq!(
+            rep_a.excluded_entries,
+            vec![".DS_Store".to_string(), "._save.dat".to_string()]
+        );
+
+        let prov: serde_json::Value =
+            serde_json::from_slice(&fs::read(&rep_a.provenance_path).unwrap()).unwrap();
+        assert_eq!(prov["source_rel_path"], snap_a_rel);
+        assert_eq!(prov["files"].as_array().unwrap().len(), 3);
+        assert_eq!(prov["excluded_entries"].as_array().unwrap().len(), 2);
+
+        // Mutate source save.dat and attempt export to same dest -> must return conflict error
+        fs::write(snap_a.join("save.dat"), b"ZELDA_CHANGED").unwrap();
+        let err = export_save_snapshot(card.path(), snap_a_rel, dest.path()).unwrap_err();
+        assert!(err.contains("conflict"));
+        // Existing exported file remains undamaged
+        assert_eq!(
+            fs::read(dest.path().join(snap_a_rel).join("save.dat")).unwrap(),
+            b"ZELDA_DATA"
+        );
     }
 }

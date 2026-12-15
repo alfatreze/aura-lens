@@ -8,7 +8,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -59,6 +59,8 @@ pub struct EffectPackValidation {
     pub sprite_path: Option<String>,
     pub sprite_dims: Option<(u32, u32)>,
     pub layer_count: usize,
+    #[serde(default)]
+    pub sprite_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -321,13 +323,37 @@ pub fn discover_3ds_receivers(timeout: Duration) -> Result<Vec<Discovered3ds>, S
     Ok(results)
 }
 
-fn generate_nonce() -> [u8; 8] {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0x41555241);
-    let mix = (nanos as u64) ^ ((nanos >> 64) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    mix.to_be_bytes()
+fn generate_nonce() -> Result<[u8; 8], String> {
+    let mut f = File::open("/dev/urandom")
+        .map_err(|e| format!("Failed opening /dev/urandom for CSPRNG nonce: {e}"))?;
+    let mut nonce = [0u8; 8];
+    f.read_exact(&mut nonce)
+        .map_err(|e| format!("Failed reading CSPRNG nonce from /dev/urandom: {e}"))?;
+    Ok(nonce)
+}
+
+pub fn expected_push_ack(
+    pairing_code: &str,
+    nonce: &[u8; 8],
+    payload_sha256: &[u8; 32],
+) -> String {
+    let mut msg = Vec::with_capacity(3 + 8 + 32);
+    msg.extend_from_slice(b"OK|");
+    msg.extend_from_slice(nonce);
+    msg.extend_from_slice(payload_sha256);
+    let mac = hmac_sha256(pairing_code.as_bytes(), &msg);
+    format!("OK:{}", hex_encode_32(&mac))
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 pub fn hex_encode_32(bytes: &[u8; 32]) -> String {
@@ -392,12 +418,26 @@ pub fn validate_effect_pack_path(path: &Path) -> Result<EffectPackValidation, St
     let doc: BackdropEffectDoc = serde_json::from_str(&raw)
         .map_err(|e| format!("Invalid effect JSON: {e}"))?;
     validate_effect_doc(&doc)?;
+    if doc.id.contains("__") {
+        return Err(format!(
+            "Effect id '{}' cannot contain '__' delimiter",
+            doc.id
+        ));
+    }
 
     let mut sprite_path_opt = None;
     let mut sprite_dims = None;
+    let mut sprite_paths = Vec::new();
+    let mut seen_sprites = BTreeSet::new();
     if let Some(dir) = json_path.parent() {
         for layer in &doc.layers {
             if let Some(ref sp_name) = layer.sprite {
+                if sp_name.contains("__") {
+                    return Err(format!(
+                        "Effect '{}' sprite '{}' cannot contain '__' delimiter",
+                        doc.id, sp_name
+                    ));
+                }
                 let sp_path = dir.join(sp_name);
                 if !sp_path.is_file() {
                     return Err(format!(
@@ -407,9 +447,14 @@ pub fn validate_effect_pack_path(path: &Path) -> Result<EffectPackValidation, St
                     ));
                 }
                 let dims = read_sprite_dims_under_64(&sp_path)?;
-                sprite_path_opt = Some(sp_path.display().to_string());
-                sprite_dims = Some(dims);
-                break;
+                let sp_str = sp_path.display().to_string();
+                if sprite_path_opt.is_none() {
+                    sprite_path_opt = Some(sp_str.clone());
+                    sprite_dims = Some(dims);
+                }
+                if seen_sprites.insert(sp_str.clone()) {
+                    sprite_paths.push(sp_str);
+                }
             }
         }
     }
@@ -421,6 +466,7 @@ pub fn validate_effect_pack_path(path: &Path) -> Result<EffectPackValidation, St
         sprite_path: sprite_path_opt,
         sprite_dims,
         layer_count: doc.layers.len(),
+        sprite_paths,
     })
 }
 
@@ -451,7 +497,8 @@ where
     } else {
         0
     };
-    let nonce = generate_nonce();
+    let nonce = generate_nonce()?;
+    let expected_ack = expected_push_ack(pairing_code, &nonce, &sha256);
     let header = encode_push_v2_header(
         kind,
         &wire_filename,
@@ -517,8 +564,10 @@ where
         .read_line(&mut ack)
         .map_err(|e| format!("Failed waiting for Aura 3DS final verification: {e}"))?;
     let trimmed = ack.trim().to_string();
-    if trimmed != "OK" {
-        return Err(format!("Aura 3DS rejected push: {trimmed}"));
+    if !constant_time_eq(trimmed.as_bytes(), expected_ack.as_bytes()) {
+        return Err(format!(
+            "Aura 3DS rejected push or failed ACK authentication: {trimmed}"
+        ));
     }
 
     Ok(PushReport {
@@ -546,8 +595,8 @@ where
         let reports = push_effect_pack_v2(host_port, pairing_code, file_path, on_progress)?;
         return reports
             .into_iter()
-            .next()
-            .ok_or_else(|| "Effect pack produced no transfer report".to_string());
+            .find(|r| r.kind == PushKind::EffectJson)
+            .ok_or_else(|| "Effect pack produced no effect.json transfer report".to_string());
     }
     let filename = file_path
         .file_name()
@@ -559,7 +608,8 @@ where
     })
 }
 
-/// Validates and pushes an `effect.json` pack (plus its optional `<= 64x64` sprite) to `/_aura/effects/<id>/`.
+/// Validates and pushes an `effect.json` pack (pushing all `<= 64x64` sprites first, then `effect.json`)
+/// to `/_aura/effects/<id>/`.
 pub fn push_effect_pack_v2<F>(
     host_port: &str,
     pairing_code: &str,
@@ -570,23 +620,22 @@ where
     F: FnMut(u64, u64),
 {
     let info = validate_effect_pack_path(effect_path)?;
+    if info.id.contains("__") {
+        return Err(format!("Effect id '{}' cannot contain '__'", info.id));
+    }
     let mut reports = Vec::new();
-    let wire_json_name = format!("{}.json", info.id);
-    reports.push(push_file_with_kind_and_name(
-        host_port,
-        pairing_code,
-        Path::new(&info.effect_json_path),
-        PushKind::EffectJson,
-        wire_json_name,
-        |d, t| on_progress(d, t),
-    )?);
 
-    if let Some(ref sp_str) = info.sprite_path {
+    for sp_str in &info.sprite_paths {
         let sp_path = Path::new(sp_str);
         let sp_file = sp_path
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| "Invalid sprite filename".to_string())?;
+        if sp_file.contains("__") {
+            return Err(format!(
+                "Sprite filename '{sp_file}' cannot contain '__' delimiter"
+            ));
+        }
         let wire_sp_name = format!("{}__{}", info.id, sp_file);
         reports.push(push_file_with_kind_and_name(
             host_port,
@@ -597,6 +646,16 @@ where
             |d, t| on_progress(d, t),
         )?);
     }
+
+    let wire_json_name = format!("{}.json", info.id);
+    reports.push(push_file_with_kind_and_name(
+        host_port,
+        pairing_code,
+        Path::new(&info.effect_json_path),
+        PushKind::EffectJson,
+        wire_json_name,
+        |d, t| on_progress(d, t),
+    )?);
 
     Ok(reports)
 }
@@ -807,6 +866,8 @@ mod tests {
             assert_eq!(hdr[5], PushKind::Cia as u8);
             let name_len = u16::from_be_bytes([hdr[6], hdr[7]]) as usize;
             let size = u64::from_be_bytes(hdr[8..16].try_into().unwrap());
+            let mut nonce = [0u8; 8];
+            nonce.copy_from_slice(&hdr[24..32]);
             let mut expected_sha = [0u8; 32];
             expected_sha.copy_from_slice(&hdr[32..64]);
 
@@ -826,7 +887,9 @@ mod tests {
             let actual_sha: [u8; 32] = Sha256::digest(&rx_payload).into();
             assert_eq!(actual_sha, expected_sha);
 
-            sock.write_all(b"OK\n").unwrap();
+            let ack = expected_push_ack("654321", &nonce, &actual_sha);
+            sock.write_all(format!("{ack}\n").as_bytes()).unwrap();
+            ack
         });
 
         let mut progress_updates = Vec::new();
@@ -835,9 +898,10 @@ mod tests {
         })
         .unwrap();
 
-        handle.join().unwrap();
+        let expected_ack = handle.join().unwrap();
         assert_eq!(report.bytes_sent, 150_000);
-        assert_eq!(report.server_ack, "OK");
+        assert_eq!(report.server_ack, expected_ack);
+        assert!(report.server_ack.starts_with("OK:"));
         assert_eq!(report.sha256_hex.len(), 64);
         assert_eq!(progress_updates.last().copied().unwrap(), (150_000, 150_000));
     }
@@ -947,6 +1011,8 @@ mod tests {
                 sock.read_exact(&mut hdr).unwrap();
                 let name_len = u16::from_be_bytes([hdr[6], hdr[7]]) as usize;
                 let size = u64::from_be_bytes(hdr[8..16].try_into().unwrap());
+                let mut nonce = [0u8; 8];
+                nonce.copy_from_slice(&hdr[24..32]);
                 let mut name_buf = vec![0u8; name_len];
                 sock.read_exact(&mut name_buf).unwrap();
                 received_kinds.push(hdr[5]);
@@ -954,7 +1020,9 @@ mod tests {
                 sock.write_all(b"ACCEPT\n").unwrap();
                 let mut payload = vec![0u8; size as usize];
                 sock.read_exact(&mut payload).unwrap();
-                sock.write_all(b"OK\n").unwrap();
+                let sha: [u8; 32] = Sha256::digest(&payload).into();
+                let ack = expected_push_ack("123456", &nonce, &sha);
+                sock.write_all(format!("{ack}\n").as_bytes()).unwrap();
             }
             (received_kinds, received_names)
         });
@@ -962,7 +1030,163 @@ mod tests {
         let reports = push_effect_pack_v2(&addr.to_string(), "123456", &fx_dir, |_, _| {}).unwrap();
         let (kinds, names) = handle.join().unwrap();
         assert_eq!(reports.len(), 2);
-        assert_eq!(kinds, vec![PushKind::EffectJson as u8, PushKind::EffectSprite as u8]);
-        assert_eq!(names, vec!["starburst.json", "starburst__star.png"]);
+        assert_eq!(kinds, vec![PushKind::EffectSprite as u8, PushKind::EffectJson as u8]);
+        assert_eq!(names, vec!["starburst__star.png", "starburst.json"]);
+    }
+
+    #[test]
+    fn push_v2_rejects_unauthenticated_or_tampered_ack_and_uses_csprng_nonces() {
+        let n1 = generate_nonce().unwrap();
+        let n2 = generate_nonce().unwrap();
+        assert_ne!(n1, n2);
+
+        let td = TempDir::new().unwrap();
+        let nds_path = td.path().join("Demo.nds");
+        fs::write(&nds_path, b"NDS_DATA").unwrap();
+
+        // 1. Bare "OK" rejected
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut hdr = [0u8; PUSH_V2_HEADER_SIZE];
+            sock.read_exact(&mut hdr).unwrap();
+            let name_len = u16::from_be_bytes([hdr[6], hdr[7]]) as usize;
+            let size = u64::from_be_bytes(hdr[8..16].try_into().unwrap());
+            let mut drain = vec![0u8; name_len];
+            sock.read_exact(&mut drain).unwrap();
+            sock.write_all(b"ACCEPT\n").unwrap();
+            let mut payload = vec![0u8; size as usize];
+            sock.read_exact(&mut payload).unwrap();
+            sock.write_all(b"OK\n").unwrap();
+        });
+        let err = push_file_to_3ds(&addr.to_string(), "123456", &nds_path, |_, _| {}).unwrap_err();
+        handle.join().unwrap();
+        assert!(err.contains("ACK authentication"));
+
+        // 2. Tampered MAC rejected
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let handle2 = thread::spawn(move || {
+            let (mut sock, _) = listener2.accept().unwrap();
+            let mut hdr = [0u8; PUSH_V2_HEADER_SIZE];
+            sock.read_exact(&mut hdr).unwrap();
+            let name_len = u16::from_be_bytes([hdr[6], hdr[7]]) as usize;
+            let size = u64::from_be_bytes(hdr[8..16].try_into().unwrap());
+            let mut drain = vec![0u8; name_len];
+            sock.read_exact(&mut drain).unwrap();
+            sock.write_all(b"ACCEPT\n").unwrap();
+            let mut payload = vec![0u8; size as usize];
+            sock.read_exact(&mut payload).unwrap();
+            let fake_ack = format!("OK:{}", "00".repeat(32));
+            sock.write_all(format!("{fake_ack}\n").as_bytes()).unwrap();
+        });
+        let err2 = push_file_to_3ds(&addr2.to_string(), "123456", &nds_path, |_, _| {}).unwrap_err();
+        handle2.join().unwrap();
+        assert!(err2.contains("ACK authentication"));
+    }
+
+    #[test]
+    fn effect_pack_validates_all_sprites_rejects_double_underscore_and_pushes_sprites_first() {
+        let td = TempDir::new().unwrap();
+        let fx_dir = td.path().join("twinkle");
+        fs::create_dir_all(&fx_dir).unwrap();
+
+        let write_tiny_png = |path: &Path| {
+            let file = File::create(path).unwrap();
+            let mut enc = png::Encoder::new(file, 4, 4);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(&vec![255u8; 4 * 4 * 4]).unwrap();
+        };
+
+        write_tiny_png(&fx_dir.join("a.png"));
+        write_tiny_png(&fx_dir.join("b.png"));
+
+        // Second sprite missing must fail validation (not skipped after first!)
+        fs::write(
+            fx_dir.join("effect.json"),
+            r#"{
+              "schemaVersion": 1,
+              "id": "twinkle",
+              "name": "Twinkle",
+              "layers": [
+                { "kind": "particles", "shape": "sprite", "sprite": "a.png" },
+                { "kind": "particles", "shape": "sprite", "sprite": "missing_b.png" }
+              ]
+            }"#,
+        )
+        .unwrap();
+        assert!(validate_effect_pack_path(&fx_dir).is_err());
+
+        // Double-underscore in id or sprite filename rejected
+        fs::write(
+            fx_dir.join("effect.json"),
+            r#"{
+              "schemaVersion": 1,
+              "id": "bad__id",
+              "name": "Twinkle",
+              "layers": [
+                { "kind": "particles", "shape": "sprite", "sprite": "a.png" }
+              ]
+            }"#,
+        )
+        .unwrap();
+        assert!(validate_effect_pack_path(&fx_dir).is_err());
+
+        // Valid 2-sprite pack pushes both sprites BEFORE effect.json
+        fs::write(
+            fx_dir.join("effect.json"),
+            r#"{
+              "schemaVersion": 1,
+              "id": "twinkle",
+              "name": "Twinkle",
+              "layers": [
+                { "kind": "particles", "shape": "sprite", "sprite": "a.png" },
+                { "kind": "particles", "shape": "sprite", "sprite": "b.png" }
+              ]
+            }"#,
+        )
+        .unwrap();
+        let val = validate_effect_pack_path(&fx_dir).unwrap();
+        assert_eq!(val.sprite_paths.len(), 2);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let mut received = Vec::new();
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut hdr = [0u8; PUSH_V2_HEADER_SIZE];
+                sock.read_exact(&mut hdr).unwrap();
+                let name_len = u16::from_be_bytes([hdr[6], hdr[7]]) as usize;
+                let size = u64::from_be_bytes(hdr[8..16].try_into().unwrap());
+                let mut nonce = [0u8; 8];
+                nonce.copy_from_slice(&hdr[24..32]);
+                let mut name_buf = vec![0u8; name_len];
+                sock.read_exact(&mut name_buf).unwrap();
+                received.push((hdr[5], String::from_utf8(name_buf).unwrap()));
+                sock.write_all(b"ACCEPT\n").unwrap();
+                let mut payload = vec![0u8; size as usize];
+                sock.read_exact(&mut payload).unwrap();
+                let sha: [u8; 32] = Sha256::digest(&payload).into();
+                let ack = expected_push_ack("123456", &nonce, &sha);
+                sock.write_all(format!("{ack}\n").as_bytes()).unwrap();
+            }
+            received
+        });
+
+        let reports = push_effect_pack_v2(&addr.to_string(), "123456", &fx_dir, |_, _| {}).unwrap();
+        let received = handle.join().unwrap();
+        assert_eq!(reports.len(), 3);
+        assert_eq!(
+            received,
+            vec![
+                (PushKind::EffectSprite as u8, "twinkle__a.png".into()),
+                (PushKind::EffectSprite as u8, "twinkle__b.png".into()),
+                (PushKind::EffectJson as u8, "twinkle.json".into()),
+            ]
+        );
     }
 }

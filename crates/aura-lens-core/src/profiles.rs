@@ -8,8 +8,14 @@ use std::fs;
 use std::path::Path;
 
 pub const PROFILES_SCHEMA_VERSION: u32 = 1;
+pub const FAVORITES_SCHEMA_VERSION: u32 = 1;
+pub const PLAYTIME_SCHEMA_VERSION: u32 = 1;
+pub const MAX_APPLIED_PLAYTIME_SESSIONS: usize = 64;
 pub const MAX_AVATAR_ID: u8 = 11;
 pub const MAX_PROFILES: usize = 8;
+pub const AURA_KEY_SDK_SOFT_RESET: u16 = 0x030C; // L | R | START | SELECT
+pub const AURA_KEY_SLIPPERSTREE_RTS_A: u16 = 0x0381; // L | R | DOWN | A
+pub const AURA_KEY_SLIPPERSTREE_RTS_B: u16 = 0x0382; // L | R | DOWN | B
 pub const AURA_DEFAULT_QUICK_RETURN: u16 = 0x0B80; // L | R | DOWN | Y
 
 pub const PROFILES_MANIFEST_REL: &str = "_aura/profiles/profiles.json";
@@ -275,6 +281,61 @@ pub fn is_valid_kid_lock_pin(pin: &str) -> bool {
     })
 }
 
+/// Validates non-colliding QuickReturn, IGM, and RTS hotkeys across Pico-Loader forks,
+/// matching `aura_validate_hotkey_set` in `aura-core/include/aura/aura_hotkeys.h` bit-for-bit.
+pub fn validate_hotkey_set(quick_return: u16, igm: u16, rts: u16) -> Result<(), CoreError> {
+    const VALID_MASK: u16 = 0x0FFF;
+    if (quick_return & !VALID_MASK) != 0 || (igm & !VALID_MASK) != 0 || (rts & !VALID_MASK) != 0 {
+        return Err(CoreError::new(
+            ErrorCode::Serialization,
+            "Hotkey bitmask uses unsupported key bits",
+        ));
+    }
+
+    if (quick_return != 0 && quick_return.count_ones() < 2)
+        || (igm != 0 && igm.count_ones() < 2)
+        || (rts != 0 && rts.count_ones() < 2)
+    {
+        return Err(CoreError::new(
+            ErrorCode::Serialization,
+            "Hotkeys require at least 2 simultaneous buttons",
+        ));
+    }
+
+    if quick_return == AURA_KEY_SDK_SOFT_RESET
+        || igm == AURA_KEY_SDK_SOFT_RESET
+        || rts == AURA_KEY_SDK_SOFT_RESET
+    {
+        return Err(CoreError::new(
+            ErrorCode::Serialization,
+            "Combo collides with SDK Soft Reset (L+R+START+SELECT)",
+        ));
+    }
+
+    if (quick_return != 0 && igm != 0 && quick_return == igm)
+        || (quick_return != 0 && rts != 0 && quick_return == rts)
+        || (igm != 0 && rts != 0 && igm == rts)
+    {
+        return Err(CoreError::new(
+            ErrorCode::Serialization,
+            "Duplicate hotkey combo across QuickReturn / IGM / RTS",
+        ));
+    }
+
+    if quick_return == AURA_KEY_SLIPPERSTREE_RTS_A
+        || quick_return == AURA_KEY_SLIPPERSTREE_RTS_B
+        || igm == AURA_KEY_SLIPPERSTREE_RTS_A
+        || igm == AURA_KEY_SLIPPERSTREE_RTS_B
+    {
+        return Err(CoreError::new(
+            ErrorCode::Serialization,
+            "Combo conflicts with slipperstree RTS (L+R+Down+A/B)",
+        ));
+    }
+
+    Ok(())
+}
+
 /// Validates and normalizes a kid-lock PIN combo (`""` or 4 uppercase chars in `[UDLRABXY]`).
 pub fn validate_kid_lock_pin(pin: &str) -> Result<String, CoreError> {
     if !is_valid_kid_lock_pin(pin) {
@@ -349,9 +410,318 @@ pub fn clamp_user_profile(p: &mut UserProfile) {
         p.language_override = -1;
     }
     p.exit_combo_keys &= 0x0FFF;
-    if p.exit_combo_keys.count_ones() < 2 {
+    if p.exit_combo_keys == 0 || validate_hotkey_set(p.exit_combo_keys, 0, 0).is_err() {
         p.exit_combo_keys = AURA_DEFAULT_QUICK_RETURN;
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileFavoritesDoc {
+    pub schema_version: u32,
+    pub uid8: String,
+    pub keys: Vec<String>,
+}
+
+fn push_unique_nonempty(out: &mut Vec<String>, candidate: String) {
+    if !candidate.is_empty() && !out.iter().any(|existing| existing == &candidate) {
+        out.push(candidate);
+    }
+}
+
+/// Parses both legacy bare JSON array (`["/roms/nds/A.nds", ...]`) and canonical
+/// `{ "schemaVersion": 1, "uid8": "...", "keys": [...] }` formats.
+pub fn parse_profile_favorites_json(raw: &str) -> Result<Vec<String>, CoreError> {
+    let val: serde_json::Value = serde_json::from_str(raw).map_err(|e| {
+        CoreError::new(
+            ErrorCode::Serialization,
+            format!("Invalid favorites.json format: {e}"),
+        )
+    })?;
+
+    let mut keys = Vec::new();
+    match val {
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                let s = item.as_str().ok_or_else(|| {
+                    CoreError::new(
+                        ErrorCode::Serialization,
+                        "favorites.json array entries must be strings.",
+                    )
+                })?;
+                push_unique_nonempty(&mut keys, s.to_string());
+            }
+        }
+        serde_json::Value::Object(map) => {
+            if let Some(sv) = map.get("schemaVersion") {
+                let v = sv.as_u64().ok_or_else(|| {
+                    CoreError::new(
+                        ErrorCode::Serialization,
+                        "favorites.json schemaVersion must be a positive integer.",
+                    )
+                })?;
+                if v != u64::from(FAVORITES_SCHEMA_VERSION) {
+                    return Err(CoreError::new(
+                        ErrorCode::Serialization,
+                        format!("Unsupported favorites schemaVersion {v} (expected {FAVORITES_SCHEMA_VERSION})."),
+                    ));
+                }
+            }
+            let arr = map
+                .get("keys")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| {
+                    CoreError::new(
+                        ErrorCode::Serialization,
+                        "favorites.json object must contain a 'keys' array.",
+                    )
+                })?;
+            for item in arr {
+                let s = item.as_str().ok_or_else(|| {
+                    CoreError::new(
+                        ErrorCode::Serialization,
+                        "favorites.json 'keys' entries must be strings.",
+                    )
+                })?;
+                push_unique_nonempty(&mut keys, s.to_string());
+            }
+        }
+        _ => {
+            return Err(CoreError::new(
+                ErrorCode::Serialization,
+                "favorites.json must be a JSON object or array.",
+            ));
+        }
+    }
+    Ok(keys)
+}
+
+/// Serializes canonical `{ "schemaVersion": 1, "uid8": "...", "keys": [...] }` favorites JSON.
+pub fn serialize_profile_favorites_json(uid8: &str, keys: &[String]) -> Result<String, CoreError> {
+    let mut unique = Vec::with_capacity(keys.len());
+    for k in keys {
+        push_unique_nonempty(&mut unique, k.clone());
+    }
+    let doc = ProfileFavoritesDoc {
+        schema_version: FAVORITES_SCHEMA_VERSION,
+        uid8: sanitize_uid8(uid8),
+        keys: unique,
+    };
+    serde_json::to_string_pretty(&doc).map_err(|e| {
+        CoreError::new(
+            ErrorCode::Serialization,
+            format!("Failed serializing favorites.json: {e}"),
+        )
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfilePlaytimeEntry {
+    #[serde(alias = "gameCode", alias = "code")]
+    pub id: String,
+    #[serde(default)]
+    pub play_count: u32,
+    #[serde(default, alias = "minutes")]
+    pub play_minutes: u32,
+}
+
+fn default_playtime_schema_version() -> u32 {
+    PLAYTIME_SCHEMA_VERSION
+}
+
+fn default_owner_uid8() -> String {
+    "owner001".into()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfilePlaytimeDoc {
+    #[serde(default = "default_playtime_schema_version")]
+    pub schema_version: u32,
+    #[serde(default = "default_owner_uid8")]
+    pub uid8: String,
+    #[serde(default)]
+    pub applied_sessions: Vec<String>,
+    pub entries: Vec<ProfilePlaytimeEntry>,
+}
+
+impl Default for ProfilePlaytimeDoc {
+    fn default() -> Self {
+        Self {
+            schema_version: PLAYTIME_SCHEMA_VERSION,
+            uid8: default_owner_uid8(),
+            applied_sessions: Vec::new(),
+            entries: Vec::new(),
+        }
+    }
+}
+
+/// Parses canonical `playtime.json` (`{ "schemaVersion": 1, "uid8": "...", "appliedSessions": [...], "entries": [...] }`)
+/// or legacy map layout (`{ "AMCE": 15 }`).
+pub fn parse_profile_playtime_json(raw: &str) -> Result<ProfilePlaytimeDoc, CoreError> {
+    let val: serde_json::Value = serde_json::from_str(raw).map_err(|e| {
+        CoreError::new(
+            ErrorCode::Serialization,
+            format!("Invalid playtime.json format: {e}"),
+        )
+    })?;
+    let obj = val.as_object().ok_or_else(|| {
+        CoreError::new(
+            ErrorCode::Serialization,
+            "playtime.json must be a JSON object.",
+        )
+    })?;
+
+    if obj.contains_key("entries") {
+        let mut doc: ProfilePlaytimeDoc = serde_json::from_value(val).map_err(|e| {
+            CoreError::new(
+                ErrorCode::Serialization,
+                format!("Invalid playtime.json fields: {e}"),
+            )
+        })?;
+        if doc.schema_version < 1 {
+            return Err(CoreError::new(
+                ErrorCode::Serialization,
+                format!("Unsupported playtime schemaVersion {}", doc.schema_version),
+            ));
+        }
+        doc.uid8 = sanitize_uid8(&doc.uid8);
+        let mut dedup_sessions = Vec::with_capacity(doc.applied_sessions.len());
+        for sid in doc.applied_sessions {
+            push_unique_nonempty(&mut dedup_sessions, sid);
+        }
+        doc.applied_sessions = dedup_sessions;
+        doc.entries.retain(|e| !e.id.is_empty());
+        return Ok(doc);
+    }
+
+    // Legacy flat key->minutes JSON object (e.g. `{"AMCE": 15}`)
+    let mut entries = Vec::new();
+    for (k, v) in obj {
+        if matches!(k.as_str(), "schemaVersion" | "uid8" | "appliedSessions") {
+            continue;
+        }
+        let mins = v.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| {
+            CoreError::new(
+                ErrorCode::Serialization,
+                format!("Invalid legacy playtime.json minutes for '{k}'"),
+            )
+        })?;
+        if !k.is_empty() {
+            entries.push(ProfilePlaytimeEntry {
+                id: k.clone(),
+                play_count: if mins > 0 { 1 } else { 0 },
+                play_minutes: mins,
+            });
+        }
+    }
+    Ok(ProfilePlaytimeDoc {
+        schema_version: PLAYTIME_SCHEMA_VERSION,
+        uid8: obj
+            .get("uid8")
+            .and_then(|v| v.as_str())
+            .map(sanitize_uid8)
+            .unwrap_or_else(default_owner_uid8),
+        applied_sessions: Vec::new(),
+        entries,
+    })
+}
+
+/// Parses legacy `playtime.txt` (`<CODE>=<MINUTES>`) without 32 KiB truncation.
+pub fn parse_legacy_playtime_txt(raw: &str, uid8: &str) -> ProfilePlaytimeDoc {
+    let mut doc = ProfilePlaytimeDoc {
+        schema_version: PLAYTIME_SCHEMA_VERSION,
+        uid8: sanitize_uid8(uid8),
+        applied_sessions: Vec::new(),
+        entries: Vec::new(),
+    };
+    for raw_line in raw.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((code_part, val_part)) = line.split_once('=') else {
+            continue;
+        };
+        let code = code_part.trim();
+        if code.is_empty() {
+            continue;
+        }
+        let mins: u32 = val_part.trim().parse::<u32>().unwrap_or(0);
+        if let Some(existing) = doc.entries.iter_mut().find(|e| e.id == code) {
+            existing.play_minutes = existing.play_minutes.max(mins);
+        } else {
+            doc.entries.push(ProfilePlaytimeEntry {
+                id: code.to_string(),
+                play_count: if mins > 0 { 1 } else { 0 },
+                play_minutes: mins,
+            });
+        }
+    }
+    doc
+}
+
+pub fn credit_playtime_session_idempotent(
+    doc: &mut ProfilePlaytimeDoc,
+    id: &str,
+    add_minutes: u32,
+    session_id: &str,
+) -> bool {
+    if id.is_empty() {
+        return false;
+    }
+    if !session_id.is_empty() && doc.applied_sessions.iter().any(|s| s == session_id) {
+        return false;
+    }
+    if let Some(entry) = doc.entries.iter_mut().find(|e| e.id == id) {
+        entry.play_count = entry.play_count.saturating_add(1);
+        entry.play_minutes = entry.play_minutes.saturating_add(add_minutes);
+    } else {
+        doc.entries.push(ProfilePlaytimeEntry {
+            id: id.to_string(),
+            play_count: 1,
+            play_minutes: add_minutes,
+        });
+    }
+    if !session_id.is_empty() {
+        doc.applied_sessions.push(session_id.to_string());
+        if doc.applied_sessions.len() > MAX_APPLIED_PLAYTIME_SESSIONS {
+            let excess = doc.applied_sessions.len() - MAX_APPLIED_PLAYTIME_SESSIONS;
+            doc.applied_sessions.drain(..excess);
+        }
+    }
+    true
+}
+
+pub fn lookup_playtime_minutes(doc: &ProfilePlaytimeDoc, id: &str) -> u32 {
+    doc.entries
+        .iter()
+        .find(|e| e.id == id)
+        .map(|e| e.play_minutes)
+        .unwrap_or(0)
+}
+
+/// Serializes canonical `playtime.json` preserving all entries.
+pub fn serialize_profile_playtime_json(doc: &ProfilePlaytimeDoc) -> Result<String, CoreError> {
+    let clean = ProfilePlaytimeDoc {
+        schema_version: PLAYTIME_SCHEMA_VERSION,
+        uid8: sanitize_uid8(&doc.uid8),
+        applied_sessions: doc.applied_sessions.clone(),
+        entries: doc
+            .entries
+            .iter()
+            .filter(|e| !e.id.is_empty() && !(e.play_count == 0 && e.play_minutes == 0))
+            .cloned()
+            .collect(),
+    };
+    serde_json::to_string_pretty(&clean).map_err(|e| {
+        CoreError::new(
+            ErrorCode::Serialization,
+            format!("Failed serializing playtime.json: {e}"),
+        )
+    })
 }
 
 /// Strips `sdmc:`, `sd:`, or `fat:` drive prefixes case-insensitively,
@@ -2334,5 +2704,84 @@ mod tests {
             ]
         }TRAILING"#;
         assert!(parse_profiles_manifest(trailing).is_err());
+    }
+
+    #[test]
+    fn hotkey_validation_matches_golden_vectors_and_clamps_profile_collisions() {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct HotkeyVector {
+            name: String,
+            quick_return_mask: u16,
+            igm_mask: u16,
+            rts_mask: u16,
+            valid: bool,
+        }
+        #[derive(Deserialize)]
+        struct HotkeyVectorFile {
+            vectors: Vec<HotkeyVector>,
+        }
+
+        let raw = include_str!("../../../../aura-core/schemas/golden/hotkey_validation_vectors.json");
+        let parsed: HotkeyVectorFile = serde_json::from_str(raw).unwrap();
+        assert!(!parsed.vectors.is_empty());
+        for v in &parsed.vectors {
+            assert_eq!(
+                validate_hotkey_set(v.quick_return_mask, v.igm_mask, v.rts_mask).is_ok(),
+                v.valid,
+                "golden vector '{}' mismatch",
+                v.name
+            );
+        }
+
+        for colliding in [
+            AURA_KEY_SDK_SOFT_RESET,
+            AURA_KEY_SLIPPERSTREE_RTS_A,
+            AURA_KEY_SLIPPERSTREE_RTS_B,
+            0x0001,
+            0x0000,
+        ] {
+            let mut p = default_owner_profile();
+            p.exit_combo_keys = colliding;
+            clamp_user_profile(&mut p);
+            assert_eq!(p.exit_combo_keys, AURA_DEFAULT_QUICK_RETURN);
+            assert!(validate_hotkey_set(p.exit_combo_keys, 0, 0).is_ok());
+        }
+    }
+
+    #[test]
+    fn favorites_and_playtime_round_trip_across_legacy_and_canonical_formats() {
+        // Legacy bare JSON array -> canonical object -> round-trip
+        let legacy_fav = r#"["/roms/nds/A.nds", "000400000011C400", "/roms/nds/A.nds", ""]"#;
+        let fav_keys = parse_profile_favorites_json(legacy_fav).unwrap();
+        assert_eq!(
+            fav_keys,
+            vec!["/roms/nds/A.nds".to_string(), "000400000011C400".to_string()]
+        );
+        let canon_fav = serialize_profile_favorites_json("Alice!!", &fav_keys).unwrap();
+        assert_eq!(parse_profile_favorites_json(&canon_fav).unwrap(), fav_keys);
+        assert!(parse_profile_favorites_json(r#"{"schemaVersion":1}"#).is_err());
+
+        // Legacy >32 KiB playtime.txt -> canonical playtime.json -> round-trip & idempotency
+        let mut large_txt = String::new();
+        for i in 0..4500 {
+            large_txt.push_str(&format!("G{}=12\n", 1000 + i));
+        }
+        assert!(large_txt.len() > 36 * 1024);
+        let mut pt_doc = parse_legacy_playtime_txt(&large_txt, "alice002");
+        assert_eq!(pt_doc.entries.len(), 4500);
+        assert!(credit_playtime_session_idempotent(&mut pt_doc, "AMCE", 15, "sess_01"));
+        assert!(!credit_playtime_session_idempotent(&mut pt_doc, "AMCE", 15, "sess_01"));
+        assert_eq!(lookup_playtime_minutes(&pt_doc, "AMCE"), 15);
+        assert_eq!(lookup_playtime_minutes(&pt_doc, "G5499"), 12);
+
+        let pt_json = serialize_profile_playtime_json(&pt_doc).unwrap();
+        let mut round_pt = parse_profile_playtime_json(&pt_json).unwrap();
+        assert_eq!(round_pt.entries.len(), 4501);
+        assert!(!credit_playtime_session_idempotent(&mut round_pt, "AMCE", 15, "sess_01"));
+
+        // Legacy map playtime.json also parses cleanly
+        let legacy_map = parse_profile_playtime_json(r#"{"AMCE": 22}"#).unwrap();
+        assert_eq!(lookup_playtime_minutes(&legacy_map, "AMCE"), 22);
     }
 }
