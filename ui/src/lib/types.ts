@@ -466,6 +466,17 @@ export interface CatalogShellSpec {
   is_brick_risk: boolean;
 }
 
+export type PushKind = 'cia' | 'nds_rom' | 'theme_json' | 'cover_bmp';
+
+export interface PushReport {
+  host_port: string;
+  filename: string;
+  kind: PushKind;
+  bytes_sent: number;
+  crc32: number;
+  server_ack: string;
+}
+
 export function formatBytes(bytes: number): string {
   if (!bytes || bytes <= 0) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];

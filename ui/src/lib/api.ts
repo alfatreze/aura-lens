@@ -31,6 +31,7 @@ import type {
   MigrationPlan,
   PackBundle,
   ProgressEvent,
+  PushReport,
   Region,
   ResolvedArtifact,
   ShellFamily,
@@ -309,4 +310,43 @@ export async function removeShell(
 ): Promise<SwitcherStatus> {
   if (!isTauriRuntime()) return mockInspectSwitcher(cardPath);
   return invoke<SwitcherStatus>('remove_shell', { cardPath, target, shellId });
+}
+
+export async function pickPushFile(): Promise<string | null> {
+  if (!isTauriRuntime()) return '/Users/demo/AuraDemo.cia';
+  const result = await open({
+    directory: false,
+    multiple: false,
+    title: 'Select 3DS CIA, DS ROM (.nds), Theme (.json), or Cover (.bmp)',
+    filters: [
+      {
+        name: 'Aura 3DS Packages',
+        extensions: ['cia', 'nds', 'json', 'bmp'],
+      },
+    ],
+  });
+  return typeof result === 'string' ? result : null;
+}
+
+export async function pushFileTo3ds(
+  hostPort: string,
+  filePath: string,
+  autoInstallDelete: boolean,
+): Promise<PushReport> {
+  const filename = filePath.split('/').pop() ?? filePath;
+  if (!isTauriRuntime()) {
+    return {
+      host_port: hostPort,
+      filename,
+      kind: 'cia',
+      bytes_sent: 1048576,
+      crc32: 0x9e3779b9,
+      server_ack: 'OK (mock Aura Push)',
+    };
+  }
+  return invoke<PushReport>('push_file_to_3ds', {
+    hostPort,
+    filePath,
+    autoInstallDelete,
+  });
 }

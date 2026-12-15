@@ -29,6 +29,7 @@
   import BrowseCardView from './lib/views/BrowseCardView.svelte';
   import GuidedFlowView from './lib/views/GuidedFlowView.svelte';
   import OverviewAndPlansView from './lib/views/OverviewAndPlansView.svelte';
+  import Push3dsView from './lib/views/Push3dsView.svelte';
   import SwitcherView from './lib/views/SwitcherView.svelte';
   import {
     formatBytes,
@@ -54,7 +55,7 @@
   let report = $state<CardReport | null>(null);
   let inspectError = $state<string | null>(null);
 
-  let activeTab = $state<'overview' | 'switcher' | 'browse'>('overview');
+  let activeTab = $state<'overview' | 'switcher' | 'browse' | 'push3ds'>('overview');
   let inventory = $state<CardInventory | null>(null);
   let browsing = $state(false);
   let browseError = $state<string | null>(null);
@@ -546,6 +547,15 @@
           <Icon name="sliders" size={15} />
           <span>Browse &amp; Configure</span>
         </button>
+        <button
+          type="button"
+          class={`nav-item ${activeTab === 'push3ds' ? 'active' : ''}`}
+          aria-current={activeTab === 'push3ds' ? 'page' : undefined}
+          onclick={() => (activeTab = 'push3ds')}
+        >
+          <Icon name="download" size={15} />
+          <span>Push to 3DS</span>
+        </button>
       {:else}
         <button
           type="button"
@@ -621,7 +631,9 @@
               ? 'Browse & Configure'
               : activeTab === 'switcher'
                 ? 'Lumen Switcher'
-                : 'Card Overview'}
+                : activeTab === 'push3ds'
+                  ? 'Push to 3DS'
+                  : 'Card Overview'}
           </h1>
           {#if selectedPath}
             <span class="path-pill mono" title={selectedPath}>{selectedPath}</span>
@@ -644,7 +656,9 @@
       {/if}
     </header>
 
-    {#if inspectError}
+    {#if !selectedPlan && activeTab === 'push3ds'}
+      <Push3dsView />
+    {:else if inspectError}
       <div class="notice danger" style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
         <div class="notice-row">
           <span class="notice-icon"><Icon name="warning" size={16} /></span>
