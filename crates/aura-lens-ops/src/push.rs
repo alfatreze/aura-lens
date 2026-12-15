@@ -1290,4 +1290,68 @@ mod tests {
             b"TWL_BRIDGE_BYTES"
         );
     }
+
+    #[test]
+    fn ui_public_assets_cover_every_referenced_icon_and_preview() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let ui_dir = manifest_dir.join("../../ui");
+        let ui_src = ui_dir.join("src");
+        let ui_public = ui_dir.join("public");
+
+        fn collect_src_files(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    collect_src_files(&path, out);
+                } else if matches!(
+                    path.extension().and_then(|e| e.to_str()),
+                    Some("svelte" | "ts" | "js")
+                ) {
+                    out.push(path);
+                }
+            }
+        }
+
+        let mut src_files = Vec::new();
+        collect_src_files(&ui_src, &mut src_files);
+        assert!(!src_files.is_empty());
+
+        let mut refs = std::collections::BTreeSet::new();
+        for file in src_files {
+            let txt = fs::read_to_string(&file).unwrap();
+            for quote in ['\'', '"'] {
+                let mut rest = txt.as_str();
+                let prefix = format!("{quote}/");
+                while let Some(idx) = rest.find(&prefix) {
+                    let after = &rest[idx + 1..];
+                    if let Some(end) = after.find(quote) {
+                        let cand = &after[..end];
+                        if cand == "/app-icon.png"
+                            || (cand.starts_with("/previews/") && cand.ends_with(".svg"))
+                        {
+                            refs.insert(cand.trim_start_matches('/').to_string());
+                        }
+                        rest = &after[end + 1..];
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+
+        assert!(
+            refs.contains("app-icon.png") && refs.len() >= 30,
+            "expected app-icon.png and preview SVGs in ui/src, got {refs:?}"
+        );
+
+        for rel in &refs {
+            let full = ui_public.join(rel);
+            assert!(full.is_file(), "Missing UI static asset: {}", full.display());
+            assert!(
+                fs::metadata(&full).unwrap().len() > 0,
+                "Empty UI static asset: {}",
+                full.display()
+            );
+        }
+    }
 }
