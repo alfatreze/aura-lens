@@ -1,1 +1,1 @@
-{"default":{"identifier":"default","description":"Capabilities for DS Doctor main window.","local":true,"windows":["main"],"permissions":["core:default","core:event:default","core:window:allow-set-theme","dialog:default"]}}
+{"default":{"identifier":"default","description":"Capabilities for Aura Lens main window.","local":true,"windows":["main"],"permissions":["core:default","core:event:default","core:window:allow-set-theme","dialog:default"]}}

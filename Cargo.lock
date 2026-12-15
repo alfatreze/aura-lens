@@ -89,6 +89,56 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
+name = "aura-lens"
+version = "0.1.0"
+dependencies = [
+ "aura-lens-core",
+ "aura-lens-ops",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-dialog",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "aura-lens-cli"
+version = "0.1.0"
+dependencies = [
+ "aura-lens-core",
+ "aura-lens-ops",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "aura-lens-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+]
+
+[[package]]
+name = "aura-lens-ops"
+version = "0.1.0"
+dependencies = [
+ "aura-lens-core",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sysinfo",
+ "tempfile",
+ "tokio",
+ "zip",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -693,56 +743,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 dependencies = [
  "serde",
-]
-
-[[package]]
-name = "ds-doctor"
-version = "0.1.0"
-dependencies = [
- "ds-doctor-core",
- "ds-doctor-ops",
- "serde",
- "serde_json",
- "tauri",
- "tauri-build",
- "tauri-plugin-dialog",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "ds-doctor-cli"
-version = "0.1.0"
-dependencies = [
- "ds-doctor-core",
- "ds-doctor-ops",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "ds-doctor-core"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
-]
-
-[[package]]
-name = "ds-doctor-ops"
-version = "0.1.0"
-dependencies = [
- "ds-doctor-core",
- "reqwest 0.12.28",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "sysinfo",
- "tempfile",
- "tokio",
- "zip",
 ]
 
 [[package]]

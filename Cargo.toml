@@ -1,8 +1,8 @@
 [workspace]
 members = [
-    "crates/ds-doctor-core",
-    "crates/ds-doctor-ops",
-    "crates/ds-doctor-cli",
+    "crates/aura-lens-core",
+    "crates/aura-lens-ops",
+    "crates/aura-lens-cli",
     "src-tauri",
 ]
 resolver = "2"

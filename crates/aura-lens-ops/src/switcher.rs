@@ -3,7 +3,7 @@ use crate::github::{
     build_client, cached_artifact_path, download_and_cache, fetch_akmenu_next_asset_by_id,
     fetch_latest_release, fetch_pico_loader_asset, fetch_sanrax_ysmenu_asset,
 };
-use ds_doctor_core::{
+use aura_lens_core::{
     BootHotkey, CatalogShellSpec, DeviceTarget, ShellEntry, ShellFamily, SwitcherConfig,
     SwitcherStatus, boot_entry_rel_path, builtin_shell_catalog, contains_switcher_marker,
     inspect_switcher as core_inspect_switcher, is_ysmenu_brick_risk, sanitize_shell_id,
@@ -16,7 +16,7 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 use zip::ZipArchive;
 
-const EMBEDDED_SWITCHER_NDS: &[u8] = include_bytes!("../../../packs/hydra_switcher/HYDRA_SWITCHER.nds");
+const EMBEDDED_SWITCHER_NDS: &[u8] = include_bytes!("../../../packs/lumen/LUMEN_SWITCHER.nds");
 
 fn unix_now() -> u64 {
     SystemTime::now()
@@ -314,7 +314,7 @@ pub fn get_shell_catalog(target: DeviceTarget) -> Vec<CatalogShellSpec> {
     builtin_shell_catalog(target)
 }
 
-pub fn detect_local_sakura_build() -> Option<String> {
+pub fn detect_local_aura_lite_build() -> Option<String> {
     let workspace_parent = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(|p| p.parent())
@@ -323,12 +323,12 @@ pub fn detect_local_sakura_build() -> Option<String> {
     let candidates = [
         workspace_parent
             .as_ref()
-            .map(|p| p.join("sakura-infinite/LAUNCHER.nds")),
+            .map(|p| p.join("aura-lite/LAUNCHER.nds")),
         workspace_parent
             .as_ref()
-            .map(|p| p.join("Sakura-Infinite/LAUNCHER.nds")),
+            .map(|p| p.join("sakura-infinite/LAUNCHER.nds")),
         Some(PathBuf::from(
-            "/Users/abel.santos/Downloads/DEV PROJECTS/ds-ecosystem/sakura-infinite/LAUNCHER.nds",
+            "/Users/abel.santos/Downloads/DEV PROJECTS/ds-ecosystem/aura-lite/LAUNCHER.nds",
         )),
     ];
     for cand in candidates.into_iter().flatten() {
@@ -337,6 +337,10 @@ pub fn detect_local_sakura_build() -> Option<String> {
         }
     }
     None
+}
+
+pub fn detect_local_sakura_build() -> Option<String> {
+    detect_local_aura_lite_build()
 }
 
 pub fn inspect_switcher(card_path: &Path, target: DeviceTarget) -> Result<SwitcherStatus, String> {
@@ -504,7 +508,7 @@ pub async fn add_community_shell(
         && !matches!(target, DeviceTarget::M3dsReal | DeviceTarget::M3iZeroG003)
     {
         return Err(
-            "Original M3 Sakura 1.49a only runs on M3DS Real / M3i Zero hardware — choose Sakura Infinite instead!"
+            "Original M3 Sakura 1.49a only runs on M3DS Real / M3i Zero hardware — choose Aura Lite instead!"
                 .into(),
         );
     }
@@ -513,12 +517,12 @@ pub async fn add_community_shell(
 
     let client = build_client()?;
     let (family, default_name, version_tag, staged_nds_bytes, notes) = match catalog_id.as_str() {
-        "sakura_infinite" => {
-            let local_path = detect_local_sakura_build().ok_or_else(|| {
-                "Local Sakura-Infinite/LAUNCHER.nds was not found on disk — use 'Import Custom .nds' to select your built LAUNCHER.nds.".to_string()
+        "aura_lite" | "sakura_infinite" => {
+            let local_path = detect_local_aura_lite_build().ok_or_else(|| {
+                "Local aura-lite/LAUNCHER.nds was not found on disk — use 'Import Custom .nds' to select your built LAUNCHER.nds.".to_string()
             })?;
             let bytes = fs::read(&local_path)
-                .map_err(|e| format!("Failed reading Sakura Infinite build {local_path}: {e}"))?;
+                .map_err(|e| format!("Failed reading Aura Lite build {local_path}: {e}"))?;
             if let Some(repo_root) = Path::new(&local_path).parent()
                 && repo_root.join("_pico/themes").is_dir()
             {
@@ -526,11 +530,11 @@ pub async fn add_community_shell(
                 copy_extracted_tree(repo_root, "_pico/themes", card_path, "_pico/themes")?;
             }
             (
-                ShellFamily::SakuraInfinite,
-                "Sakura Infinite".to_string(),
-                custom_version.unwrap_or_else(|| "sakura-inf".into()),
+                ShellFamily::AuraLite,
+                "Aura Lite".to_string(),
+                custom_version.unwrap_or_else(|| "1.0.0".into()),
                 bytes,
-                "Built from Sakura-Infinite workspace".to_string(),
+                "Built from aura-lite workspace".to_string(),
             )
         }
         "pico_launcher" => {
@@ -776,7 +780,7 @@ pub async fn add_community_shell(
                     None
                 }
             })?;
-            return Err("M3 Sakura /SYSTEM firmware was staged cleanly onto your card. Original M3 Sakura 1.49a uses M3 hardware /SYSTEM/g6dsload.eng rather than a chainloadable .nds — use Sakura Infinite inside Switcher or the Dual-Boot plan in Overview to boot original Sakura.".into());
+            return Err("M3 Sakura /SYSTEM firmware was staged cleanly onto your card. Original M3 Sakura 1.49a uses M3 hardware /SYSTEM/g6dsload.eng rather than a chainloadable .nds — use Aura Lite inside Lumen or the Dual-Boot plan in Overview to boot original Sakura.".into());
         }
         _ => return Err(format!("Unknown catalog shell '{catalog_id}'")),
     };

@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 
-use ds_doctor_core::{
+use aura_lens_core::{
     BootHotkey, BootWithoutSdResult, ConsoleCheckInput, ConsoleModel, DeviceTarget,
     MigrationPhaseId, Region, ResolvedArtifact, ShellFamily, build_migration_plan, inspect_card,
     inspect_card_for_target, inspect_switcher,
 };
-use ds_doctor_ops::{executor, github, switcher};
+use aura_lens_ops::{executor, github, switcher};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -15,14 +15,14 @@ use std::process;
 fn print_help() {
     println!(
         "\
-ds-doctor — Nintendo 3DS & DS flashcart inspector, planner, Hydra Switcher deployer, and UF2 flasher
+aura-lens — Nintendo 3DS & DS flashcart inspector, planner, Lumen deployer, and UF2 flasher
 
 USAGE:
-  ds-doctor inspect <card_path> [--json]
-  ds-doctor plan <card_path> --phase <phase1|phase2|phase3|update-luma> [--boots-to-home-menu] [--firmware <ver>] [--cleanup] [--json]
-  ds-doctor setup-switcher <card_path> <dspico|m3ds>
-  ds-doctor flash-uf2 <uf2_volume>
-  ds-doctor --help
+  aura-lens inspect <card_path> [--json]
+  aura-lens plan <card_path> --phase <phase1|phase2|phase3|update-luma> [--boots-to-home-menu] [--firmware <ver>] [--cleanup] [--json]
+  aura-lens setup-switcher <card_path> <dspico|m3ds>
+  aura-lens flash-uf2 <uf2_volume>
+  aura-lens --help
 "
     );
 }
@@ -82,13 +82,13 @@ async fn run_setup_switcher(
             .map(|st| st.shells.iter().any(|sh| sh.entry.family == family && sh.file_exists))
             .unwrap_or(false)
     };
-    if !has_shell(ShellFamily::SakuraInfinite) {
+    if !has_shell(ShellFamily::AuraLite) {
         switcher::add_community_shell(
             cache_dir,
             card_path,
             target,
-            "sakura_infinite".into(),
-            Some("sakura-inf".into()),
+            "aura_lite".into(),
+            Some("1.0.0".into()),
             BootHotkey::None,
             true,
         )
@@ -130,7 +130,7 @@ async fn run_setup_switcher(
 
     let status = inspect_switcher(card_path, target).map_err(|e| e.message)?;
     println!(
-        "Hydra Switcher: installed={} (/{}), pico_loader={}, default={:?}, shells={}",
+        "Lumen Switcher: installed={} (/{}), pico_loader={}, default={:?}, shells={}",
         status.switcher_installed,
         status.boot_entry_rel_path,
         status.has_pico_loader_runtime,
@@ -267,7 +267,7 @@ fn main() {
                             && (sw.switcher_installed || !sw.shells.is_empty())
                         {
                             println!(
-                                "Hydra Switcher: installed={} (/{}), pico_loader={}, default={:?}, shells={}",
+                                "Lumen Switcher: installed={} (/{}), pico_loader={}, default={:?}, shells={}",
                                 sw.switcher_installed,
                                 sw.boot_entry_rel_path,
                                 sw.has_pico_loader_runtime,

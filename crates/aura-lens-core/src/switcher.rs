@@ -12,7 +12,8 @@ pub const DEFAULT_LOADER_DIR: &str = "/_pico";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ShellFamily {
-    SakuraInfinite,
+    #[serde(alias = "sakura_infinite", alias = "SakuraInfinite")]
+    AuraLite,
     PicoLauncher,
     AkmenuNext,
     TwilightMenu,
@@ -26,7 +27,7 @@ pub enum ShellFamily {
 impl ShellFamily {
     pub fn label(self) -> &'static str {
         match self {
-            Self::SakuraInfinite => "Sakura Infinite",
+            Self::AuraLite => "Aura Lite",
             Self::PicoLauncher => "Pico-Launcher",
             Self::AkmenuNext => "AKMenu-Next",
             Self::TwilightMenu => "TWiLight Menu++",
@@ -345,12 +346,12 @@ pub fn builtin_shell_catalog(target: DeviceTarget) -> Vec<CatalogShellSpec> {
     let ys_brick = is_ysmenu_brick_risk(target);
     vec![
         CatalogShellSpec {
-            id: "sakura_infinite".into(),
-            name: "Sakura Infinite".into(),
-            family: ShellFamily::SakuraInfinite,
-            tagline: "M3 Sakura kinetic touch UI + 3DS HOME features".into(),
-            description: "Modern 60 fps Sakura UI with Gift Wrap, Game Notes, Activity Log, multi-slot saves, and L+R+SELECT return-to-switcher shortcut.".into(),
-            default_version_hint: "local-dev".into(),
+            id: "aura_lite".into(),
+            name: "Aura Lite".into(),
+            family: ShellFamily::AuraLite,
+            tagline: "Aura 2.0 kinetic touch UI + 3DS HOME features".into(),
+            description: "Modern 60 fps DS launcher with Gift Unwrap, Game Notes, Activity Log, multi-slot saves, and L+R+SELECT return-to-Lumen shortcut.".into(),
+            default_version_hint: "1.0.0".into(),
             runtime_dirs: vec!["_pico".into()],
             source_kind: "local_build".into(),
             compatible: true,
@@ -426,7 +427,7 @@ pub fn builtin_shell_catalog(target: DeviceTarget) -> Vec<CatalogShellSpec> {
             incompatibility_reason: if matches!(target, DeviceTarget::M3dsReal | DeviceTarget::M3iZeroG003) {
                 None
             } else {
-                Some("Original M3 Sakura hardware firmware only initializes on M3DS Real / M3i Zero carts (use Sakura Infinite on DSpico & universal carts!).".into())
+                Some("Original M3 Sakura hardware firmware only initializes on M3DS Real / M3i Zero carts (use Aura Lite on DSpico & universal carts!).".into())
             },
             is_brick_risk: false,
         },
@@ -447,7 +448,11 @@ pub fn builtin_shell_catalog(target: DeviceTarget) -> Vec<CatalogShellSpec> {
 }
 
 pub fn contains_switcher_marker(bytes: &[u8]) -> bool {
-    const MARKERS: [&[u8]; 2] = [b"HYDRA SWITCHER", b"DS MULTI-SHELL SWITCHER"];
+    const MARKERS: [&[u8]; 3] = [
+        b"LUMEN SWITCHER",
+        b"HYDRA SWITCHER",
+        b"DS MULTI-SHELL SWITCHER",
+    ];
     MARKERS.iter().any(|marker| {
         bytes
             .windows(marker.len())
@@ -592,8 +597,8 @@ mod tests {
         assert!(sanitize_shell_id("a/b").is_err());
         assert!(sanitize_shell_id("").is_err());
         assert_eq!(
-            sanitize_shell_id("Sakura Infinite v1.2!").unwrap(),
-            "sakura-infinite-v1.2"
+            sanitize_shell_id("Aura Lite v1.2!").unwrap(),
+            "aura-lite-v1.2"
         );
     }
 
@@ -618,17 +623,17 @@ mod tests {
         )
         .unwrap();
 
-        fs::create_dir_all(root.join("_switcher/shells/sakura-v1")).unwrap();
-        fs::write(root.join("_switcher/shells/sakura-v1/boot.nds"), vec![0u8; 1024]).unwrap();
+        fs::create_dir_all(root.join("_switcher/shells/aura-lite-v1")).unwrap();
+        fs::write(root.join("_switcher/shells/aura-lite-v1/boot.nds"), vec![0u8; 1024]).unwrap();
 
         let cfg = SwitcherConfig {
-            default_id: Some("sakura-v1".into()),
+            default_id: Some("aura-lite-v1".into()),
             shells: vec![ShellEntry {
-                id: "sakura-v1".into(),
-                name: "Sakura Infinite".into(),
+                id: "aura-lite-v1".into(),
+                name: "Aura Lite".into(),
                 version: "1.0".into(),
-                family: ShellFamily::SakuraInfinite,
-                nds_path: "/_switcher/shells/sakura-v1/boot.nds".into(),
+                family: ShellFamily::AuraLite,
+                nds_path: "/_switcher/shells/aura-lite-v1/boot.nds".into(),
                 loader_dir: "/_pico".into(),
                 hotkey: BootHotkey::A,
                 enabled: true,
@@ -687,10 +692,20 @@ mod tests {
 
     #[test]
     fn switcher_marker_matches_case_insensitively() {
+        assert!(contains_switcher_marker(b"BIN LUMEN SWITCHER DATA"));
+        assert!(contains_switcher_marker(b"BIN Lumen Switcher DATA"));
         assert!(contains_switcher_marker(b"BIN HYDRA SWITCHER DATA"));
         assert!(contains_switcher_marker(b"BIN Hydra Switcher DATA"));
         assert!(contains_switcher_marker(b"BIN DS MULTI-SHELL SWITCHER DATA"));
         assert!(contains_switcher_marker(b"BIN DS Multi-Shell Switcher DATA"));
         assert!(!contains_switcher_marker(b"Regular Pico-Launcher binary"));
+    }
+
+    #[test]
+    fn shell_family_accepts_legacy_sakura_infinite_alias() {
+        let fam: ShellFamily = serde_json::from_str("\"sakura_infinite\"").unwrap();
+        assert_eq!(fam, ShellFamily::AuraLite);
+        let fam_new: ShellFamily = serde_json::from_str("\"aura_lite\"").unwrap();
+        assert_eq!(fam_new, ShellFamily::AuraLite);
     }
 }

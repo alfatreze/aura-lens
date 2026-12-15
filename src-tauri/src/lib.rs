@@ -1,23 +1,23 @@
 #![forbid(unsafe_code)]
 
-use ds_doctor_core::{
+use aura_lens_core::{
     BootHotkey, CardInventory, CardReport, CatalogShellSpec, ConsoleCheckInput, ConsoleModel,
     DeviceTarget, MigrationPhaseId, MigrationPlan, PackBundle, Region, ResolvedArtifact,
     ShellFamily, SwitcherConfig, SwitcherStatus, browse_card as core_browse_card,
     build_migration_plan as core_build_plan, builtin_3ds_pack, builtin_packs,
     inspect_card_for_target as core_inspect_card_for_target, validate_editable_config_path,
 };
-use ds_doctor_ops::executor::{
+use aura_lens_ops::executor::{
     BackupMode, BackupReport, ConfigSaveReport, ExecuteConfirmation, ExecutionReport,
     ProgressEvent, backup_card, execute_plan, resume_backup_card,
     save_config_file as executor_save_config,
 };
-use ds_doctor_ops::github::{
+use aura_lens_ops::github::{
     UpstreamCheckResult, check_and_fetch_upstream_for_target,
     stage_local_uf2 as host_stage_local_uf2,
 };
-use ds_doctor_ops::switcher;
-use ds_doctor_ops::volumes::{
+use aura_lens_ops::switcher;
+use aura_lens_ops::volumes::{
     VolumeInfo, eject_volume as os_eject_volume, list_volumes as os_list_volumes,
     reveal_in_finder as os_reveal_in_finder,
 };
@@ -146,7 +146,7 @@ async fn run_backup_card(
             Path::new(&dest_dir),
             mode,
             |ev: ProgressEvent| {
-                let _ = app.emit("ds-doctor://progress", ev);
+                let _ = app.emit("aura-lens://progress", ev);
             },
         )
     })
@@ -167,7 +167,7 @@ async fn run_resume_backup_card(
             Path::new(&backup_dir),
             mode,
             |ev: ProgressEvent| {
-                let _ = app.emit("ds-doctor://progress", ev);
+                let _ = app.emit("aura-lens://progress", ev);
             },
         )
     })
@@ -198,7 +198,7 @@ async fn run_execute_plan(
                 confirm_deletes,
             },
             |ev: ProgressEvent| {
-                let _ = app.emit("ds-doctor://progress", ev);
+                let _ = app.emit("aura-lens://progress", ev);
             },
         )
     })
@@ -435,5 +435,5 @@ pub fn run() {
             remove_shell,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running DS Doctor");
+        .expect("error while running Aura Lens");
 }

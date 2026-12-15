@@ -1,5 +1,5 @@
 use crate::github::cached_artifact_path;
-use ds_doctor_core::{
+use aura_lens_core::{
     MigrationPlan, PlanOp, ResolvedArtifact, sha256_hex, validate_editable_config_path,
     validate_rel_path, validate_safe_delete_path,
 };
@@ -399,7 +399,7 @@ where
         sweep_backup_temps(&canon_dest);
         canon_dest.clone()
     } else {
-        canon_dest.join(format!("ds-doctor-backup-{}", unix_timestamp()))
+        canon_dest.join(format!("aura-lens-backup-{}", unix_timestamp()))
     };
 
     let files_total = files.len() as u64;
@@ -1232,7 +1232,7 @@ pub fn save_config_file(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ds_doctor_core::{
+    use aura_lens_core::{
         BootWithoutSdResult, ConsoleCheckInput, MigrationPhaseId, build_migration_plan,
         inspect_card,
     };

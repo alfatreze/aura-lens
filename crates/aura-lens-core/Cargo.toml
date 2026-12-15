@@ -1,9 +1,9 @@
 [package]
-name = "ds-doctor-core"
+name = "aura-lens-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Pure, wasm32-safe 3DS SD card inspection and migration planning engine for DS Doctor and Tau Omega."
+description = "Pure, wasm32-safe 3DS/DS SD card inspection and migration planning engine for Aura Lens."
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

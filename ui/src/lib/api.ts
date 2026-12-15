@@ -180,7 +180,7 @@ export async function ejectVolume(path: string): Promise<string> {
 
 export async function onProgress(cb: (ev: ProgressEvent) => void): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return () => {};
-  return listen<ProgressEvent>('ds-doctor://progress', (event) => cb(event.payload));
+  return listen<ProgressEvent>('aura-lens://progress', (event) => cb(event.payload));
 }
 
 export async function browseCard(cardPath: string): Promise<CardInventory> {

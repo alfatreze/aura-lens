@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "DS Doctor",
+  "productName": "Aura Lens",
   "version": "0.1.0",
-  "identifier": "dev.tau.dsdoctor",
+  "identifier": "dev.tau.auralens",
   "build": {
     "beforeDevCommand": {
       "script": "npm run dev",
@@ -18,7 +18,7 @@
   "app": {
     "windows": [
       {
-        "title": "DS Doctor",
+        "title": "Aura Lens",
         "width": 1140,
         "height": 760,
         "minWidth": 900,

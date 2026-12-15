@@ -2,5 +2,5 @@
 #![forbid(unsafe_code)]
 
 fn main() {
-    ds_doctor::run();
+    aura_lens::run();
 }

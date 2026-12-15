@@ -336,7 +336,7 @@
   async function handleResumeBackup(existingDir?: string) {
     if (!selectedPath) return;
     const dir =
-      existingDir ?? (await pickFolder('Select Partial DS Doctor Backup Folder to Resume'));
+      existingDir ?? (await pickFolder('Select Partial Aura Lens Backup Folder to Resume'));
     if (!dir) return;
     backupBusy = true;
     backupError = null;
@@ -443,7 +443,7 @@
     <div class="brand">
       <img src="/app-icon.png" alt="" class="brand-icon" width="36" height="36" />
       <div>
-        <div class="brand-title">DS Doctor</div>
+        <div class="brand-title">Aura Lens</div>
         <div class="brand-sub">DS &amp; 3DS Upgrader</div>
       </div>
     </div>
@@ -535,7 +535,7 @@
           onclick={() => (activeTab = 'switcher')}
         >
           <Icon name="swap" size={15} />
-          <span>Hydra Switcher</span>
+          <span>Lumen Switcher</span>
         </button>
         <button
           type="button"
@@ -620,7 +620,7 @@
             {activeTab === 'browse'
               ? 'Browse & Configure'
               : activeTab === 'switcher'
-                ? 'Hydra Switcher'
+                ? 'Lumen Switcher'
                 : 'Card Overview'}
           </h1>
           {#if selectedPath}

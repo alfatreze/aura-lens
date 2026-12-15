@@ -1,13 +1,13 @@
 [package]
-name = "ds-doctor"
+name = "aura-lens"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Tauri 2 desktop host for DS Doctor."
+description = "Tauri 2 desktop host for Aura Lens."
 
 [dependencies]
-ds-doctor-core = { path = "../crates/ds-doctor-core" }
-ds-doctor-ops = { path = "../crates/ds-doctor-ops" }
+aura-lens-core = { path = "../crates/aura-lens-core" }
+aura-lens-ops = { path = "../crates/aura-lens-ops" }
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }

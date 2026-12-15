@@ -238,7 +238,7 @@ export function mockBuildPlan(
 export function mockBackup(resumed = false, mode: BackupMode = 'full'): BackupReport {
   const bytes = mode === 'essential' ? 240000000 : 29100000000;
   return {
-    backup_dir: '/Users/demo/Backups/ds-doctor-backup-mock',
+    backup_dir: '/Users/demo/Backups/aura-lens-backup-mock',
     backup_mode: mode,
     files_copied: resumed ? 420 : 1420,
     files_skipped: resumed ? 1000 : 0,
@@ -247,7 +247,7 @@ export function mockBackup(resumed = false, mode: BackupMode = 'full'): BackupRe
     bytes_total: bytes,
     completed: true,
     resumed,
-    manifest_path: '/Users/demo/Backups/ds-doctor-backup-mock/backup-manifest.json',
+    manifest_path: '/Users/demo/Backups/aura-lens-backup-mock/backup-manifest.json',
     paused_reason: null,
   };
 }
@@ -256,7 +256,7 @@ export function mockExecute(plan: MigrationPlan): ExecutionReport {
   return {
     plan_id: plan.plan_id,
     card_path: '/Volumes/N3DS-MOCK',
-    journal_path: `/tmp/ds-doctor-journal-${plan.plan_id}.json`,
+    journal_path: `/tmp/aura-lens-journal-${plan.plan_id}.json`,
     records: plan.operations.map((op) => ({
       label: op.op,
       status: op.op === 'delete_rel_path' ? 'deleted' : 'verified',
@@ -385,12 +385,12 @@ export function mockSaveConfig(relPath: string, content: string): ConfigSaveRepo
 export function mockShellCatalog(target: string): CatalogShellSpec[] {
   return [
     {
-      id: 'sakura_infinite',
-      name: 'Sakura Infinite',
-      family: 'sakura_infinite',
-      tagline: 'M3 Sakura kinetic touch UI + 3DS HOME features',
-      description: 'Built from local Sakura-Infinite workspace.',
-      default_version_hint: 'sakura-inf',
+      id: 'aura_lite',
+      name: 'Aura Lite',
+      family: 'aura_lite',
+      tagline: 'Aura 2.0 kinetic touch UI + 3DS HOME features',
+      description: 'Built from local aura-lite workspace.',
+      default_version_hint: '1.0.0',
       runtime_dirs: ['_pico'],
       source_kind: 'local_build',
       compatible: true,
@@ -429,7 +429,7 @@ export function mockShellCatalog(target: string): CatalogShellSpec[] {
 export function mockInspectSwitcher(cardPath: string): SwitcherStatus {
   const config: SwitcherConfig = {
     schema_version: 1,
-    default_id: 'sakura-infinite',
+    default_id: 'aura-lite',
     menu_hotkey: 'SELECT',
     autoboot_mode: 'instant',
     countdown_sec: 2,
@@ -437,11 +437,11 @@ export function mockInspectSwitcher(cardPath: string): SwitcherStatus {
     last_booted_id: null,
     shells: [
       {
-        id: 'sakura-infinite',
-        name: 'Sakura Infinite',
-        version: 'sakura-inf',
-        family: 'sakura_infinite',
-        nds_path: '/_switcher/shells/sakura-infinite/boot.nds',
+        id: 'aura-lite',
+        name: 'Aura Lite',
+        version: '1.0.0',
+        family: 'aura_lite',
+        nds_path: '/_switcher/shells/aura-lite/boot.nds',
         loader_dir: '/_pico',
         hotkey: 'A',
         enabled: true,

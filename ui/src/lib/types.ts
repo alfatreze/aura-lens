@@ -380,6 +380,7 @@ export interface ConfigSaveReport {
 }
 
 export type ShellFamily =
+  | 'aura_lite'
   | 'sakura_infinite'
   | 'pico_launcher'
   | 'akmenu_next'

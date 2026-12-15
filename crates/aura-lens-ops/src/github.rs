@@ -1,4 +1,4 @@
-use ds_doctor_core::{
+use aura_lens_core::{
     ConsoleModel, DeviceTarget, MigrationPhaseId, Region, ResolvedArtifact, sha256_hex,
     soundhax_filename,
 };
@@ -60,7 +60,7 @@ pub fn validate_github_url(raw_url: &str) -> Result<reqwest::Url, String> {
 
 pub(crate) fn build_client() -> Result<Client, String> {
     Client::builder()
-        .user_agent("ds-doctor/0.1 (Tau-Omega-compatible)")
+        .user_agent("aura-lens/0.1 (Tau-Omega-compatible)")
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() > 5 {
                 return attempt.error("Too many redirects");

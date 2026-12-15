@@ -63,7 +63,7 @@
   ];
 
   const FAMILIES: Array<{ value: ShellFamily; label: string }> = [
-    { value: 'sakura_infinite', label: 'Sakura Infinite' },
+    { value: 'aura_lite', label: 'Aura Lite' },
     { value: 'pico_launcher', label: 'Pico-Launcher' },
     { value: 'akmenu_next', label: 'AKMenu-Next (Wood)' },
     { value: 'twilight_menu', label: 'TWiLight Menu++' },
@@ -94,7 +94,7 @@
   let localNdsPath = $state('');
   let localName = $state('');
   let localVersion = $state('test-v1');
-  let localFamily = $state<ShellFamily>('sakura_infinite');
+  let localFamily = $state<ShellFamily>('aura_lite');
   let localLoaderDir = $state('/_pico');
   let localHotkey = $state<BootHotkey>('none');
   let localSetDefault = $state(false);
@@ -140,14 +140,14 @@
   }
 
   async function handleInstallSwitcher() {
-    busyLabel = 'Installing Hydra Switcher & runtime…';
+    busyLabel = 'Installing Lumen Switcher & runtime…';
     errorMsg = null;
     successMsg = null;
     try {
       const next = await installSwitcherBootloader(cardPath, target, ensurePicoLoader);
       applyStatus(
         next,
-        `Hydra Switcher staged cleanly at /${next.boot_entry_rel_path}.`,
+        `Lumen Switcher staged cleanly at /${next.boot_entry_rel_path}.`,
       );
     } catch (e) {
       errorMsg = String(e);
@@ -322,7 +322,7 @@
   {#if loading && !status}
     <div class="activity-banner">
       <Spinner size={16} />
-      <span>Inspecting Hydra Switcher configuration…</span>
+      <span>Inspecting Lumen Switcher configuration…</span>
     </div>
   {/if}
 
@@ -357,10 +357,10 @@
       <div class="hero-top">
         <div>
           <div class="eyebrow">Multi-Shell / Multi-Loader Bootloader</div>
-          <h2>Hydra Switcher &amp; Version Selector</h2>
+          <h2>Lumen Switcher &amp; Version Selector</h2>
           <p class="muted" style="margin: 4px 0 0; font-size: 13px;">
             Boot directly into your default shell, hold a button on startup to jump into a test build,
-            or open Hydra Switcher from inside <strong>Sakura Infinite</strong> with
+            or open Lumen from inside <strong>Aura Lite</strong> with
             <span class="mono">L + R + SELECT</span>.
           </p>
         </div>
@@ -372,14 +372,14 @@
             onclick={handleInstallSwitcher}
           >
             <Icon name="swap" size={15} />
-            {status.switcher_installed ? 'Update Hydra Switcher' : 'Install Hydra Switcher'}
+            {status.switcher_installed ? 'Update Lumen Switcher' : 'Install Lumen Switcher'}
           </Button>
         </div>
       </div>
 
       <div class="status-pills">
         <Badge tone={status.switcher_installed ? 'accent' : 'warn'}>
-          {status.switcher_installed ? 'Hydra Switcher Ready' : 'Hydra Switcher Not Installed'}
+          {status.switcher_installed ? 'Lumen Switcher Ready' : 'Lumen Not Installed'}
         </Badge>
         <Badge tone={status.has_pico_loader_runtime ? 'accent' : 'warn'}>
           {status.has_pico_loader_runtime ? 'Pico-Loader Runtime Ready' : 'Pico-Loader Runtime Missing'}
@@ -511,7 +511,7 @@
         <div><strong>Boot normal:</strong> Auto-boots Default</div>
         <div><strong>Hold shell hotkey:</strong> Instant-boots that build</div>
         <div><strong>Hold {status.config.menu_hotkey}:</strong> Opens Switcher Menu</div>
-        <div><strong>In Sakura Infinite:</strong> <span class="mono">L+R+SELECT</span> opens Switcher</div>
+        <div><strong>In Aura Lite:</strong> <span class="mono">L+R+SELECT</span> opens Switcher</div>
       </div>
     </section>
 
@@ -639,7 +639,7 @@
 
       <div class="catalog-grid">
         {#each catalog as spec}
-          {@const localReady = spec.id === 'sakura_infinite' ? !!localSakuraPath : true}
+          {@const localReady = (spec.id === 'aura_lite' || spec.id === 'sakura_infinite') ? !!localSakuraPath : true}
           <div class={`catalog-card ${!spec.compatible ? 'locked' : ''}`}>
             <div class="catalog-head">
               <strong>{spec.name}</strong>
@@ -660,7 +660,7 @@
             {/if}
             <div class="catalog-foot">
               <Button
-                variant={spec.id === 'sakura_infinite' && localReady ? 'primary' : 'secondary'}
+                variant={(spec.id === 'aura_lite' || spec.id === 'sakura_infinite') && localReady ? 'primary' : 'secondary'}
                 size="xs"
                 disabled={!spec.compatible || !localReady || !!busyLabel}
                 onclick={() => openAddCatalogModal(spec)}
@@ -696,7 +696,7 @@
 
           <label class="field">
             <span class="field-label">Display Name</span>
-            <input class="input" type="text" placeholder="Sakura Infinite" bind:value={localName} />
+            <input class="input" type="text" placeholder="Aura Lite" bind:value={localName} />
           </label>
 
           <label class="field">

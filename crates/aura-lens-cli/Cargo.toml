@@ -1,0 +1,19 @@
+[package]
+name = "aura-lens-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unified CLI for Aura Lens inspection, planning, Lumen Switcher setup, and DSpico UF2 flashing."
+
+[[bin]]
+name = "aura-lens"
+path = "src/main.rs"
+
+[dependencies]
+aura-lens-core = { path = "../aura-lens-core" }
+aura-lens-ops = { path = "../aura-lens-ops" }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true

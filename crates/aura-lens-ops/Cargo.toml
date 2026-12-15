@@ -1,12 +1,12 @@
 [package]
-name = "ds-doctor-ops"
+name = "aura-lens-ops"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Host-side download, SHA-256 verification, journaled execution, volume, and Hydra Switcher operations for DS Doctor."
+description = "Host-side download, SHA-256 verification, journaled execution, volume, and Lumen Switcher operations for Aura Lens."
 
 [dependencies]
-ds-doctor-core = { path = "../ds-doctor-core" }
+aura-lens-core = { path = "../aura-lens-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
