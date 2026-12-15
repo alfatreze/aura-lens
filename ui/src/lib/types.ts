@@ -683,8 +683,11 @@ export interface ActiveSaveOwnerRecord {
 }
 
 export interface PendingSwapJournal {
+  schemaVersion?: number;
   state: string;
+  phase?: string;
   titleIdHex: string;
+  mediaType?: number;
   fromUid: string;
   toUid: string;
   fileCount: number;

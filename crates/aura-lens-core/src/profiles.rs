@@ -95,16 +95,40 @@ pub struct ActiveSaveOwnerRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingSwapJournal {
+    #[serde(default, alias = "schema_version")]
+    pub schema_version: u32,
     #[serde(default)]
     pub state: String,
+    #[serde(default)]
+    pub phase: String,
     #[serde(alias = "title_id_hex", alias = "titleId", alias = "title_id")]
     pub title_id_hex: String,
+    #[serde(default, alias = "media_type")]
+    pub media_type: u8,
     #[serde(default, alias = "from_uid", alias = "fromUid8", alias = "from_uid8")]
     pub from_uid: String,
     #[serde(default, alias = "to_uid", alias = "toUid8", alias = "to_uid8")]
     pub to_uid: String,
     #[serde(default, alias = "file_count")]
     pub file_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveTreeEntry {
+    pub rel_path: String,
+    pub is_dir: bool,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveSnapshotManifest {
+    pub schema_version: u32,
+    pub title_id_hex: String,
+    pub file_count: u32,
+    pub dir_count: u32,
+    pub total_bytes: u64,
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -467,14 +491,31 @@ fn is_ignored_fs_entry(name: &str) -> bool {
         || name == ".fseventsd"
 }
 
-fn is_temp_atomic_name(name: &str) -> bool {
-    name.ends_with(".part") || name.ends_with(".bak")
+fn is_staging_dir_name(name: &str) -> bool {
+    name.ends_with(".part") || name.ends_with(".bak") || name.ends_with(".incoming")
 }
 
 fn is_valid_title_id_hex(raw: &str) -> bool {
     !raw.is_empty()
         && (raw.len() == 16 || raw.len() == 8)
         && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_strict_hex16_nonzero(raw: &str) -> bool {
+    raw.len() == 16
+        && raw.bytes().all(|b| b.is_ascii_hexdigit())
+        && raw.bytes().any(|b| b != b'0')
+}
+
+fn is_strict_uid8_token(raw: &str) -> bool {
+    !raw.is_empty() && raw.len() <= 8 && raw.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn is_valid_journal_phase(phase: &str) -> bool {
+    matches!(
+        phase,
+        "PREPARING" | "STAGED_A" | "COMMITTING_B" | "COMMITTED_B" | "FINALIZING"
+    )
 }
 
 /// Parses `<TITLEID>_<TIMESTAMP>` from a `.quarantine/` subdirectory name.
@@ -603,6 +644,62 @@ pub fn parse_active_save_owner_manifest(json: &str) -> Result<Vec<ActiveSaveOwne
     Ok(records)
 }
 
+/// Validates a `PendingSwapJournal` against `aura-core` v2 strict swap journal invariants.
+pub fn validate_swap_journal_strict(journal: &PendingSwapJournal) -> Result<(), CoreError> {
+    if journal.schema_version != 2 {
+        return Err(CoreError::new(
+            ErrorCode::Serialization,
+            format!(
+                "Unsupported swap journal schemaVersion {} (expected 2).",
+                journal.schema_version
+            ),
+        ));
+    }
+    if !is_valid_journal_phase(&journal.phase) {
+        return Err(CoreError::new(
+            ErrorCode::Serialization,
+            format!("Invalid swap journal phase '{}'.", journal.phase),
+        ));
+    }
+    if journal.media_type != 1 {
+        return Err(CoreError::new(
+            ErrorCode::Serialization,
+            format!(
+                "Unsupported swap journal mediaType {} (expected 1).",
+                journal.media_type
+            ),
+        ));
+    }
+    if !is_strict_hex16_nonzero(&journal.title_id_hex) {
+        return Err(CoreError::new(
+            ErrorCode::Serialization,
+            format!(
+                "Invalid swap journal titleIdHex '{}': expected 16 non-zero hex digits.",
+                journal.title_id_hex
+            ),
+        ));
+    }
+    if !is_strict_uid8_token(&journal.from_uid) || !is_strict_uid8_token(&journal.to_uid) {
+        return Err(CoreError::new(
+            ErrorCode::Serialization,
+            format!(
+                "Invalid swap journal profile UID ('{}' -> '{}'): expected 1..=8 ASCII alphanumeric chars.",
+                journal.from_uid, journal.to_uid
+            ),
+        ));
+    }
+    if journal.from_uid.eq_ignore_ascii_case(&journal.to_uid) {
+        return Err(CoreError::new(
+            ErrorCode::Serialization,
+            format!(
+                "Invalid swap journal: fromUid and toUid must differ ('{}').",
+                journal.from_uid
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Parses `/_aura/profiles/.swap_journal.json`.
 pub fn parse_pending_swap_journal(json: &str) -> Result<PendingSwapJournal, CoreError> {
     let mut journal: PendingSwapJournal = serde_json::from_str(json).map_err(|e| {
@@ -612,34 +709,69 @@ pub fn parse_pending_swap_journal(json: &str) -> Result<PendingSwapJournal, Core
         )
     })?;
     journal.state = journal.state.trim().to_string();
+    journal.phase = journal.phase.trim().to_string();
     journal.title_id_hex = journal.title_id_hex.trim().to_ascii_uppercase();
-    if !journal.from_uid.trim().is_empty() {
-        journal.from_uid = sanitize_uid8(journal.from_uid.trim());
-    }
-    if !journal.to_uid.trim().is_empty() {
-        journal.to_uid = sanitize_uid8(journal.to_uid.trim());
+    journal.from_uid = journal.from_uid.trim().to_ascii_lowercase();
+    journal.to_uid = journal.to_uid.trim().to_ascii_lowercase();
+    if journal.schema_version != 0 {
+        validate_swap_journal_strict(&journal)?;
     }
     Ok(journal)
 }
 
-/// Computes `aura-core`-compatible deterministic SHA-256 over sorted
-/// `(relPath_with_leading_slash + '\0' + uint64_le_size + bytes)`.
-pub fn compute_3ds_save_tree_sha256(entries: &[(String, Vec<u8>)]) -> Result<String, CoreError> {
-    let mut normalized: Vec<(String, &[u8])> = Vec::with_capacity(entries.len());
-    for (raw_rel, bytes) in entries {
-        let trimmed = raw_rel.trim().replace('\\', "/");
+/// Validates a parsed v2 3DS save snapshot manifest (`<TITLEID>.meta.json`).
+pub fn validate_save_snapshot_manifest(manifest: &SaveSnapshotManifest) -> Result<(), CoreError> {
+    if manifest.schema_version != 2 {
+        return Err(CoreError::new(
+            ErrorCode::Serialization,
+            format!(
+                "Unsupported snapshot manifest schemaVersion {} (expected 2).",
+                manifest.schema_version
+            ),
+        ));
+    }
+    if !is_valid_title_id_hex(&manifest.title_id_hex) {
+        return Err(CoreError::new(
+            ErrorCode::Serialization,
+            format!("Invalid snapshot manifest titleIdHex '{}'.", manifest.title_id_hex),
+        ));
+    }
+    if manifest.sha256.len() != 64 || !manifest.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(CoreError::new(
+            ErrorCode::Serialization,
+            format!("Invalid snapshot manifest sha256 '{}'.", manifest.sha256),
+        ));
+    }
+    Ok(())
+}
+
+/// Computes `aura-core::ComputeSaveFingerprint`-compatible deterministic SHA-256 over sorted
+/// `SaveTreeEntry` items:
+/// - Dir:  `'D' + rel_path + '\0'`
+/// - File: `'F' + rel_path + '\0' + uint64_le_size + bytes`
+pub fn compute_3ds_save_tree_sha256(entries: &[SaveTreeEntry]) -> Result<String, CoreError> {
+    let mut normalized: Vec<(String, bool, &[u8])> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let trimmed = entry.rel_path.trim().replace('\\', "/");
         let clean = trimmed.trim_start_matches('/');
         validate_rel_path(clean)?;
-        normalized.push((format!("/{clean}"), bytes.as_slice()));
+        normalized.push((format!("/{clean}"), entry.is_dir, entry.bytes.as_slice()));
     }
-    normalized.sort_by(|a, b| a.0.cmp(&b.0));
+    normalized.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
     let mut hasher = Sha256::new();
-    for (rel_with_slash, bytes) in normalized {
-        hasher.update(rel_with_slash.as_bytes());
-        hasher.update([0u8]);
-        hasher.update((bytes.len() as u64).to_le_bytes());
-        hasher.update(bytes);
+    for (rel_with_slash, is_dir, bytes) in normalized {
+        if is_dir {
+            hasher.update(b"D");
+            hasher.update(rel_with_slash.as_bytes());
+            hasher.update([0u8]);
+        } else {
+            hasher.update(b"F");
+            hasher.update(rel_with_slash.as_bytes());
+            hasher.update([0u8]);
+            hasher.update((bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
+        }
     }
     Ok(hasher
         .finalize()
@@ -648,11 +780,13 @@ pub fn compute_3ds_save_tree_sha256(entries: &[(String, Vec<u8>)]) -> Result<Str
         .collect())
 }
 
+const MAX_3DS_SAVE_FILE_BYTES: u64 = 128 * 1024 * 1024;
+
 fn collect_3ds_save_tree_recursive(
-    root: &Path,
     dir: &Path,
+    rel_prefix: &str,
     depth: usize,
-    out: &mut Vec<(String, Vec<u8>)>,
+    out: &mut Vec<SaveTreeEntry>,
 ) -> Result<(), CoreError> {
     if depth > 12 {
         return Err(CoreError::new(
@@ -660,61 +794,111 @@ fn collect_3ds_save_tree_recursive(
             format!("Save tree exceeds maximum depth (12) at {}", dir.display()),
         ));
     }
+    let dir_meta = fs::symlink_metadata(dir).map_err(|e| {
+        let code = if e.kind() == std::io::ErrorKind::NotFound {
+            ErrorCode::NotFound
+        } else {
+            ErrorCode::Io
+        };
+        CoreError::new(
+            code,
+            format!("Failed stat on save directory {}: {e}", dir.display()),
+        )
+    })?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err(CoreError::new(
+            ErrorCode::InvalidPathReference,
+            format!("Save tree path is not a regular directory: {}", dir.display()),
+        ));
+    }
+
     let entries = fs::read_dir(dir).map_err(|e| {
         CoreError::new(
             ErrorCode::Io,
             format!("Failed reading save directory {}: {e}", dir.display()),
         )
     })?;
-    for ent in entries.flatten() {
+
+    let mut non_ignored_children: usize = 0;
+    for ent_res in entries {
+        let ent = ent_res.map_err(|e| {
+            CoreError::new(
+                ErrorCode::Io,
+                format!("Directory enumeration error in {}: {e}", dir.display()),
+            )
+        })?;
         let name = ent.file_name().to_string_lossy().into_owned();
-        if is_ignored_fs_entry(&name) || is_temp_atomic_name(&name) {
+        if is_ignored_fs_entry(&name) {
             continue;
         }
+        non_ignored_children += 1;
+
         let path = ent.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
+        let meta = fs::symlink_metadata(&path).map_err(|e| {
+            CoreError::new(
+                ErrorCode::Io,
+                format!("Failed lstat on save entry {}: {e}", path.display()),
+            )
+        })?;
         if meta.file_type().is_symlink() {
-            continue;
+            return Err(CoreError::new(
+                ErrorCode::InvalidPathReference,
+                format!("Symlink rejected in save tree: {}", path.display()),
+            ));
         }
+
+        let rel = format!("{rel_prefix}/{name}");
+        validate_rel_path(rel.trim_start_matches('/'))?;
+
         if meta.is_dir() {
-            collect_3ds_save_tree_recursive(root, &path, depth + 1, out)?;
+            collect_3ds_save_tree_recursive(&path, &rel, depth + 1, out)?;
         } else if meta.is_file() {
-            let rel_path = path.strip_prefix(root).map_err(|e| {
-                CoreError::new(
+            if meta.len() > MAX_3DS_SAVE_FILE_BYTES {
+                return Err(CoreError::new(
                     ErrorCode::InvalidPathReference,
-                    format!("Failed computing relative save path for {}: {e}", path.display()),
-                )
-            })?;
-            let rel_str = rel_path.to_string_lossy().replace('\\', "/");
-            validate_rel_path(&rel_str)?;
+                    format!("Unreasonable save file size at {}", path.display()),
+                ));
+            }
             let bytes = fs::read(&path).map_err(|e| {
                 CoreError::new(
                     ErrorCode::Io,
                     format!("Failed reading save file {}: {e}", path.display()),
                 )
             })?;
-            out.push((format!("/{rel_str}"), bytes));
+            out.push(SaveTreeEntry {
+                rel_path: rel,
+                is_dir: false,
+                bytes,
+            });
+        } else {
+            return Err(CoreError::new(
+                ErrorCode::InvalidPathReference,
+                format!(
+                    "Unsupported special file type in save tree: {}",
+                    path.display()
+                ),
+            ));
         }
+    }
+
+    if !rel_prefix.is_empty() && non_ignored_children == 0 {
+        out.push(SaveTreeEntry {
+            rel_path: rel_prefix.to_string(),
+            is_dir: true,
+            bytes: Vec::new(),
+        });
     }
     Ok(())
 }
 
-/// Collects all non-ignored save files under `dir` as sorted `(relPath_with_leading_slash, bytes)`
-/// and computes their deterministic SHA-256 fingerprint.
-pub fn collect_3ds_save_tree(dir: &Path) -> Result<(Vec<(String, Vec<u8>)>, String), CoreError> {
-    if !dir.is_dir() {
-        return Err(CoreError::new(
-            ErrorCode::NotFound,
-            format!("Save directory not found: {}", dir.display()),
-        ));
-    }
-    let mut files = Vec::new();
-    collect_3ds_save_tree_recursive(dir, dir, 0, &mut files)?;
-    files.sort_by(|a, b| a.0.cmp(&b.0));
-    let digest = compute_3ds_save_tree_sha256(&files)?;
-    Ok((files, digest))
+/// Collects all non-ignored save entries (files and empty leaf directories) under `dir`
+/// sorted by `(rel_path, is_dir)` and computes their `aura-core`-compatible SHA-256 fingerprint.
+pub fn collect_3ds_save_tree(dir: &Path) -> Result<(Vec<SaveTreeEntry>, String), CoreError> {
+    let mut entries = Vec::new();
+    collect_3ds_save_tree_recursive(dir, "", 0, &mut entries)?;
+    entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path).then_with(|| a.is_dir.cmp(&b.is_dir)));
+    let digest = compute_3ds_save_tree_sha256(&entries)?;
+    Ok((entries, digest))
 }
 
 fn count_apple_double_in_dir(dir: &Path, depth: usize, ignored_apple_double: &mut usize) {
@@ -822,7 +1006,7 @@ fn count_files_matching(
             *ignored_apple_double += 1;
             continue;
         }
-        if is_ignored_fs_entry(&name) || is_temp_atomic_name(&name) {
+        if is_ignored_fs_entry(&name) {
             continue;
         }
         let path = ent.path();
@@ -847,6 +1031,38 @@ fn count_files_matching(
     count
 }
 
+fn count_3ds_save_files_in_profile(
+    three_ds_dir: &Path,
+    ignored_apple_double: &mut usize,
+) -> usize {
+    if !three_ds_dir.is_dir() {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(three_ds_dir) else {
+        return 0;
+    };
+    let mut count = 0usize;
+    for ent in entries.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if is_apple_double_name(&name) {
+            *ignored_apple_double += 1;
+            continue;
+        }
+        if is_ignored_fs_entry(&name) || is_staging_dir_name(&name) || !name.is_ascii() {
+            continue;
+        }
+        let path = ent.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        count += count_files_matching(&path, 0, 12, false, ignored_apple_double);
+    }
+    count
+}
+
 fn count_root_savs(card_path: &Path, ignored_apple_double: &mut usize) -> usize {
     let Ok(entries) = fs::read_dir(card_path) else {
         return 0;
@@ -858,7 +1074,7 @@ fn count_root_savs(card_path: &Path, ignored_apple_double: &mut usize) -> usize 
             *ignored_apple_double += 1;
             continue;
         }
-        if is_ignored_fs_entry(&name) || is_temp_atomic_name(&name) {
+        if is_ignored_fs_entry(&name) {
             continue;
         }
         let path = ent.path();
@@ -886,7 +1102,7 @@ fn count_clean_files_and_bytes(dir: &Path, depth: usize, max_depth: usize) -> (u
     let mut total_bytes = 0u64;
     for ent in entries.flatten() {
         let name = ent.file_name().to_string_lossy().into_owned();
-        if is_ignored_fs_entry(&name) || is_temp_atomic_name(&name) {
+        if is_ignored_fs_entry(&name) {
             continue;
         }
         let path = ent.path();
@@ -918,7 +1134,7 @@ fn scan_profile_3ds_titles(three_ds_dir: &Path) -> Vec<String> {
     let mut titles = BTreeSet::new();
     for ent in entries.flatten() {
         let name = ent.file_name().to_string_lossy().into_owned();
-        if is_ignored_fs_entry(&name) || is_temp_atomic_name(&name) || !name.is_ascii() {
+        if is_ignored_fs_entry(&name) || is_staging_dir_name(&name) || !name.is_ascii() {
             continue;
         }
         let path = ent.path();
@@ -928,8 +1144,8 @@ fn scan_profile_3ds_titles(three_ds_dir: &Path) -> Vec<String> {
         if meta.file_type().is_symlink() || !meta.is_dir() {
             continue;
         }
-        let (file_count, _) = count_clean_files_and_bytes(&path, 0, 8);
-        if file_count > 0 {
+        let (file_count, _) = count_clean_files_and_bytes(&path, 0, 12);
+        if file_count > 0 || collect_3ds_save_tree(&path).is_ok_and(|(e, _)| !e.is_empty()) {
             titles.insert(name.to_ascii_uppercase());
         }
     }
@@ -947,7 +1163,7 @@ fn scan_quarantined_saves(card_path: &Path) -> Vec<QuarantinedSaveEntry> {
     let mut out = Vec::new();
     for ent in entries.flatten() {
         let name = ent.file_name().to_string_lossy().into_owned();
-        if is_ignored_fs_entry(&name) || is_temp_atomic_name(&name) {
+        if is_ignored_fs_entry(&name) || is_staging_dir_name(&name) {
             continue;
         }
         let path = ent.path();
@@ -1070,7 +1286,7 @@ pub fn inspect_profiles(card_path: &Path) -> Result<ProfilesInventory, CoreError
 
         let three_ds_dir = p_dir.join("3ds");
         let ctr_save_count =
-            count_files_matching(&three_ds_dir, 0, 4, false, &mut ignored_apple_double_count);
+            count_3ds_save_files_in_profile(&three_ds_dir, &mut ignored_apple_double_count);
         let ctr_3ds_title_ids = scan_profile_3ds_titles(&three_ds_dir);
         let ctr_3ds_save_count = ctr_3ds_title_ids.len();
 
@@ -1129,15 +1345,32 @@ pub fn inspect_profiles(card_path: &Path) -> Result<ProfilesInventory, CoreError
         match fs::read_to_string(&swap_journal_path) {
             Ok(raw) => match parse_pending_swap_journal(&raw) {
                 Ok(journal) => {
-                    warnings.push(format!(
-                        "Pending 3DS save swap journal detected for title {} (state: {}, {} -> {}).",
-                        journal.title_id_hex, journal.state, journal.from_uid, journal.to_uid
-                    ));
-                    Some(journal)
+                    let legacy_valid = journal.schema_version == 0
+                        && is_valid_title_id_hex(&journal.title_id_hex)
+                        && !journal.from_uid.is_empty()
+                        && !journal.to_uid.is_empty()
+                        && !journal.from_uid.eq_ignore_ascii_case(&journal.to_uid);
+                    if journal.schema_version == 0 && !legacy_valid {
+                        warnings.push(format!(
+                            "Found malformed legacy {PROFILE_SWAP_JOURNAL_REL}: invalid titleIdHex or UIDs."
+                        ));
+                        None
+                    } else {
+                        let status_label = if journal.phase.is_empty() {
+                            journal.state.as_str()
+                        } else {
+                            journal.phase.as_str()
+                        };
+                        warnings.push(format!(
+                            "Pending 3DS save swap journal detected for title {} (state: {}, {} -> {}).",
+                            journal.title_id_hex, status_label, journal.from_uid, journal.to_uid
+                        ));
+                        Some(journal)
+                    }
                 }
                 Err(e) => {
                     warnings.push(format!(
-                        "Found unreadable {PROFILE_SWAP_JOURNAL_REL}: {}",
+                        "Found malformed or unreadable {PROFILE_SWAP_JOURNAL_REL}: {}",
                         e.message
                     ));
                     None
@@ -1509,12 +1742,28 @@ mod tests {
     #[test]
     fn compute_3ds_save_tree_sha256_is_deterministic_and_sorted() {
         let a = vec![
-            ("/b.bin".to_string(), vec![1u8, 2u8]),
-            ("/a/main".to_string(), vec![3u8, 4u8, 5u8]),
+            SaveTreeEntry {
+                rel_path: "/b.bin".to_string(),
+                is_dir: false,
+                bytes: vec![1u8, 2u8],
+            },
+            SaveTreeEntry {
+                rel_path: "/a/main".to_string(),
+                is_dir: false,
+                bytes: vec![3u8, 4u8, 5u8],
+            },
         ];
         let b = vec![
-            ("/a/main".to_string(), vec![3u8, 4u8, 5u8]),
-            ("/b.bin".to_string(), vec![1u8, 2u8]),
+            SaveTreeEntry {
+                rel_path: "/a/main".to_string(),
+                is_dir: false,
+                bytes: vec![3u8, 4u8, 5u8],
+            },
+            SaveTreeEntry {
+                rel_path: "/b.bin".to_string(),
+                is_dir: false,
+                bytes: vec![1u8, 2u8],
+            },
         ];
         let h1 = compute_3ds_save_tree_sha256(&a).unwrap();
         let h2 = compute_3ds_save_tree_sha256(&b).unwrap();
@@ -1522,10 +1771,12 @@ mod tests {
         assert_eq!(h1.len(), 64);
 
         let mut expected = Sha256::new();
+        expected.update(b"F");
         expected.update(b"/a/main");
         expected.update([0u8]);
         expected.update(3u64.to_le_bytes());
         expected.update([3u8, 4u8, 5u8]);
+        expected.update(b"F");
         expected.update(b"/b.bin");
         expected.update([0u8]);
         expected.update(2u64.to_le_bytes());
@@ -1536,5 +1787,160 @@ mod tests {
             .map(|x| format!("{x:02x}"))
             .collect();
         assert_eq!(h1, expected_hex);
+    }
+
+    #[test]
+    fn golden_3ds_save_tree_parity_matches_aura_core_digest_byte_for_byte() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+
+        fs::create_dir_all(root.join("emptydir")).unwrap();
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::create_dir_all(root.join("Café")).unwrap();
+        fs::create_dir_all(root.join(".Spotlight-V100")).unwrap();
+
+        fs::write(root.join("zero.bin"), b"").unwrap();
+        fs::write(root.join("main.bak"), b"BAK").unwrap();
+        fs::write(root.join("sub/slot.part"), b"PART").unwrap();
+        fs::write(root.join("Café/data.sav"), b"UNI").unwrap();
+
+        // Host metadata clutter that MUST be ignored
+        fs::write(root.join("._main.bak"), b"APPLEDOUBLE").unwrap();
+        fs::write(root.join(".Spotlight-V100/idx"), b"SPOTLIGHT").unwrap();
+        fs::write(root.join(".DS_Store"), b"DSSTORE").unwrap();
+
+        let (entries, sha256) = collect_3ds_save_tree(root).unwrap();
+        assert_eq!(entries.len(), 5);
+        assert_eq!(
+            entries,
+            vec![
+                SaveTreeEntry {
+                    rel_path: "/Café/data.sav".into(),
+                    is_dir: false,
+                    bytes: b"UNI".to_vec(),
+                },
+                SaveTreeEntry {
+                    rel_path: "/emptydir".into(),
+                    is_dir: true,
+                    bytes: Vec::new(),
+                },
+                SaveTreeEntry {
+                    rel_path: "/main.bak".into(),
+                    is_dir: false,
+                    bytes: b"BAK".to_vec(),
+                },
+                SaveTreeEntry {
+                    rel_path: "/sub/slot.part".into(),
+                    is_dir: false,
+                    bytes: b"PART".to_vec(),
+                },
+                SaveTreeEntry {
+                    rel_path: "/zero.bin".into(),
+                    is_dir: false,
+                    bytes: Vec::new(),
+                },
+            ]
+        );
+        assert_eq!(
+            sha256,
+            "c2f15029c423dfa11ff6d07e5b69dd0b53909c30bf7b24b9217824fae11c28dc"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_3ds_save_tree_rejects_symlinks_instead_of_skipping() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::write(root.join("main"), b"OK").unwrap();
+        std::os::unix::fs::symlink(root.join("main"), root.join("link.sav")).unwrap();
+        assert!(collect_3ds_save_tree(root).is_err());
+    }
+
+    #[test]
+    fn validate_swap_journal_strict_enforces_p0_04_and_inspect_profiles_warns_on_malformed() {
+        let valid_v2 = r#"{
+            "schemaVersion": 2,
+            "state": "RESTORING",
+            "phase": "STAGED_A",
+            "titleIdHex": "00040000001b5000",
+            "mediaType": 1,
+            "fromUid": "owner001",
+            "toUid": "alice002",
+            "fileCount": 3
+        }"#;
+        let parsed = parse_pending_swap_journal(valid_v2).unwrap();
+        assert_eq!(parsed.schema_version, 2);
+        assert_eq!(parsed.phase, "STAGED_A");
+        assert_eq!(parsed.media_type, 1);
+        assert_eq!(parsed.title_id_hex, "00040000001B5000");
+        validate_swap_journal_strict(&parsed).unwrap();
+
+        // Reject schemaVersion != 2
+        assert!(
+            parse_pending_swap_journal(
+                r#"{"schemaVersion":1,"phase":"STAGED_A","mediaType":1,"titleIdHex":"00040000001B5000","fromUid":"owner001","toUid":"alice002","fileCount":1}"#
+            )
+            .is_err()
+        );
+        // Reject invalid phase
+        assert!(
+            parse_pending_swap_journal(
+                r#"{"schemaVersion":2,"phase":"UNKNOWN","mediaType":1,"titleIdHex":"00040000001B5000","fromUid":"owner001","toUid":"alice002","fileCount":1}"#
+            )
+            .is_err()
+        );
+        // Reject mediaType != 1
+        assert!(
+            parse_pending_swap_journal(
+                r#"{"schemaVersion":2,"phase":"STAGED_A","mediaType":2,"titleIdHex":"00040000001B5000","fromUid":"owner001","toUid":"alice002","fileCount":1}"#
+            )
+            .is_err()
+        );
+        // Reject non-16-hex or all-zero titleIdHex
+        assert!(
+            parse_pending_swap_journal(
+                r#"{"schemaVersion":2,"phase":"STAGED_A","mediaType":1,"titleIdHex":"000EC300","fromUid":"owner001","toUid":"alice002","fileCount":1}"#
+            )
+            .is_err()
+        );
+        assert!(
+            parse_pending_swap_journal(
+                r#"{"schemaVersion":2,"phase":"STAGED_A","mediaType":1,"titleIdHex":"0000000000000000","fromUid":"owner001","toUid":"alice002","fileCount":1}"#
+            )
+            .is_err()
+        );
+        // Reject non-ASCII UID and equal UIDs
+        assert!(
+            parse_pending_swap_journal(
+                r#"{"schemaVersion":2,"phase":"STAGED_A","mediaType":1,"titleIdHex":"00040000001B5000","fromUid":"ééé","toUid":"alice002","fileCount":1}"#
+            )
+            .is_err()
+        );
+        assert!(
+            parse_pending_swap_journal(
+                r#"{"schemaVersion":2,"phase":"STAGED_A","mediaType":1,"titleIdHex":"00040000001B5000","fromUid":"owner001","toUid":"owner001","fileCount":1}"#
+            )
+            .is_err()
+        );
+
+        // inspect_profiles gracefully warns on malformed .swap_journal.json rather than silently treating as clean
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("_aura/profiles")).unwrap();
+        fs::write(
+            root.join(PROFILE_SWAP_JOURNAL_REL),
+            r#"{"schemaVersion":2,"phase":"INVALID_PHASE","mediaType":1,"titleIdHex":"00040000001B5000","fromUid":"owner001","toUid":"alice002","fileCount":1}"#,
+        )
+        .unwrap();
+        let inv = inspect_profiles(root).unwrap();
+        assert!(inv.pending_swap_journal.is_none());
+        assert!(
+            inv.warnings
+                .iter()
+                .any(|w| w.contains(".swap_journal.json")),
+            "expected warning for malformed swap journal, got: {:?}",
+            inv.warnings
+        );
     }
 }

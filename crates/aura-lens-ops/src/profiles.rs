@@ -3,11 +3,11 @@ use crate::executor::VolumeWriteGuard;
 use aura_lens_core::{
     ACTIVE_SAVE_OWNER_REL, AURA_DEFAULT_QUICK_RETURN, ActiveSaveOwnerRecord, MAX_PROFILES,
     PROFILE_QUARANTINE_REL, PROFILES_MANIFEST_REL, PROFILES_ROOT_REL, ProfilesInventory,
-    ProfilesManifest, UserProfile, clamp_user_profile, collect_3ds_save_tree,
+    ProfilesManifest, SaveSnapshotManifest, UserProfile, clamp_user_profile, collect_3ds_save_tree,
     default_owner_profile, default_profiles_manifest, generate_uid8, inspect_profiles,
     parse_active_save_owner_manifest, parse_profiles_manifest, parse_quarantine_save_dir_name,
     profile_avatar_preset_color, resolve_effective_ds_sav_rel_path, sanitize_uid8, sha256_hex,
-    validate_kid_lock_pin, validate_rel_path,
+    validate_kid_lock_pin, validate_rel_path, validate_save_snapshot_manifest,
 };
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -47,6 +47,12 @@ fn is_valid_active_save_owner(bytes: &[u8]) -> bool {
     std::str::from_utf8(bytes)
         .ok()
         .is_some_and(|raw| parse_active_save_owner_manifest(raw).is_ok())
+}
+
+fn is_valid_save_snapshot_manifest(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<SaveSnapshotManifest>(bytes)
+        .ok()
+        .is_some_and(|m| validate_save_snapshot_manifest(&m).is_ok())
 }
 
 fn is_non_empty_save(bytes: &[u8]) -> bool {
@@ -565,8 +571,8 @@ fn resolve_quarantined_save_with_guard(
         ));
     }
 
-    let (files, expected_sha) = collect_3ds_save_tree(&q_dir).map_err(|e| e.message)?;
-    if files.is_empty() {
+    let (entries, expected_sha) = collect_3ds_save_tree(&q_dir).map_err(|e| e.message)?;
+    if entries.is_empty() {
         return Err(format!(
             "Quarantined folder '{clean_q_name}' contains no valid 3DS save files."
         ));
@@ -593,6 +599,9 @@ fn resolve_quarantined_save_with_guard(
     let bak_dir = three_ds_root.join(format!("{title_id_hex}.bak"));
     recover_atomic_dir(&dest_dir, &part_dir, &bak_dir)?;
 
+    let meta_path = three_ds_root.join(format!("{title_id_hex}.meta.json"));
+    recover_atomic_file(&meta_path, is_valid_save_snapshot_manifest)?;
+
     fs::create_dir_all(&part_dir).map_err(|e| {
         format!(
             "Failed creating staging directory {}: {e}",
@@ -601,11 +610,20 @@ fn resolve_quarantined_save_with_guard(
     })?;
 
     let write_res: Result<(), String> = (|| {
-        for (rel_with_slash, bytes) in &files {
-            let rel_inner = rel_with_slash.trim_start_matches('/');
+        for entry in &entries {
+            let rel_inner = entry.rel_path.trim_start_matches('/');
             validate_rel_path(rel_inner).map_err(|e| e.message)?;
-            let target_file = part_dir.join(rel_inner);
-            if let Some(parent) = target_file.parent() {
+            let target_path = part_dir.join(rel_inner);
+            if entry.is_dir {
+                fs::create_dir_all(&target_path).map_err(|e| {
+                    format!(
+                        "Failed creating empty save subdirectory {}: {e}",
+                        target_path.display()
+                    )
+                })?;
+                continue;
+            }
+            if let Some(parent) = target_path.parent() {
                 fs::create_dir_all(parent).map_err(|e| {
                     format!(
                         "Failed creating save subdirectory {}: {e}",
@@ -613,22 +631,22 @@ fn resolve_quarantined_save_with_guard(
                     )
                 })?;
             }
-            let mut f = File::create(&target_file).map_err(|e| {
+            let mut f = File::create(&target_path).map_err(|e| {
                 format!(
                     "Failed creating destination save file {}: {e}",
-                    target_file.display()
+                    target_path.display()
                 )
             })?;
-            f.write_all(bytes).map_err(|e| {
+            f.write_all(&entry.bytes).map_err(|e| {
                 format!(
                     "Failed writing destination save file {}: {e}",
-                    target_file.display()
+                    target_path.display()
                 )
             })?;
             f.sync_all().map_err(|e| {
                 format!(
                     "Failed syncing destination save file {}: {e}",
-                    target_file.display()
+                    target_path.display()
                 )
             })?;
         }
@@ -702,7 +720,7 @@ fn resolve_quarantined_save_with_guard(
         ));
     }
 
-    let (_, dest_sha) = collect_3ds_save_tree(&dest_dir).map_err(|e| {
+    let (dest_entries, dest_sha) = collect_3ds_save_tree(&dest_dir).map_err(|e| {
         if rotated_dest_to_bak && is_valid_3ds_save_dir(&bak_dir) {
             let _ = fs::remove_dir_all(&dest_dir);
             let _ = fs::rename(&bak_dir, &dest_dir);
@@ -721,6 +739,31 @@ fn resolve_quarantined_save_with_guard(
         return Err(format!(
             "SHA-256 verification failed on finalized 3DS save folder (expected {expected_sha}, got {dest_sha})."
         ));
+    }
+
+    let file_count = dest_entries.iter().filter(|e| !e.is_dir).count() as u32;
+    let dir_count = dest_entries.iter().filter(|e| e.is_dir).count() as u32;
+    let total_bytes: u64 = dest_entries
+        .iter()
+        .filter(|e| !e.is_dir)
+        .map(|e| e.bytes.len() as u64)
+        .sum();
+    let snapshot_manifest = SaveSnapshotManifest {
+        schema_version: 2,
+        title_id_hex: title_id_hex.clone(),
+        file_count,
+        dir_count,
+        total_bytes,
+        sha256: dest_sha,
+    };
+    let meta_bytes = serde_json::to_vec_pretty(&snapshot_manifest)
+        .map_err(|e| format!("Failed serializing {title_id_hex}.meta.json: {e}"))?;
+    if let Err(e) = atomic_write_with_bak(&meta_path, &meta_bytes, is_valid_save_snapshot_manifest) {
+        if rotated_dest_to_bak && is_valid_3ds_save_dir(&bak_dir) {
+            let _ = fs::remove_dir_all(&dest_dir);
+            let _ = fs::rename(&bak_dir, &dest_dir);
+        }
+        return Err(e);
     }
 
     if has_valid_bak && bak_dir.exists() {
@@ -1071,5 +1114,75 @@ mod tests {
         assert_eq!(fs::read(&profile_path).unwrap(), v2_bytes);
         assert!(!atomic_fs::bak_path_for(&profile_path).exists());
         assert!(!atomic_fs::part_path_for(&profile_path).exists());
+    }
+
+    #[test]
+    fn resolve_quarantined_save_preserves_empty_dirs_bak_part_and_writes_meta_v2() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+
+        let inv = create_profile(root, "Bob", 1, "", "sakura", "prism-rays").unwrap();
+        let bob_uid = inv
+            .items
+            .iter()
+            .find(|i| !i.profile.is_owner)
+            .unwrap()
+            .profile
+            .uid8
+            .clone();
+
+        let q_name = "000400000011C400_1734289999";
+        let q_dir = root.join(PROFILE_QUARANTINE_REL).join(q_name);
+        fs::create_dir_all(q_dir.join("emptydir")).unwrap();
+        fs::create_dir_all(q_dir.join("sub")).unwrap();
+        fs::create_dir_all(q_dir.join(".Spotlight-V100")).unwrap();
+        fs::write(q_dir.join("main.bak"), b"BAK_SAVE").unwrap();
+        fs::write(q_dir.join("sub/slot.part"), b"PART_SAVE").unwrap();
+        fs::write(q_dir.join("._main.bak"), b"APPLEDOUBLE").unwrap();
+        fs::write(q_dir.join(".Spotlight-V100/idx"), b"SPOTLIGHT").unwrap();
+
+        let (_, expected_sha) = collect_3ds_save_tree(&q_dir).unwrap();
+
+        let post = resolve_quarantined_save(root, q_name, &bob_uid).unwrap();
+        assert!(post.quarantined_saves.is_empty());
+        assert!(!q_dir.exists());
+
+        let dest_three_ds = root.join(PROFILES_ROOT_REL).join(&bob_uid).join("3ds");
+        let dest_title_dir = dest_three_ds.join("000400000011C400");
+        assert!(dest_title_dir.join("emptydir").is_dir());
+        assert_eq!(fs::read(dest_title_dir.join("main.bak")).unwrap(), b"BAK_SAVE");
+        assert_eq!(
+            fs::read(dest_title_dir.join("sub/slot.part")).unwrap(),
+            b"PART_SAVE"
+        );
+        assert!(!dest_title_dir.join("._main.bak").exists());
+        assert!(!dest_title_dir.join(".Spotlight-V100").exists());
+
+        let (dest_entries, dest_sha) = collect_3ds_save_tree(&dest_title_dir).unwrap();
+        assert_eq!(dest_entries.len(), 3);
+        assert_eq!(dest_sha, expected_sha);
+
+        let meta_path = dest_three_ds.join("000400000011C400.meta.json");
+        assert!(meta_path.is_file());
+        assert!(!atomic_fs::bak_path_for(&meta_path).exists());
+        assert!(!atomic_fs::part_path_for(&meta_path).exists());
+
+        let meta_raw = fs::read_to_string(&meta_path).unwrap();
+        let meta: SaveSnapshotManifest = serde_json::from_str(&meta_raw).unwrap();
+        assert_eq!(meta.schema_version, 2);
+        assert_eq!(meta.title_id_hex, "000400000011C400");
+        assert_eq!(meta.file_count, 2);
+        assert_eq!(meta.dir_count, 1);
+        assert_eq!(meta.total_bytes, 17); // "BAK_SAVE" (8) + "PART_SAVE" (9)
+        assert_eq!(meta.sha256, expected_sha);
+
+        // .meta.json must not inflate ctr_save_count
+        let bob_item = post
+            .items
+            .iter()
+            .find(|i| i.profile.uid8 == bob_uid)
+            .unwrap();
+        assert_eq!(bob_item.ctr_save_count, 2);
+        assert_eq!(bob_item.ctr_3ds_save_count, 1);
     }
 }
