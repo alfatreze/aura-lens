@@ -466,7 +466,16 @@ export interface CatalogShellSpec {
   is_brick_risk: boolean;
 }
 
-export type PushKind = 'cia' | 'nds_rom' | 'theme_json' | 'cover_bmp';
+export type PushKind = 'cia' | 'nds_rom' | 'theme_json' | 'cover_bmp' | 'effect_json' | 'effect_sprite';
+
+export interface EffectPackValidation {
+  id: string;
+  name: string;
+  effect_json_path: string;
+  sprite_path: string | null;
+  sprite_dims: [number, number] | null;
+  layer_count: number;
+}
 
 export interface PushReport {
   host_port: string;

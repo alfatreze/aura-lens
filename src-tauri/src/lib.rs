@@ -449,6 +449,49 @@ async fn push_file_to_3ds(
 }
 
 #[tauri::command]
+fn validate_effect_pack(path: String) -> Result<push::EffectPackValidation, String> {
+    push::validate_effect_pack_path(Path::new(&path))
+}
+
+#[tauri::command]
+async fn push_effect_pack_to_3ds(
+    app: AppHandle,
+    host_port: String,
+    pairing_code: String,
+    effect_path: String,
+) -> Result<Vec<PushReport>, String> {
+    let task = tauri::async_runtime::spawn_blocking(move || {
+        push::push_effect_pack_v2(
+            &host_port,
+            &pairing_code,
+            Path::new(&effect_path),
+            |done, total| {
+                let _ = app.emit(
+                    "aura-lens://progress",
+                    ProgressEvent {
+                        kind: "push".into(),
+                        current: done,
+                        total,
+                        label: effect_path.clone(),
+                        bytes_done: done,
+                        bytes_total: total,
+                        file_bytes_done: done,
+                        file_bytes_total: total,
+                        speed_bytes_per_sec: 0,
+                        eta_seconds: None,
+                    },
+                );
+            },
+        )
+    });
+    match tokio::time::timeout(Duration::from_secs(180), task).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Err(format!("Effect pack push panicked: {e}")),
+        Err(_) => Err("Timed out pushing Backdrop FX pack to Aura on 3DS.".into()),
+    }
+}
+
+#[tauri::command]
 async fn discover_3ds_receivers() -> Result<Vec<Discovered3ds>, String> {
     let task = tauri::async_runtime::spawn_blocking(|| {
         push::discover_3ds_receivers(Duration::from_millis(1200))
@@ -641,6 +684,8 @@ pub fn run() {
             save_switcher_config,
             remove_shell,
             push_file_to_3ds,
+            validate_effect_pack,
+            push_effect_pack_to_3ds,
             discover_3ds_receivers,
             detect_local_aura_3ds_build,
             stage_aura_3ds_to_sd,

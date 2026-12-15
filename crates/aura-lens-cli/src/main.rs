@@ -24,6 +24,7 @@ USAGE:
   aura-lens flash-uf2 <uf2_volume>
   aura-lens discover
   aura-lens push <3ds_ip[:5000]> <file_path> --code <6-digits>
+  aura-lens push-effect <3ds_ip[:5000]> <effect_dir_or_json> --code <6-digits>
   aura-lens health <card_path> [--sweep] [--json]
   aura-lens saves <card_path> [--json]
   aura-lens compile-art <card_path> --code <GAMEID> --front <png_or_https_url> [--spine <path>] [--back <path>]
@@ -442,6 +443,39 @@ fn main() {
                         "Pushed {} ({:?}, {} bytes, sha256={}) -> {} [{}]",
                         rep.filename, rep.kind, rep.bytes_sent, rep.sha256_hex, rep.host_port, rep.server_ack
                     );
+                }
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    process::exit(1);
+                }
+            }
+        }
+        "push-effect" => {
+            let (Some(host_arg), Some(fx_arg)) = (args.get(1), args.get(2)) else {
+                print_help();
+                process::exit(2);
+            };
+            let code_arg = args
+                .windows(2)
+                .find(|w| w[0] == "--code")
+                .map(|w| w[1].as_str())
+                .unwrap_or("");
+            if !push::is_valid_pairing_code(code_arg) {
+                eprintln!("Error: Missing or invalid --code <6-digits> shown on the 3DS Receive sheet.");
+                process::exit(2);
+            }
+            match push::push_effect_pack_v2(host_arg, code_arg, Path::new(fx_arg), |done, total| {
+                if done == total {
+                    println!("Uploaded {done}/{total} bytes...");
+                }
+            }) {
+                Ok(reps) => {
+                    for rep in reps {
+                        println!(
+                            "Pushed effect asset {} ({:?}, {} bytes) -> {} [{}]",
+                            rep.filename, rep.kind, rep.bytes_sent, rep.host_port, rep.server_ack
+                        );
+                    }
                 }
                 Err(e) => {
                     eprintln!("Error: {e}");

@@ -42,6 +42,12 @@ pub struct AuraSettingsDoc {
     pub audio_muted: bool,
     #[serde(default = "default_true")]
     pub bgm_enabled: bool,
+    #[serde(default = "default_backdrop_fx")]
+    pub backdrop_fx_id: String,
+}
+
+fn default_backdrop_fx() -> String {
+    "prism-rays".into()
 }
 
 fn default_day_theme() -> String {
@@ -137,6 +143,194 @@ pub fn validate_backlog_doc(doc: &BacklogDoc) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FxTierCapsDoc {
+    #[serde(default)]
+    pub count: Option<u16>,
+    #[serde(default)]
+    pub secondary: Option<u16>,
+    #[serde(default)]
+    pub amplitude: Option<f32>,
+    #[serde(default)]
+    pub opacity_scale: Option<f32>,
+    #[serde(default)]
+    pub extra_caustic: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FxTiersDoc {
+    #[serde(default)]
+    pub n3ds: Option<FxTierCapsDoc>,
+    #[serde(default)]
+    pub o3ds: Option<FxTierCapsDoc>,
+    #[serde(default)]
+    pub ds: Option<FxTierCapsDoc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FxLayerDoc {
+    pub kind: String,
+    #[serde(default)]
+    pub shape: Option<String>,
+    #[serde(default)]
+    pub primary_color: Option<serde_json::Value>,
+    #[serde(default)]
+    pub secondary_color: Option<serde_json::Value>,
+    #[serde(default)]
+    pub opacity: Option<f32>,
+    #[serde(default)]
+    pub crest_opacity: Option<f32>,
+    #[serde(default)]
+    pub speed: Option<f32>,
+    #[serde(default)]
+    pub amplitude: Option<f32>,
+    #[serde(default)]
+    pub spread: Option<f32>,
+    #[serde(default)]
+    pub gust_reactivity: Option<f32>,
+    #[serde(default)]
+    pub sprite: Option<String>,
+    #[serde(default)]
+    pub sprite_max_w: Option<u16>,
+    #[serde(default)]
+    pub sprite_max_h: Option<u16>,
+    #[serde(default)]
+    pub tiers: Option<FxTiersDoc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackdropEffectDoc {
+    pub schema_version: u32,
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub targets: Option<Vec<String>>,
+    #[serde(default)]
+    pub ds_fallback: Option<String>,
+    pub layers: Vec<FxLayerDoc>,
+}
+
+fn is_valid_effect_slug(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 40
+        && s.bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+fn validate_safe_sprite_name(raw: &str) -> Result<(), String> {
+    if raw.is_empty() || raw.len() > 48 {
+        return Err("Sprite filename must be 1..=48 characters".into());
+    }
+    if raw.starts_with('.') || raw.contains("..") {
+        return Err("Sprite filename cannot start with '.' or contain '..'".into());
+    }
+    if !raw
+        .bytes()
+        .all(|b| (32..127).contains(&b) && !b"/\\:*?\"<>|".contains(&b))
+    {
+        return Err("Sprite filename contains disallowed path or control characters".into());
+    }
+    Ok(())
+}
+
+pub fn validate_effect_doc(doc: &BackdropEffectDoc) -> Result<(), String> {
+    if doc.schema_version != 1 {
+        return Err(format!(
+            "Unsupported effect schemaVersion {} (expected 1)",
+            doc.schema_version
+        ));
+    }
+    if !is_valid_effect_slug(&doc.id) {
+        return Err(format!(
+            "Invalid effect id '{}' (use lowercase alphanumeric, '-' or '_', 1..=40 chars)",
+            doc.id
+        ));
+    }
+    if doc.name.trim().is_empty() || doc.name.len() > 48 {
+        return Err("Effect name must be 1..=48 characters".into());
+    }
+    if let Some(ref fb) = doc.ds_fallback
+        && !is_valid_effect_slug(fb)
+    {
+        return Err(format!("Invalid dsFallback slug '{fb}'"));
+    }
+    if let Some(ref targets) = doc.targets {
+        if targets.is_empty() || targets.len() > 3 {
+            return Err("targets must list 1..=3 valid platforms".into());
+        }
+        for t in targets {
+            if !matches!(t.as_str(), "n3ds" | "o3ds" | "ds") {
+                return Err(format!("Unsupported target '{t}' (expected n3ds, o3ds, ds)"));
+            }
+        }
+    }
+    if doc.layers.is_empty() || doc.layers.len() > 4 {
+        return Err(format!(
+            "Effect must contain 1..=4 layers (got {})",
+            doc.layers.len()
+        ));
+    }
+
+    for (idx, layer) in doc.layers.iter().enumerate() {
+        if !matches!(
+            layer.kind.as_str(),
+            "gradient" | "case_refraction" | "particles" | "ribbons" | "mesh_grid"
+        ) {
+            return Err(format!("Layer {idx} has unsupported kind '{}'", layer.kind));
+        }
+        if let Some(ref shape) = layer.shape
+            && !matches!(shape.as_str(), "petal" | "starlight" | "bokeh_orb" | "sprite")
+        {
+            return Err(format!("Layer {idx} has unsupported particle shape '{shape}'"));
+        }
+        if let Some(op) = layer.opacity
+            && !(0.0..=1.0).contains(&op)
+        {
+            return Err(format!("Layer {idx} opacity {op} must be within 0.0..=1.0"));
+        }
+        if let Some(co) = layer.crest_opacity
+            && !(0.0..=1.0).contains(&co)
+        {
+            return Err(format!("Layer {idx} crestOpacity {co} must be within 0.0..=1.0"));
+        }
+        if let Some(sp) = layer.speed
+            && !(0.0..=4.0).contains(&sp)
+        {
+            return Err(format!("Layer {idx} speed {sp} must be within 0.0..=4.0"));
+        }
+        if let Some(amp) = layer.amplitude
+            && !(0.0..=32.0).contains(&amp)
+        {
+            return Err(format!("Layer {idx} amplitude {amp} must be within 0.0..=32.0"));
+        }
+        if let Some(ref sp_file) = layer.sprite {
+            validate_safe_sprite_name(sp_file)?;
+        }
+        if layer.sprite_max_w.is_some_and(|w| w == 0 || w > 64)
+            || layer.sprite_max_h.is_some_and(|h| h == 0 || h > 64)
+        {
+            return Err(format!("Layer {idx} sprite dimensions must be 1..=64 px"));
+        }
+        if let Some(ref tiers) = layer.tiers {
+            for cap in [&tiers.n3ds, &tiers.o3ds, &tiers.ds].into_iter().flatten() {
+                if cap.count.is_some_and(|c| c > 64) || cap.secondary.is_some_and(|s| s > 64) {
+                    return Err(format!("Layer {idx} tier count/secondary exceeds 64 ceiling"));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,5 +351,35 @@ mod tests {
         assert!(validate_backlog_doc(&backlog).is_ok());
         assert_eq!(backlog.entries.len(), 3);
         assert_eq!(backlog.entries[1].ribbon, BacklogRibbon::Completed100);
+    }
+
+    #[test]
+    fn canonical_backdrop_effect_packs_validate_and_reject_invalid() {
+        let builtins = [
+            include_str!("../../../../aura-core/effects/prism-rays/effect.json"),
+            include_str!("../../../../aura-core/effects/sakura-drift/effect.json"),
+            include_str!("../../../../aura-core/effects/silk-wave/effect.json"),
+            include_str!("../../../../aura-core/effects/aurora-mesh/effect.json"),
+            include_str!("../../../../aura-core/effects/starlight-bokeh/effect.json"),
+            include_str!("../../../../aura-core/effects/calm/effect.json"),
+        ];
+        for raw in builtins {
+            let doc: BackdropEffectDoc = serde_json::from_str(raw).expect("valid effect.json");
+            assert!(validate_effect_doc(&doc).is_ok(), "Failed on {}", doc.id);
+        }
+
+        let mut bad_sprite: BackdropEffectDoc = serde_json::from_str(builtins[1]).unwrap();
+        bad_sprite.layers[1].sprite = Some("../../etc/passwd".into());
+        assert!(validate_effect_doc(&bad_sprite).is_err());
+
+        let mut oversized: BackdropEffectDoc = serde_json::from_str(builtins[1]).unwrap();
+        oversized.layers[1].sprite_max_w = Some(128);
+        assert!(validate_effect_doc(&oversized).is_err());
+
+        let mut too_many_layers: BackdropEffectDoc = serde_json::from_str(builtins[0]).unwrap();
+        too_many_layers.layers.push(too_many_layers.layers[0].clone());
+        too_many_layers.layers.push(too_many_layers.layers[0].clone());
+        too_many_layers.layers.push(too_many_layers.layers[0].clone());
+        assert!(validate_effect_doc(&too_many_layers).is_err());
     }
 }

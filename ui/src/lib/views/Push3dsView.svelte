@@ -8,14 +8,18 @@
     compileGameArt,
     discover3dsReceivers,
     onProgress,
+    pickFolder,
     pickImageFile,
     pickPushFile,
+    pushEffectPackTo3ds,
     pushFileTo3ds,
+    validateEffectPack,
   } from '../api';
   import {
     formatBytes,
     type ArtCompileReport,
     type Discovered3ds,
+    type EffectPackValidation,
     type ProgressEvent,
     type PushKind,
     type PushReport,
@@ -39,6 +43,7 @@
   let pushProgress = $state<ProgressEvent | null>(null);
   let pushError = $state<string | null>(null);
   let history = $state<PushReport[]>([]);
+  let fxValidation = $state<EffectPackValidation | null>(null);
 
   // GameTDB / Local Dual-Target Box Art Compiler (DS 128x96 BMP + 3DS .t3x)
   let artCode = $state('');
@@ -81,7 +86,11 @@
   }
 
   function inferKind(path: string): PushKind | null {
-    const ext = path.split('.').pop()?.toLowerCase() ?? '';
+    const trimmed = path.trim();
+    const base = trimmed.split('/').pop()?.toLowerCase() ?? '';
+    if (base === 'effect.json') return 'effect_json';
+    if (!base.includes('.') && trimmed.length > 0) return 'effect_json';
+    const ext = base.split('.').pop() ?? '';
     switch (ext) {
       case 'cia':
         return 'cia';
@@ -91,6 +100,8 @@
         return 'theme_json';
       case 'bmp':
         return 'cover_bmp';
+      case 'png':
+        return 'effect_sprite';
       default:
         return null;
     }
@@ -106,6 +117,10 @@
         return 'Aura Theme (.json)';
       case 'cover_bmp':
         return 'Box Art (.bmp)';
+      case 'effect_json':
+        return 'Backdrop FX Pack (effect.json)';
+      case 'effect_sprite':
+        return 'Backdrop Sprite (.png)';
       default:
         return 'Unsupported type';
     }
@@ -114,10 +129,12 @@
   function kindTone(kind: PushKind | null): 'accent' | 'info' | 'warn' | 'neutral' {
     switch (kind) {
       case 'cia':
+      case 'effect_json':
         return 'accent';
       case 'nds_rom':
       case 'theme_json':
       case 'cover_bmp':
+      case 'effect_sprite':
         return 'info';
       default:
         return 'warn';
@@ -156,9 +173,31 @@
 
   async function handleBrowseFile() {
     pushError = null;
+    fxValidation = null;
     const picked = await pickPushFile();
     if (picked) {
       filePath = picked;
+      if (inferKind(picked) === 'effect_json') {
+        try {
+          fxValidation = await validateEffectPack(picked);
+        } catch (err) {
+          pushError = err instanceof Error ? err.message : String(err);
+        }
+      }
+    }
+  }
+
+  async function handleBrowseEffectFolder() {
+    pushError = null;
+    fxValidation = null;
+    const folder = await pickFolder('Select Backdrop FX Pack Folder (containing effect.json)');
+    if (folder) {
+      filePath = folder;
+      try {
+        fxValidation = await validateEffectPack(folder);
+      } catch (err) {
+        pushError = err instanceof Error ? err.message : String(err);
+      }
     }
   }
 
@@ -174,8 +213,13 @@
       } catch {
         // Ignore storage write errors.
       }
-      const report = await pushFileTo3ds(addr, cleanCode, filePath.trim());
-      history = [report, ...history].slice(0, 8);
+      if (detectedKind === 'effect_json') {
+        const reports = await pushEffectPackTo3ds(addr, cleanCode, filePath.trim());
+        history = [...reports.reverse(), ...history].slice(0, 8);
+      } else {
+        const report = await pushFileTo3ds(addr, cleanCode, filePath.trim());
+        history = [report, ...history].slice(0, 8);
+      }
     } catch (err) {
       pushError = err instanceof Error ? err.message : String(err);
     } finally {
@@ -299,14 +343,25 @@
             <Icon name="folder" size={14} />
             Choose File…
           </Button>
+          <Button variant="secondary" size="sm" disabled={pushing} onclick={handleBrowseEffectFolder}>
+            <Icon name="sparkles" size={14} />
+            FX Pack…
+          </Button>
         </div>
-        {#if filePath.trim()}
+        {#if fxValidation}
+          <div class="file-meta">
+            <Badge tone="accent">{fxValidation.name} ({fxValidation.id})</Badge>
+            <span class="mono muted">
+              {fxValidation.layer_count}L{fxValidation.sprite_dims ? ` · sprite ${fxValidation.sprite_dims[0]}x${fxValidation.sprite_dims[1]}` : ''}
+            </span>
+          </div>
+        {:else if filePath.trim()}
           <div class="file-meta">
             <Badge tone={kindTone(detectedKind)}>{kindLabel(detectedKind)}</Badge>
             <span class="mono muted">{fileName}</span>
           </div>
         {:else}
-          <span class="field-help">Supports <span class="mono">.cia</span>, <span class="mono">.nds</span>, <span class="mono">.json</span>, and <span class="mono">.bmp</span>.</span>
+          <span class="field-help">Supports <span class="mono">.cia</span>, <span class="mono">.nds</span>, <span class="mono">theme.json</span>, <span class="mono">effect.json</span> FX packs, and <span class="mono">.bmp</span>/<span class="mono">.png</span>.</span>
         {/if}
       </div>
     </div>

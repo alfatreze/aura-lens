@@ -1,4 +1,5 @@
 use crate::executor::VolumeWriteGuard;
+use aura_lens_core::schema::{BackdropEffectDoc, validate_effect_doc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -16,6 +17,8 @@ pub enum PushKind {
     NdsRom = 2,
     ThemeJson = 3,
     CoverBmp = 4,
+    EffectJson = 5,
+    EffectSprite = 6,
 }
 
 impl PushKind {
@@ -28,13 +31,34 @@ impl PushKind {
         match ext.as_str() {
             "cia" => Ok(Self::Cia),
             "nds" => Ok(Self::NdsRom),
-            "json" => Ok(Self::ThemeJson),
+            "json" => {
+                if path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("effect.json"))
+                {
+                    Ok(Self::EffectJson)
+                } else {
+                    Ok(Self::ThemeJson)
+                }
+            }
             "bmp" => Ok(Self::CoverBmp),
+            "png" => Ok(Self::EffectSprite),
             _ => Err(format!(
-                "Unsupported file extension '.{ext}' (expected .cia, .nds, .json, or .bmp)"
+                "Unsupported file extension '.{ext}' (expected .cia, .nds, .json, .bmp, or .png)"
             )),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectPackValidation {
+    pub id: String,
+    pub name: String,
+    pub effect_json_path: String,
+    pub sprite_path: Option<String>,
+    pub sprite_dims: Option<(u32, u32)>,
+    pub layer_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -315,10 +339,97 @@ pub fn hex_encode_32(bytes: &[u8; 32]) -> String {
     s
 }
 
-pub fn push_file_to_3ds<F>(
+fn read_sprite_dims_under_64(path: &Path) -> Result<(u32, u32), String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let (w, h) = if ext == "png" {
+        let f = File::open(path)
+            .map_err(|e| format!("Failed opening sprite {}: {e}", path.display()))?;
+        let decoder = png::Decoder::new(BufReader::new(f));
+        let reader = decoder
+            .read_info()
+            .map_err(|e| format!("Invalid PNG sprite {}: {e}", path.display()))?;
+        let info = reader.info();
+        (info.width, info.height)
+    } else if ext == "bmp" {
+        let mut hdr = [0u8; 26];
+        let mut f = File::open(path)
+            .map_err(|e| format!("Failed opening BMP sprite {}: {e}", path.display()))?;
+        f.read_exact(&mut hdr)
+            .map_err(|e| format!("Invalid BMP header {}: {e}", path.display()))?;
+        if &hdr[0..2] != b"BM" {
+            return Err("Sprite file does not have a valid BM header".into());
+        }
+        let w = u32::from_le_bytes(hdr[18..22].try_into().unwrap_or([0; 4]));
+        let h_signed = i32::from_le_bytes(hdr[22..26].try_into().unwrap_or([0; 4]));
+        (w, h_signed.unsigned_abs())
+    } else {
+        return Err(format!("Unsupported sprite format '.{ext}' (use PNG or BMP <= 64x64)"));
+    };
+
+    if w == 0 || h == 0 || w > 64 || h > 64 {
+        return Err(format!(
+            "Backdrop sprite dimensions {w}x{h} exceed 64x64 maximum limit"
+        ));
+    }
+    Ok((w, h))
+}
+
+pub fn validate_effect_pack_path(path: &Path) -> Result<EffectPackValidation, String> {
+    let json_path = if path.is_dir() {
+        path.join("effect.json")
+    } else {
+        path.to_path_buf()
+    };
+    if !json_path.is_file() {
+        return Err(format!("Effect pack not found: {}", json_path.display()));
+    }
+    let raw = fs::read_to_string(&json_path)
+        .map_err(|e| format!("Failed reading {}: {e}", json_path.display()))?;
+    let doc: BackdropEffectDoc = serde_json::from_str(&raw)
+        .map_err(|e| format!("Invalid effect JSON: {e}"))?;
+    validate_effect_doc(&doc)?;
+
+    let mut sprite_path_opt = None;
+    let mut sprite_dims = None;
+    if let Some(dir) = json_path.parent() {
+        for layer in &doc.layers {
+            if let Some(ref sp_name) = layer.sprite {
+                let sp_path = dir.join(sp_name);
+                if !sp_path.is_file() {
+                    return Err(format!(
+                        "Effect '{}' references missing sprite '{}'",
+                        doc.id,
+                        sp_path.display()
+                    ));
+                }
+                let dims = read_sprite_dims_under_64(&sp_path)?;
+                sprite_path_opt = Some(sp_path.display().to_string());
+                sprite_dims = Some(dims);
+                break;
+            }
+        }
+    }
+
+    Ok(EffectPackValidation {
+        id: doc.id,
+        name: doc.name,
+        effect_json_path: json_path.display().to_string(),
+        sprite_path: sprite_path_opt,
+        sprite_dims,
+        layer_count: doc.layers.len(),
+    })
+}
+
+fn push_file_with_kind_and_name<F>(
     host_port: &str,
     pairing_code: &str,
     file_path: &Path,
+    kind: PushKind,
+    wire_filename: String,
     mut on_progress: F,
 ) -> Result<PushReport, String>
 where
@@ -330,13 +441,7 @@ where
     if !is_valid_pairing_code(pairing_code) {
         return Err("Enter the 6-digit Pairing Code shown on your 3DS Receive sheet".into());
     }
-    let kind = PushKind::infer_from_path(file_path)?;
-    let filename = file_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| "Invalid UTF-8 filename".to_string())?
-        .to_string();
-    validate_push_filename(&filename)?;
+    validate_push_filename(&wire_filename)?;
 
     let addr = normalize_host_port(host_port)?;
     let (sha256, total_bytes) = sha256_file(file_path)?;
@@ -349,7 +454,7 @@ where
     let nonce = generate_nonce();
     let header = encode_push_v2_header(
         kind,
-        &filename,
+        &wire_filename,
         total_bytes,
         title_id,
         nonce,
@@ -366,7 +471,7 @@ where
         .write_all(&header)
         .map_err(|e| format!("Failed sending Aura Push v2 header: {e}"))?;
     stream
-        .write_all(filename.as_bytes())
+        .write_all(wire_filename.as_bytes())
         .map_err(|e| format!("Failed sending filename: {e}"))?;
     stream
         .flush()
@@ -418,13 +523,82 @@ where
 
     Ok(PushReport {
         host_port: addr,
-        filename,
+        filename: wire_filename,
         kind,
         title_id: (title_id != 0).then(|| format!("{title_id:016X}")),
         bytes_sent: sent,
         sha256_hex,
         server_ack: trimmed,
     })
+}
+
+pub fn push_file_to_3ds<F>(
+    host_port: &str,
+    pairing_code: &str,
+    file_path: &Path,
+    mut on_progress: F,
+) -> Result<PushReport, String>
+where
+    F: FnMut(u64, u64),
+{
+    let kind = PushKind::infer_from_path(file_path)?;
+    if kind == PushKind::EffectJson {
+        let reports = push_effect_pack_v2(host_port, pairing_code, file_path, on_progress)?;
+        return reports
+            .into_iter()
+            .next()
+            .ok_or_else(|| "Effect pack produced no transfer report".to_string());
+    }
+    let filename = file_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "Invalid UTF-8 filename".to_string())?
+        .to_string();
+    push_file_with_kind_and_name(host_port, pairing_code, file_path, kind, filename, |d, t| {
+        on_progress(d, t)
+    })
+}
+
+/// Validates and pushes an `effect.json` pack (plus its optional `<= 64x64` sprite) to `/_aura/effects/<id>/`.
+pub fn push_effect_pack_v2<F>(
+    host_port: &str,
+    pairing_code: &str,
+    effect_path: &Path,
+    mut on_progress: F,
+) -> Result<Vec<PushReport>, String>
+where
+    F: FnMut(u64, u64),
+{
+    let info = validate_effect_pack_path(effect_path)?;
+    let mut reports = Vec::new();
+    let wire_json_name = format!("{}.json", info.id);
+    reports.push(push_file_with_kind_and_name(
+        host_port,
+        pairing_code,
+        Path::new(&info.effect_json_path),
+        PushKind::EffectJson,
+        wire_json_name,
+        |d, t| on_progress(d, t),
+    )?);
+
+    if let Some(ref sp_str) = info.sprite_path {
+        let sp_path = Path::new(sp_str);
+        let sp_file = sp_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| "Invalid sprite filename".to_string())?;
+        let wire_sp_name = format!("{}__{}", info.id, sp_file);
+        reports.push(push_file_with_kind_and_name(
+            host_port,
+            pairing_code,
+            sp_path,
+            PushKind::EffectSprite,
+            wire_sp_name,
+            |d, t| on_progress(d, t),
+        )?);
+    }
+
+    Ok(reports)
 }
 
 pub fn detect_local_aura_3ds_build() -> Option<(Option<String>, Option<String>)> {
@@ -721,5 +895,74 @@ mod tests {
         let got_hmac: String = hdr[64..96].iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(got_hmac, v["headerHmacHex"].as_str().unwrap());
         assert_eq!(got_hex, v["header96Hex"].as_str().unwrap());
+    }
+
+    #[test]
+    fn validates_and_pushes_effect_pack_with_optional_sprite() {
+        let td = TempDir::new().unwrap();
+        let fx_dir = td.path().join("starburst");
+        fs::create_dir_all(&fx_dir).unwrap();
+
+        // Write a tiny 4x4 PNG sprite using crate's png dependency
+        let sprite_path = fx_dir.join("star.png");
+        {
+            let file = File::create(&sprite_path).unwrap();
+            let mut enc = png::Encoder::new(file, 4, 4);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            let pixels = vec![255u8; 4 * 4 * 4];
+            writer.write_image_data(&pixels).unwrap();
+        }
+
+        let json_path = fx_dir.join("effect.json");
+        fs::write(
+            &json_path,
+            r#"{
+              "schemaVersion": 1,
+              "id": "starburst",
+              "name": "Starburst",
+              "targets": ["n3ds", "o3ds"],
+              "layers": [
+                { "kind": "gradient" },
+                { "kind": "particles", "shape": "sprite", "sprite": "star.png", "tiers": { "n3ds": { "count": 12 } } }
+              ]
+            }"#,
+        )
+        .unwrap();
+
+        let val = validate_effect_pack_path(&fx_dir).unwrap();
+        assert_eq!(val.id, "starburst");
+        assert_eq!(val.sprite_dims, Some((4, 4)));
+
+        // Spin a 2-connection loopback receiver for effect.json + star.png
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let mut received_kinds = Vec::new();
+            let mut received_names = Vec::new();
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut hdr = [0u8; PUSH_V2_HEADER_SIZE];
+                sock.read_exact(&mut hdr).unwrap();
+                let name_len = u16::from_be_bytes([hdr[6], hdr[7]]) as usize;
+                let size = u64::from_be_bytes(hdr[8..16].try_into().unwrap());
+                let mut name_buf = vec![0u8; name_len];
+                sock.read_exact(&mut name_buf).unwrap();
+                received_kinds.push(hdr[5]);
+                received_names.push(String::from_utf8(name_buf).unwrap());
+                sock.write_all(b"ACCEPT\n").unwrap();
+                let mut payload = vec![0u8; size as usize];
+                sock.read_exact(&mut payload).unwrap();
+                sock.write_all(b"OK\n").unwrap();
+            }
+            (received_kinds, received_names)
+        });
+
+        let reports = push_effect_pack_v2(&addr.to_string(), "123456", &fx_dir, |_, _| {}).unwrap();
+        let (kinds, names) = handle.join().unwrap();
+        assert_eq!(reports.len(), 2);
+        assert_eq!(kinds, vec![PushKind::EffectJson as u8, PushKind::EffectSprite as u8]);
+        assert_eq!(names, vec!["starburst.json", "starburst__star.png"]);
     }
 }

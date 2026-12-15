@@ -32,6 +32,7 @@ import type {
   ConsoleModel,
   DeviceTarget,
   Discovered3ds,
+  EffectPackValidation,
   ExecutionReport,
   MigrationPhaseId,
   MigrationPlan,
@@ -329,15 +330,54 @@ export async function pickPushFile(): Promise<string | null> {
   const result = await open({
     directory: false,
     multiple: false,
-    title: 'Select 3DS CIA, DS ROM (.nds), Theme (.json), or Cover (.bmp)',
+    title: 'Select 3DS CIA, DS ROM (.nds), Theme/Effect (.json), Cover (.bmp), or Sprite (.png)',
     filters: [
       {
-        name: 'Aura 3DS Packages',
-        extensions: ['cia', 'nds', 'json', 'bmp'],
+        name: 'Aura 3DS Packages & FX',
+        extensions: ['cia', 'nds', 'json', 'bmp', 'png'],
       },
     ],
   });
   return typeof result === 'string' ? result : null;
+}
+
+export async function validateEffectPack(path: string): Promise<EffectPackValidation> {
+  if (!isTauriRuntime()) {
+    return {
+      id: 'custom-fx',
+      name: 'Custom Backdrop FX',
+      effect_json_path: path.endsWith('.json') ? path : `${path}/effect.json`,
+      sprite_path: null,
+      sprite_dims: null,
+      layer_count: 2,
+    };
+  }
+  return invoke<EffectPackValidation>('validate_effect_pack', { path });
+}
+
+export async function pushEffectPackTo3ds(
+  hostPort: string,
+  pairingCode: string,
+  effectPath: string,
+): Promise<PushReport[]> {
+  if (!isTauriRuntime()) {
+    return [
+      {
+        host_port: hostPort,
+        filename: 'custom-fx.json',
+        kind: 'effect_json',
+        title_id: null,
+        bytes_sent: 1024,
+        sha256_hex: '4f8d2b1c9e70a3126b44d19f22c8103a8b55d601e4a7f90c231b00aa12345678',
+        server_ack: 'OK (mock Effect Pack Push v2)',
+      },
+    ];
+  }
+  return invoke<PushReport[]>('push_effect_pack_to_3ds', {
+    hostPort,
+    pairingCode,
+    effectPath,
+  });
 }
 
 export async function pushFileTo3ds(
