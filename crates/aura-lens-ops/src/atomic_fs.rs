@@ -1,6 +1,14 @@
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CandidateState {
+    Verified,
+    Absent,
+    Invalid,
+    Unreadable,
+}
 
 pub(crate) fn part_path_for(dst: &Path) -> PathBuf {
     PathBuf::from(format!("{}.part", dst.display()))
@@ -21,16 +29,29 @@ fn read_file_fresh(path: &Path) -> Result<Vec<u8>, std::io::Error> {
     Ok(buf)
 }
 
-fn is_valid_candidate<F>(path: &Path, validator: &F) -> bool
+fn inspect_candidate_with<F>(path: &Path, validator: &F) -> CandidateState
 where
-    F: Fn(&[u8]) -> bool,
+    F: Fn(&Path, &[u8]) -> CandidateState,
 {
-    if !is_regular_file(path) {
-        return false;
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return CandidateState::Absent,
+        Err(_) => return CandidateState::Unreadable,
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return CandidateState::Invalid;
+            }
+        }
     }
     match read_file_fresh(path) {
-        Ok(bytes) => !bytes.is_empty() && validator(&bytes),
-        Err(_) => false,
+        Ok(bytes) => {
+            if bytes.is_empty() {
+                CandidateState::Invalid
+            } else {
+                validator(path, &bytes)
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => CandidateState::Absent,
+        Err(_) => CandidateState::Unreadable,
     }
 }
 
@@ -45,22 +66,36 @@ fn rename_over_file(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
     }
 }
 
-/// Crash recovery that selects among `dst`, `.bak`, and `.part` by validating
-/// candidate contents rather than trusting mere file existence.
-pub(crate) fn recover_atomic_file<F>(dst: &Path, validator: F) -> Result<(), String>
+/// Crash recovery using a 4-state `CandidateState` (`Verified`, `Absent`, `Invalid`, `Unreadable`).
+/// NEVER unlinks `.bak`/`.part` when any candidate is `Unreadable`, returning `Err(...)` instead (`R2-01`).
+pub(crate) fn recover_atomic_file_with_state<F>(dst: &Path, validator: F) -> Result<(), String>
 where
-    F: Fn(&[u8]) -> bool,
+    F: Fn(&Path, &[u8]) -> CandidateState,
 {
     let part = part_path_for(dst);
     let bak = bak_path_for(dst);
 
-    if is_valid_candidate(dst, &validator) {
-        if is_regular_file(&part) {
+    let dst_state = inspect_candidate_with(dst, &validator);
+    let bak_state = inspect_candidate_with(&bak, &validator);
+    let part_state = inspect_candidate_with(&part, &validator);
+
+    if dst_state == CandidateState::Unreadable
+        || bak_state == CandidateState::Unreadable
+        || part_state == CandidateState::Unreadable
+    {
+        return Err(format!(
+            "Unreadable atomic file candidate for {} (dst={dst_state:?}, bak={bak_state:?}, part={part_state:?}); preserving backup/staging files",
+            dst.display()
+        ));
+    }
+
+    if dst_state == CandidateState::Verified {
+        if part_state != CandidateState::Absent {
             fs::remove_file(&part).map_err(|e| {
                 format!("Failed cleaning stale staging file {}: {e}", part.display())
             })?;
         }
-        if is_regular_file(&bak) {
+        if bak_state != CandidateState::Absent {
             fs::remove_file(&bak).map_err(|e| {
                 format!("Failed cleaning stale backup file {}: {e}", bak.display())
             })?;
@@ -68,7 +103,16 @@ where
         return Ok(());
     }
 
-    if is_valid_candidate(&bak, &validator) {
+    if bak_state == CandidateState::Verified {
+        if dst_state == CandidateState::Invalid
+            && fs::symlink_metadata(dst).is_ok_and(|m| m.is_dir())
+        {
+            return Err(format!(
+                "Cannot recover {} from {}: destination is a directory",
+                dst.display(),
+                bak.display()
+            ));
+        }
         rename_over_file(&bak, dst).map_err(|e| {
             format!(
                 "Failed recovering {} from {}: {e}",
@@ -76,21 +120,21 @@ where
                 bak.display()
             )
         })?;
-        if !is_valid_candidate(dst, &validator) {
+        if inspect_candidate_with(dst, &validator) != CandidateState::Verified {
             return Err(format!(
                 "Recovered {} from {}, but post-recovery validation failed",
                 dst.display(),
                 bak.display()
             ));
         }
-        if is_regular_file(&part) {
+        if part_state != CandidateState::Absent {
             let _ = fs::remove_file(&part);
         }
         return Ok(());
     }
 
-    if is_valid_candidate(&part, &validator) {
-        if is_regular_file(&bak) {
+    if part_state == CandidateState::Verified {
+        if bak_state != CandidateState::Absent {
             let _ = fs::remove_file(&bak);
         }
         rename_over_file(&part, dst).map_err(|e| {
@@ -100,7 +144,7 @@ where
                 part.display()
             )
         })?;
-        if !is_valid_candidate(dst, &validator) {
+        if inspect_candidate_with(dst, &validator) != CandidateState::Verified {
             return Err(format!(
                 "Recovered {} from {}, but post-recovery validation failed",
                 dst.display(),
@@ -110,14 +154,33 @@ where
         return Ok(());
     }
 
-    // No valid candidate exists; clean up only invalid transient artifacts.
-    if is_regular_file(&part) {
-        let _ = fs::remove_file(&part);
+    // Only remove confirmed readable-but-invalid transient artifacts (never Unreadable ones).
+    if part_state == CandidateState::Invalid {
+        fs::remove_file(&part).map_err(|e| {
+            format!("Failed cleaning invalid staging file {}: {e}", part.display())
+        })?;
     }
-    if is_regular_file(&bak) {
-        let _ = fs::remove_file(&bak);
+    if bak_state == CandidateState::Invalid {
+        fs::remove_file(&bak).map_err(|e| {
+            format!("Failed cleaning invalid backup file {}: {e}", bak.display())
+        })?;
     }
     Ok(())
+}
+
+/// Crash recovery that selects among `dst`, `.bak`, and `.part` by validating
+/// candidate contents rather than trusting mere file existence.
+pub(crate) fn recover_atomic_file<F>(dst: &Path, validator: F) -> Result<(), String>
+where
+    F: Fn(&[u8]) -> bool,
+{
+    recover_atomic_file_with_state(dst, |_, bytes| {
+        if validator(bytes) {
+            CandidateState::Verified
+        } else {
+            CandidateState::Invalid
+        }
+    })
 }
 
 /// Writes `bytes` via `<dst>.part` + `sync_all()` + `<dst>.bak` rotation + atomic rename,
@@ -141,6 +204,22 @@ where
 
     let part = part_path_for(dst);
     let bak = bak_path_for(dst);
+    let state_validator = |_: &Path, b: &[u8]| {
+        if validator(b) {
+            CandidateState::Verified
+        } else {
+            CandidateState::Invalid
+        }
+    };
+
+    let dst_state = inspect_candidate_with(dst, &state_validator);
+    let bak_state = inspect_candidate_with(&bak, &state_validator);
+    if dst_state == CandidateState::Unreadable || bak_state == CandidateState::Unreadable {
+        return Err(format!(
+            "Refusing atomic replacement of {} while existing candidate is unreadable (dst={dst_state:?}, bak={bak_state:?})",
+            dst.display()
+        ));
+    }
 
     {
         let mut f = File::create(&part)
@@ -169,13 +248,11 @@ where
         }
     }
 
-    let dst_valid = is_valid_candidate(dst, &validator);
-    let bak_valid = is_valid_candidate(&bak, &validator);
     let mut rotated_dst_to_bak = false;
     let mut has_valid_bak = false;
 
-    if dst_valid {
-        if is_regular_file(&bak) {
+    if dst_state == CandidateState::Verified {
+        if bak_state != CandidateState::Absent {
             fs::remove_file(&bak).map_err(|e| {
                 let _ = fs::remove_file(&part);
                 format!(
@@ -194,15 +271,18 @@ where
         }
         rotated_dst_to_bak = true;
         has_valid_bak = true;
-    } else if bak_valid {
+    } else if bak_state == CandidateState::Verified {
         // Preserve existing valid .bak when current dst is missing or already corrupt/truncated.
         has_valid_bak = true;
-    } else if is_regular_file(&bak) {
+    } else if bak_state == CandidateState::Invalid {
         let _ = fs::remove_file(&bak);
     }
 
     if let Err(e) = rename_over_file(&part, dst) {
-        if rotated_dst_to_bak && !dst.exists() && is_valid_candidate(&bak, &validator) {
+        if rotated_dst_to_bak
+            && !dst.exists()
+            && inspect_candidate_with(&bak, &state_validator) == CandidateState::Verified
+        {
             let _ = fs::rename(&bak, dst);
         }
         let _ = fs::remove_file(&part);
@@ -215,7 +295,9 @@ where
     let readback = match read_file_fresh(dst) {
         Ok(b) => b,
         Err(e) => {
-            if rotated_dst_to_bak && is_valid_candidate(&bak, &validator) {
+            if rotated_dst_to_bak
+                && inspect_candidate_with(&bak, &state_validator) == CandidateState::Verified
+            {
                 let _ = rename_over_file(&bak, dst);
             }
             return Err(format!(
@@ -226,7 +308,9 @@ where
     };
 
     if readback.len() != bytes.len() || readback != bytes || !validator(&readback) {
-        if rotated_dst_to_bak && is_valid_candidate(&bak, &validator) {
+        if rotated_dst_to_bak
+            && inspect_candidate_with(&bak, &state_validator) == CandidateState::Verified
+        {
             let _ = rename_over_file(&bak, dst);
         }
         return Err(format!(

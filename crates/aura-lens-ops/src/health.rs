@@ -1,11 +1,19 @@
 use crate::atomic_fs::write_validated_atomic;
 use crate::executor::resolve_confined_card_path;
-use aura_lens_core::{sha256_hex, validate_save_snapshot_rel_path};
+use aura_lens_core::{
+    is_incomplete_snapshot_dir_name, is_os_metadata_junk, sha256_hex,
+    validate_save_snapshot_rel_path,
+};
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static EXPORT_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CardHealthReport {
@@ -108,16 +116,20 @@ fn query_diskutil_info(_card_path: &Path) -> (String, Option<u64>, Option<u64>) 
     ("directory".into(), None, None)
 }
 
-fn collect_apple_double(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, String, u64)>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for ent in entries.flatten() {
+fn collect_apple_double(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(PathBuf, String, u64)>,
+) -> Result<(), String> {
+    let entries =
+        fs::read_dir(dir).map_err(|e| format!("Failed reading {}: {e}", dir.display()))?;
+    for ent_res in entries {
+        let ent =
+            ent_res.map_err(|e| format!("Failed iterating {}: {e}", dir.display()))?;
         let name = ent.file_name().to_string_lossy().into_owned();
         let path = ent.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("Failed reading metadata for {}: {e}", path.display()))?;
         if meta.file_type().is_symlink() {
             continue;
         }
@@ -129,9 +141,10 @@ fn collect_apple_double(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, String,
                 .replace('\\', "/");
             out.push((path, rel, meta.len()));
         } else if meta.is_dir() && name != ".Spotlight-V100" && name != ".Trashes" {
-            collect_apple_double(root, &path, out);
+            collect_apple_double(root, &path, out)?;
         }
     }
+    Ok(())
 }
 
 pub fn inspect_card_health(card_path: &Path) -> Result<CardHealthReport, String> {
@@ -148,12 +161,17 @@ pub fn inspect_card_health(card_path: &Path) -> Result<CardHealthReport, String>
         _ => true,
     };
 
-    let root_entry_count = fs::read_dir(card_path)
-        .map(|rd| rd.flatten().count())
-        .unwrap_or(0);
+    let mut root_entry_count = 0usize;
+    let root_entries = fs::read_dir(card_path)
+        .map_err(|e| format!("Failed reading card root {}: {e}", card_path.display()))?;
+    for entry_res in root_entries {
+        let _ = entry_res
+            .map_err(|e| format!("Failed iterating card root {}: {e}", card_path.display()))?;
+        root_entry_count += 1;
+    }
 
     let mut junk = Vec::new();
-    collect_apple_double(card_path, card_path, &mut junk);
+    collect_apple_double(card_path, card_path, &mut junk)?;
     let apple_double_count = junk.len();
     let apple_double_bytes: u64 = junk.iter().map(|(_, _, sz)| *sz).sum();
     let apple_double_samples: Vec<String> = junk.iter().take(12).map(|(_, r, _)| r.clone()).collect();
@@ -201,7 +219,7 @@ pub fn sweep_apple_double(card_path: &Path, dry_run: bool) -> Result<AppleDouble
         return Err(format!("Card path does not exist: {}", card_path.display()));
     }
     let mut junk = Vec::new();
-    collect_apple_double(card_path, card_path, &mut junk);
+    collect_apple_double(card_path, card_path, &mut junk)?;
 
     let matched_count = junk.len();
     let mut deleted_count = 0usize;
@@ -230,66 +248,115 @@ pub fn sweep_apple_double(card_path: &Path, dry_run: bool) -> Result<AppleDouble
     })
 }
 
-fn is_os_metadata_junk(name: &str) -> bool {
-    name == ".DS_Store"
-        || name.starts_with("._")
-        || name == ".Spotlight-V100"
-        || name == ".Trashes"
-        || name == ".fseventsd"
-}
-
 struct CopyInventory {
     files: Vec<ExportedFileRecord>,
     excluded_entries: Vec<String>,
     total_bytes: u64,
 }
 
-fn check_export_conflicts(src: &Path, dst: &Path) -> Result<(), String> {
-    if !dst.exists() {
-        return Ok(());
-    }
-    let dst_meta = fs::symlink_metadata(dst)
-        .map_err(|e| format!("Failed inspecting export target {}: {e}", dst.display()))?;
-    if dst_meta.file_type().is_symlink() || !dst_meta.is_dir() {
-        return Err(format!(
-            "Export conflict: destination {} already exists and is not a directory",
-            dst.display()
-        ));
-    }
-
-    let entries = fs::read_dir(src).map_err(|e| format!("Failed reading {}: {e}", src.display()))?;
-    for ent in entries.flatten() {
+fn collect_expected_export_tree(
+    src: &Path,
+    rel_prefix: &str,
+    out: &mut BTreeMap<String, (u64, String)>,
+) -> Result<(), String> {
+    let entries =
+        fs::read_dir(src).map_err(|e| format!("Failed reading {}: {e}", src.display()))?;
+    for ent_res in entries {
+        let ent = ent_res.map_err(|e| format!("Failed iterating {}: {e}", src.display()))?;
         let name = ent.file_name().to_string_lossy().into_owned();
+        let rel = if rel_prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
         if is_os_metadata_junk(&name) {
             continue;
         }
         let sp = ent.path();
-        let dp = dst.join(&name);
         let meta = fs::symlink_metadata(&sp)
             .map_err(|e| format!("Metadata error {}: {e}", sp.display()))?;
         if meta.file_type().is_symlink() {
             continue;
         }
         if meta.is_dir() {
-            check_export_conflicts(&sp, &dp)?;
-        } else if meta.is_file() && dp.exists() {
-            let dmeta = fs::symlink_metadata(&dp)
-                .map_err(|e| format!("Metadata error {}: {e}", dp.display()))?;
-            if dmeta.file_type().is_symlink() || !dmeta.is_file() {
-                return Err(format!(
-                    "Export conflict: destination {} already exists with non-file entry",
-                    dp.display()
-                ));
+            if is_incomplete_snapshot_dir_name(&name) {
+                continue;
             }
-            let src_bytes = fs::read(&sp).map_err(|e| format!("Read error {}: {e}", sp.display()))?;
-            let dst_bytes = fs::read(&dp).map_err(|e| format!("Read error {}: {e}", dp.display()))?;
-            if sha256_hex(&src_bytes) != sha256_hex(&dst_bytes) {
+            collect_expected_export_tree(&sp, &rel, out)?;
+        } else if meta.is_file() {
+            let bytes =
+                fs::read(&sp).map_err(|e| format!("Read error {}: {e}", sp.display()))?;
+            out.insert(rel, (bytes.len() as u64, sha256_hex(&bytes)));
+        }
+    }
+    Ok(())
+}
+
+fn collect_actual_export_tree(
+    dst: &Path,
+    rel_prefix: &str,
+    out: &mut BTreeMap<String, (u64, String)>,
+) -> Result<(), String> {
+    let entries =
+        fs::read_dir(dst).map_err(|e| format!("Failed reading {}: {e}", dst.display()))?;
+    for ent_res in entries {
+        let ent = ent_res.map_err(|e| format!("Failed iterating {}: {e}", dst.display()))?;
+        let name = ent.file_name().to_string_lossy().into_owned();
+        let rel = if rel_prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        let dp = ent.path();
+        let meta = fs::symlink_metadata(&dp)
+            .map_err(|e| format!("Metadata error {}: {e}", dp.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("Unexpected symlink in export tree: {rel}"));
+        }
+        if meta.is_dir() {
+            collect_actual_export_tree(&dp, &rel, out)?;
+        } else if meta.is_file() {
+            let bytes =
+                fs::read(&dp).map_err(|e| format!("Read error {}: {e}", dp.display()))?;
+            out.insert(rel, (bytes.len() as u64, sha256_hex(&bytes)));
+        } else {
+            return Err(format!("Unsupported entry in export tree: {rel}"));
+        }
+    }
+    Ok(())
+}
+
+fn verify_exact_tree_parity(
+    expected: &BTreeMap<String, (u64, String)>,
+    target_dir: &Path,
+    context_label: &str,
+) -> Result<(), String> {
+    let mut actual = BTreeMap::new();
+    collect_actual_export_tree(target_dir, "", &mut actual)?;
+    if &actual != expected {
+        for (rel, (sz, sha)) in expected {
+            match actual.get(rel) {
+                None => {
+                    return Err(format!(
+                        "{context_label}: destination is missing expected file '{rel}'"
+                    ));
+                }
+                Some((dsz, dsha)) if dsz != sz || dsha != sha => {
+                    return Err(format!(
+                        "{context_label}: file '{rel}' differs in destination"
+                    ));
+                }
+                _ => {}
+            }
+        }
+        for rel in actual.keys() {
+            if !expected.contains_key(rel) {
                 return Err(format!(
-                    "Export conflict: destination file {} already exists with different contents",
-                    dp.display()
+                    "{context_label}: destination contains unexpected extra file '{rel}'"
                 ));
             }
         }
+        return Err(format!("{context_label}: export tree parity mismatch"));
     }
     Ok(())
 }
@@ -301,8 +368,10 @@ fn copy_dir_verified(
     inv: &mut CopyInventory,
 ) -> Result<(), String> {
     fs::create_dir_all(dst).map_err(|e| format!("Failed creating {}: {e}", dst.display()))?;
-    let entries = fs::read_dir(src).map_err(|e| format!("Failed reading {}: {e}", src.display()))?;
-    for ent in entries.flatten() {
+    let entries =
+        fs::read_dir(src).map_err(|e| format!("Failed reading {}: {e}", src.display()))?;
+    for ent_res in entries {
+        let ent = ent_res.map_err(|e| format!("Failed iterating {}: {e}", src.display()))?;
         let name = ent.file_name().to_string_lossy().into_owned();
         let rel = if rel_prefix.is_empty() {
             name.clone()
@@ -322,13 +391,25 @@ fn copy_dir_verified(
             continue;
         }
         if meta.is_dir() {
+            if is_incomplete_snapshot_dir_name(&name) {
+                inv.excluded_entries.push(rel);
+                continue;
+            }
             copy_dir_verified(&sp, &dp, &rel, inv)?;
         } else if meta.is_file() {
             let data = fs::read(&sp).map_err(|e| format!("Read error {}: {e}", sp.display()))?;
             let expect = sha256_hex(&data);
-            fs::write(&dp, &data).map_err(|e| format!("Write error {}: {e}", dp.display()))?;
-            let read_back = fs::read(&dp).map_err(|e| format!("Verify error {}: {e}", dp.display()))?;
-            if sha256_hex(&read_back) != expect {
+            {
+                let mut f = File::create(&dp)
+                    .map_err(|e| format!("Write error {}: {e}", dp.display()))?;
+                f.write_all(&data)
+                    .map_err(|e| format!("Write error {}: {e}", dp.display()))?;
+                f.sync_all()
+                    .map_err(|e| format!("Sync error {}: {e}", dp.display()))?;
+            }
+            let read_back =
+                fs::read(&dp).map_err(|e| format!("Verify error {}: {e}", dp.display()))?;
+            if read_back.len() != data.len() || sha256_hex(&read_back) != expect {
                 return Err(format!("Export verification mismatch for {}", dp.display()));
             }
             let sz = data.len() as u64;
@@ -349,6 +430,13 @@ pub fn export_save_snapshot(
     dest_dir: &Path,
 ) -> Result<SaveExportReport, String> {
     let clean_rel = validate_save_snapshot_rel_path(snapshot_rel_path)?;
+    if let Some(leaf) = Path::new(&clean_rel).file_name().and_then(|n| n.to_str())
+        && is_incomplete_snapshot_dir_name(leaf)
+    {
+        return Err(format!(
+            "Refusing to export incomplete staging/backup snapshot '{clean_rel}'."
+        ));
+    }
     let canon_card = fs::canonicalize(card_path).unwrap_or_else(|_| card_path.to_path_buf());
     fs::create_dir_all(dest_dir)
         .map_err(|e| format!("Failed creating export destination {}: {e}", dest_dir.display()))?;
@@ -363,24 +451,84 @@ pub fn export_save_snapshot(
     }
 
     let target = dest_dir.join(&clean_rel);
-    check_export_conflicts(&src, &target)?;
+    let target_parent = target
+        .parent()
+        .ok_or_else(|| "Invalid export destination path".to_string())?;
+    fs::create_dir_all(target_parent)
+        .map_err(|e| format!("Failed creating export parent {}: {e}", target_parent.display()))?;
 
-    let provenance_path = if src.join("provenance.json").exists() {
-        PathBuf::from(format!("{}.provenance.json", target.display()))
-    } else {
-        target.join("provenance.json")
+    // Always place provenance metadata OUTSIDE the exported payload folder (`P2-12`).
+    let provenance_path = PathBuf::from(format!("{}.provenance.json", target.display()));
+    match fs::symlink_metadata(&provenance_path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "Failed inspecting provenance {}: {e}",
+                provenance_path.display()
+            ));
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!(
+                    "Export conflict: provenance path {} is not a regular file",
+                    provenance_path.display()
+                ));
+            }
+            let existing_raw = fs::read_to_string(&provenance_path).map_err(|e| {
+                format!("Failed reading provenance {}: {e}", provenance_path.display())
+            })?;
+            let existing_val: serde_json::Value = serde_json::from_str(&existing_raw)
+                .map_err(|e| format!("Corrupt provenance {}: {e}", provenance_path.display()))?;
+            if existing_val
+                .get("source_rel_path")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s != clean_rel)
+            {
+                return Err(format!(
+                    "Export conflict: provenance at {} belongs to a different snapshot",
+                    provenance_path.display()
+                ));
+            }
+        }
+    }
+
+    let mut expected_tree = BTreeMap::new();
+    collect_expected_export_tree(&src, "", &mut expected_tree)?;
+
+    let target_exists = match fs::symlink_metadata(&target) {
+        Err(e) if e.kind() == ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(format!(
+                "Failed inspecting export target {}: {e}",
+                target.display()
+            ));
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "Export conflict: destination {} already exists and is not a directory",
+                    target.display()
+                ));
+            }
+            verify_exact_tree_parity(&expected_tree, &target, "Export conflict")?;
+            true
+        }
     };
-    if provenance_path.is_file()
-        && let Ok(existing_raw) = fs::read_to_string(&provenance_path)
-        && let Ok(existing_val) = serde_json::from_str::<serde_json::Value>(&existing_raw)
-        && existing_val
-            .get("source_rel_path")
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| s != clean_rel)
-    {
+
+    // Stage into a unique temporary sibling directory, verify exact tree parity, then promote atomically.
+    let seq = EXPORT_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let leaf_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("snapshot");
+    let stage_dir = target_parent.join(format!(
+        ".{leaf_name}.export_stage_{}_{seq}",
+        std::process::id()
+    ));
+    if fs::symlink_metadata(&stage_dir).is_ok() {
         return Err(format!(
-            "Export conflict: provenance at {} belongs to a different snapshot",
-            provenance_path.display()
+            "Export staging collision at {}",
+            stage_dir.display()
         ));
     }
 
@@ -389,7 +537,32 @@ pub fn export_save_snapshot(
         excluded_entries: Vec::new(),
         total_bytes: 0,
     };
-    copy_dir_verified(&src, &target, "", &mut inv)?;
+
+    let stage_res = (|| -> Result<(), String> {
+        copy_dir_verified(&src, &stage_dir, "", &mut inv)?;
+        verify_exact_tree_parity(&expected_tree, &stage_dir, "Staged export verification failed")?;
+
+        if !target_exists {
+            fs::rename(&stage_dir, &target).map_err(|e| {
+                format!(
+                    "Failed promoting staged export {} -> {}: {e}",
+                    stage_dir.display(),
+                    target.display()
+                )
+            })?;
+            verify_exact_tree_parity(&expected_tree, &target, "Promoted export verification failed")?;
+        } else {
+            // Identical target already verified with exact parity; discard redundant stage dir.
+            let _ = fs::remove_dir_all(&stage_dir);
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = stage_res {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(err);
+    }
+
     inv.files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     inv.excluded_entries.sort();
 
@@ -523,5 +696,31 @@ mod tests {
             fs::read(dest.path().join(snap_a_rel).join("save.dat")).unwrap(),
             b"ZELDA_DATA"
         );
+    }
+
+    #[test]
+    fn p2_12_export_stages_cleanly_keeps_provenance_outside_payload_and_enforces_exact_parity() {
+        let card = TempDir::new().unwrap();
+        let dest = TempDir::new().unwrap();
+
+        let snap_rel = "3ds/Checkpoint/saves/0x000EC300 Zelda/20261215";
+        let snap = card.path().join(snap_rel);
+        fs::create_dir_all(snap.join("sub.part")).unwrap();
+        fs::write(snap.join("save.dat"), b"ZELDA_DATA").unwrap();
+        fs::write(snap.join(".hidden_state"), b"STATE").unwrap();
+        fs::write(snap.join("sub.part/partial.bin"), b"INCOMPLETE").unwrap();
+
+        let rep = export_save_snapshot(card.path(), snap_rel, dest.path()).unwrap();
+        // Provenance MUST sit outside the payload folder!
+        assert!(!Path::new(&rep.provenance_path).starts_with(&rep.export_dir));
+        assert!(Path::new(&rep.provenance_path).is_file());
+        assert!(!Path::new(&rep.export_dir).join("provenance.json").exists());
+        assert!(!Path::new(&rep.export_dir).join("sub.part").exists());
+        assert_eq!(rep.file_count, 2);
+
+        // Pre-existing destination with an extra unexpected file MUST fail tree parity
+        fs::write(Path::new(&rep.export_dir).join("stale_extra.dat"), b"EXTRA").unwrap();
+        let parity_err = export_save_snapshot(card.path(), snap_rel, dest.path()).unwrap_err();
+        assert!(parity_err.contains("extra file") || parity_err.contains("conflict"));
     }
 }

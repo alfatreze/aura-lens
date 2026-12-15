@@ -1,12 +1,13 @@
-use crate::atomic_fs;
+use crate::atomic_fs::{self, CandidateState};
 use crate::executor::VolumeWriteGuard;
 use aura_lens_core::{
     LUMEN_LOADERS_DIR_REL, PICO_ACTIVE_DIR_REL, PICO_SWAP_JOURNAL_REL, PICO_TX_DIR_REL,
     PICO_TX_NEW_DIR_REL, PICO_TX_PREV_DIR_REL, PicoLoaderInventory, inspect_pico_loaders,
-    parse_pico_loader_7_header, sanitize_loader_pack_id, sha256_hex,
+    parse_pico_loader_images, sanitize_loader_pack_id, sha256_hex,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -61,16 +62,46 @@ fn normalize_tx_pack_id(raw: &str) -> Result<String, String> {
 fn is_valid_swap_phase(phase: &str) -> bool {
     matches!(
         phase,
-        "STAGING" | "BACKING_UP" | "COMMITTING" | "VERIFYING"
+        "STAGING" | "BACKING_UP" | "COMMITTING" | "VERIFYING" | "ROLLBACK_DONE"
     )
 }
 
-fn is_valid_json_object(bytes: &[u8]) -> bool {
-    serde_json::from_slice::<serde_json::Value>(bytes).is_ok_and(|v| v.is_object())
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeStatus {
+    Regular,
+    Absent,
 }
 
-fn is_non_empty_binary(bytes: &[u8]) -> bool {
-    !bytes.is_empty()
+fn probe_regular_file(path: &Path) -> Result<ProbeStatus, String> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(ProbeStatus::Absent),
+        Err(e) => Err(format!("Failed inspecting {}: {e}", path.display())),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!(
+                    "Expected regular file at {}, found symlink or directory.",
+                    path.display()
+                ));
+            }
+            Ok(ProbeStatus::Regular)
+        }
+    }
+}
+
+fn probe_dir_or_absent(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("Failed inspecting {}: {e}", path.display())),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "Expected directory at {}, found symlink or non-directory.",
+                    path.display()
+                ));
+            }
+            Ok(true)
+        }
+    }
 }
 
 pub fn parse_pico_swap_journal_v2(raw: &str) -> Result<PicoSwapJournalV2, String> {
@@ -166,17 +197,22 @@ impl TxPaths {
     }
 }
 
-fn is_regular_file(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+fn file_matches_sha256_checked(path: &Path, expected_hex: &str) -> Result<bool, String> {
+    if !is_hex64(expected_hex) {
+        return Ok(false);
+    }
+    match probe_regular_file(path)? {
+        ProbeStatus::Absent => Ok(false),
+        ProbeStatus::Regular => {
+            let bytes =
+                fs::read(path).map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
+            Ok(sha256_hex(&bytes) == expected_hex.to_ascii_lowercase())
+        }
+    }
 }
 
 fn file_matches_sha256(path: &Path, expected_hex: &str) -> bool {
-    if !is_hex64(expected_hex) || !is_regular_file(path) {
-        return false;
-    }
-    fs::read(path)
-        .map(|b| sha256_hex(&b) == expected_hex.to_ascii_lowercase())
-        .unwrap_or(false)
+    file_matches_sha256_checked(path, expected_hex).unwrap_or(false)
 }
 
 fn validate_loader_pair_files(path9: &Path, path7: &Path) -> Result<(), String> {
@@ -184,7 +220,7 @@ fn validate_loader_pair_files(path9: &Path, path7: &Path) -> Result<(), String> 
         fs::read(path9).map_err(|e| format!("Failed reading {}: {e}", path9.display()))?;
     let bytes_7 =
         fs::read(path7).map_err(|e| format!("Failed reading {}: {e}", path7.display()))?;
-    parse_pico_loader_7_header(&bytes_7, bytes_9.len() as u64, bytes_7.len() as u64)
+    parse_pico_loader_images(&bytes_9, &bytes_7)
         .map(|_| ())
         .map_err(|e| format!("Invalid Pico-Loader image pair: {}", e.message))
 }
@@ -195,19 +231,37 @@ fn verify_active_pair_with_sha_and_image(
     sha9: &str,
     sha7: &str,
 ) -> Result<(), String> {
-    if !file_matches_sha256(path9, sha9) {
+    if !file_matches_sha256_checked(path9, sha9)? {
         return Err(format!("{} SHA-256 mismatch", path9.display()));
     }
-    if !file_matches_sha256(path7, sha7) {
+    if !file_matches_sha256_checked(path7, sha7)? {
         return Err(format!("{} SHA-256 mismatch", path7.display()));
     }
     validate_loader_pair_files(path9, path7)
 }
 
-fn remove_protocol_file_and_temps(base_path: &Path) {
-    let _ = fs::remove_file(base_path);
-    let _ = fs::remove_file(atomic_fs::part_path_for(base_path));
-    let _ = fs::remove_file(atomic_fs::bak_path_for(base_path));
+fn remove_if_present_checked(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Failed inspecting {}: {e}", path.display())),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || meta.is_dir() {
+                return Err(format!(
+                    "Refusing to remove non-regular file {}",
+                    path.display()
+                ));
+            }
+            fs::remove_file(path)
+                .map_err(|e| format!("Failed removing {}: {e}", path.display()))
+        }
+    }
+}
+
+fn remove_protocol_file_and_temps(base_path: &Path) -> Result<(), String> {
+    remove_if_present_checked(base_path)?;
+    remove_if_present_checked(&atomic_fs::part_path_for(base_path))?;
+    remove_if_present_checked(&atomic_fs::bak_path_for(base_path))?;
+    Ok(())
 }
 
 fn write_journal_v2(journal_path: &Path, j: &PicoSwapJournalV2) -> Result<(), String> {
@@ -256,38 +310,44 @@ fn restore_active_from_prev(j: &PicoSwapJournalV2, p: &TxPaths) -> Result<(), St
         .map_err(|e| format!("Failed ensuring {}: {e}", p.pico_dir.display()))?;
 
     if j.had_prev9 {
-        if !file_matches_sha256(&p.dst9, &j.prev_sha9) {
+        if !file_matches_sha256_checked(&p.dst9, &j.prev_sha9)? {
             let b9 = fs::read(&p.prev9)
                 .map_err(|e| format!("Failed reading backup {}: {e}", p.prev9.display()))?;
             write_verified_loader_bin(&p.dst9, &b9, &j.prev_sha9)?;
         }
     } else {
-        remove_protocol_file_and_temps(&p.dst9);
+        remove_protocol_file_and_temps(&p.dst9)?;
     }
 
     if j.had_prev7 {
-        if !file_matches_sha256(&p.dst7, &j.prev_sha7) {
+        if !file_matches_sha256_checked(&p.dst7, &j.prev_sha7)? {
             let b7 = fs::read(&p.prev7)
                 .map_err(|e| format!("Failed reading backup {}: {e}", p.prev7.display()))?;
             write_verified_loader_bin(&p.dst7, &b7, &j.prev_sha7)?;
         }
     } else {
-        remove_protocol_file_and_temps(&p.dst7);
+        remove_protocol_file_and_temps(&p.dst7)?;
     }
 
+    verify_live_matches_prev(j, p)
+}
+
+fn verify_live_matches_prev(j: &PicoSwapJournalV2, p: &TxPaths) -> Result<(), String> {
     if j.had_prev9 && j.had_prev7 {
         verify_active_pair_with_sha_and_image(&p.dst9, &p.dst7, &j.prev_sha9, &j.prev_sha7)?;
     } else {
-        if j.had_prev9 && !file_matches_sha256(&p.dst9, &j.prev_sha9) {
-            return Err("Restored picoLoader9.bin SHA-256 mismatch".into());
-        }
-        if j.had_prev7 && !file_matches_sha256(&p.dst7, &j.prev_sha7) {
-            return Err("Restored picoLoader7.bin SHA-256 mismatch".into());
-        }
-        if !j.had_prev9 && is_regular_file(&p.dst9) {
+        if j.had_prev9 {
+            if !file_matches_sha256_checked(&p.dst9, &j.prev_sha9)? {
+                return Err("Restored picoLoader9.bin SHA-256 mismatch".into());
+            }
+        } else if probe_regular_file(&p.dst9)? != ProbeStatus::Absent {
             return Err("Unexpected picoLoader9.bin present after rollback".into());
         }
-        if !j.had_prev7 && is_regular_file(&p.dst7) {
+        if j.had_prev7 {
+            if !file_matches_sha256_checked(&p.dst7, &j.prev_sha7)? {
+                return Err("Restored picoLoader7.bin SHA-256 mismatch".into());
+            }
+        } else if probe_regular_file(&p.dst7)? != ProbeStatus::Absent {
             return Err("Unexpected picoLoader7.bin present after rollback".into());
         }
     }
@@ -315,7 +375,7 @@ fn forward_complete_from_new(j: &PicoSwapJournalV2, p: &TxPaths) -> Result<(), S
 }
 
 fn cleanup_transaction_state(p: &TxPaths) -> Result<(), String> {
-    if p.tx_root.exists() {
+    if probe_dir_or_absent(&p.tx_root)? {
         fs::remove_dir_all(&p.tx_root).map_err(|e| {
             format!(
                 "Failed removing transaction directory {}: {e}",
@@ -323,20 +383,51 @@ fn cleanup_transaction_state(p: &TxPaths) -> Result<(), String> {
             )
         })?;
     }
-    if p.journal_path.exists() {
-        fs::remove_file(&p.journal_path).map_err(|e| {
-            format!(
-                "Failed removing swap journal {}: {e}",
-                p.journal_path.display()
-            )
-        })?;
-    }
+    remove_protocol_file_and_temps(&p.journal_path)?;
     Ok(())
+}
+
+fn inspect_journal_candidate(path: &Path) -> CandidateState {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => CandidateState::Absent,
+        Err(_) => CandidateState::Unreadable,
+        Ok(m) if m.file_type().is_symlink() || !m.is_file() => CandidateState::Invalid,
+        Ok(_) => match fs::read(path) {
+            Err(_) => CandidateState::Unreadable,
+            Ok(bytes) => {
+                if !bytes.is_empty() && is_valid_journal_v2_bytes(&bytes) {
+                    CandidateState::Verified
+                } else {
+                    CandidateState::Invalid
+                }
+            }
+        },
+    }
+}
+
+fn recover_loader_protocol_file(
+    path: &Path,
+    sha_a: Option<&str>,
+    sha_b: Option<&str>,
+) -> Result<(), String> {
+    atomic_fs::recover_atomic_file_with_state(path, |_cand, bytes| {
+        if bytes.is_empty() {
+            return CandidateState::Invalid;
+        }
+        let actual = sha256_hex(bytes);
+        let ok_a = sha_a.is_some_and(|exp| is_hex64(exp) && actual == exp.to_ascii_lowercase());
+        let ok_b = sha_b.is_some_and(|exp| is_hex64(exp) && actual == exp.to_ascii_lowercase());
+        if ok_a || ok_b {
+            CandidateState::Verified
+        } else {
+            CandidateState::Invalid
+        }
+    })
 }
 
 /// Recovers any interrupted unified v2 Pico-Loader transaction (`_lumen/.pico_swap.json` +
 /// `_lumen/.pico_tx/{new,prev}`), supporting cross-writer recovery (`writer == "lumen"` or
-/// `"aura-lens"`). Preserves malformed/unknown journals untouched and returns `Err(...)`.
+/// `"aura-lens"`). Preserves malformed/unknown or unreadable journals untouched and returns `Err(...)`.
 /// Never moves/deletes `_pico/` or touches unrelated files/subdirs (including `*.bak`/`*.part`)
 /// inside `_pico/`.
 pub fn recover_pico_swap_v2(card_path: &Path) -> Result<bool, String> {
@@ -344,26 +435,38 @@ pub fn recover_pico_swap_v2(card_path: &Path) -> Result<bool, String> {
     let journal_part = atomic_fs::part_path_for(&p.journal_path);
     let journal_bak = atomic_fs::bak_path_for(&p.journal_path);
 
-    if p.journal_path.exists() || journal_part.exists() || journal_bak.exists() {
-        // Only recover atomic fragments if a candidate is a valid JSON object; if corrupt/malformed,
-        // preserve everything untouched and block cleanly.
-        let any_valid_obj = [(&p.journal_path), &journal_bak, &journal_part]
-            .iter()
-            .any(|cand| {
-                is_regular_file(cand)
-                    && fs::read(cand).is_ok_and(|b| !b.is_empty() && is_valid_json_object(&b))
-            });
-        if !any_valid_obj {
+    let j_state = inspect_journal_candidate(&p.journal_path);
+    let bak_state = inspect_journal_candidate(&journal_bak);
+    let part_state = inspect_journal_candidate(&journal_part);
+
+    if matches!(j_state, CandidateState::Unreadable)
+        || matches!(bak_state, CandidateState::Unreadable)
+        || matches!(part_state, CandidateState::Unreadable)
+    {
+        return Err(
+            "Blocked: unreadable _lumen/.pico_swap.json or fragment (preserved untouched)."
+                .into(),
+        );
+    }
+
+    if !matches!(j_state, CandidateState::Absent)
+        || !matches!(bak_state, CandidateState::Absent)
+        || !matches!(part_state, CandidateState::Absent)
+    {
+        if !matches!(j_state, CandidateState::Verified)
+            && !matches!(bak_state, CandidateState::Verified)
+            && !matches!(part_state, CandidateState::Verified)
+        {
             return Err(
-                "Blocked: malformed _lumen/.pico_swap.json found (preserved untouched for inspection)."
+                "Blocked: malformed or unknown _lumen/.pico_swap.json found (preserved untouched for inspection)."
                     .into(),
             );
         }
-        atomic_fs::recover_atomic_file(&p.journal_path, is_valid_json_object)?;
+        atomic_fs::recover_atomic_file(&p.journal_path, is_valid_journal_v2_bytes)?;
     }
 
-    if !p.journal_path.exists() {
-        if p.tx_root.exists() {
+    if probe_regular_file(&p.journal_path)? == ProbeStatus::Absent {
+        if probe_dir_or_absent(&p.tx_root)? {
             fs::remove_dir_all(&p.tx_root).map_err(|e| {
                 format!(
                     "Failed cleaning stale transaction folder {}: {e}",
@@ -381,38 +484,23 @@ pub fn recover_pico_swap_v2(card_path: &Path) -> Result<bool, String> {
             p.journal_path.display()
         )
     })?;
-    let j = parse_pico_swap_journal_v2(&raw_journal).map_err(|e| {
+    let mut j = parse_pico_swap_journal_v2(&raw_journal).map_err(|e| {
         format!("Blocked by unknown or invalid _lumen/.pico_swap.json (preserved untouched): {e}")
     })?;
 
-    // Recover .bak/.part ONLY for the 6 protocol-owned loader paths (never sweep /_pico!).
-    for proto_path in [&p.dst9, &p.dst7, &p.prev9, &p.prev7, &p.new9, &p.new7] {
-        atomic_fs::recover_atomic_file(proto_path, is_non_empty_binary)?;
-    }
+    // Recover .bak/.part ONLY for the 6 protocol-owned loader paths using expected SHA-256s (never sweep /_pico!).
+    let prev9_opt = j.had_prev9.then_some(j.prev_sha9.as_str());
+    let prev7_opt = j.had_prev7.then_some(j.prev_sha7.as_str());
+    recover_loader_protocol_file(&p.dst9, Some(j.new_sha9.as_str()), prev9_opt)?;
+    recover_loader_protocol_file(&p.dst7, Some(j.new_sha7.as_str()), prev7_opt)?;
+    recover_loader_protocol_file(&p.prev9, prev9_opt, None)?;
+    recover_loader_protocol_file(&p.prev7, prev7_opt, None)?;
+    recover_loader_protocol_file(&p.new9, Some(j.new_sha9.as_str()), None)?;
+    recover_loader_protocol_file(&p.new7, Some(j.new_sha7.as_str()), None)?;
 
     match j.phase.as_str() {
         "STAGING" | "BACKING_UP" => {
-            let mut active_intact = true;
-            if j.had_prev9 && !file_matches_sha256(&p.dst9, &j.prev_sha9) {
-                active_intact = false;
-            }
-            if j.had_prev7 && !file_matches_sha256(&p.dst7, &j.prev_sha7) {
-                active_intact = false;
-            }
-            if !j.had_prev9 && is_regular_file(&p.dst9) {
-                active_intact = false;
-            }
-            if !j.had_prev7 && is_regular_file(&p.dst7) {
-                active_intact = false;
-            }
-            if active_intact
-                && j.had_prev9
-                && j.had_prev7
-                && validate_loader_pair_files(&p.dst9, &p.dst7).is_err()
-            {
-                active_intact = false;
-            }
-
+            let active_intact = verify_live_matches_prev(&j, &p).is_ok();
             if !active_intact {
                 restore_active_from_prev(&j, &p)?;
             }
@@ -420,7 +508,12 @@ pub fn recover_pico_swap_v2(card_path: &Path) -> Result<bool, String> {
             Ok(true)
         }
         "COMMITTING" => {
-            if restore_active_from_prev(&j, &p).is_ok() {
+            // P0-09: Only roll back to prev when prior pair was complete and backed up;
+            // when prior pair was absent/incomplete, forward-complete verified new pair!
+            if j.had_prev9 && j.had_prev7 && prev_backup_ready(&j, &p) {
+                restore_active_from_prev(&j, &p)?;
+                j.phase = "ROLLBACK_DONE".into();
+                write_journal_v2(&p.journal_path, &j)?;
                 cleanup_transaction_state(&p)?;
                 return Ok(true);
             }
@@ -431,6 +524,12 @@ pub fn recover_pico_swap_v2(card_path: &Path) -> Result<bool, String> {
             if verify_active_pair_with_sha_and_image(&p.dst9, &p.dst7, &j.new_sha9, &j.new_sha7)
                 .is_ok()
             {
+                cleanup_transaction_state(&p)?;
+                return Ok(true);
+            }
+            if restore_active_from_prev(&j, &p).is_ok() {
+                j.phase = "ROLLBACK_DONE".into();
+                write_journal_v2(&p.journal_path, &j)?;
                 cleanup_transaction_state(&p)?;
                 return Ok(true);
             }
@@ -448,10 +547,19 @@ pub fn recover_pico_swap_v2(card_path: &Path) -> Result<bool, String> {
                 return Ok(true);
             }
             if restore_active_from_prev(&j, &p).is_ok() {
+                j.phase = "ROLLBACK_DONE".into();
+                write_journal_v2(&p.journal_path, &j)?;
                 cleanup_transaction_state(&p)?;
                 return Ok(true);
             }
             Err("Swap recovery at VERIFYING failed: neither active/new pair nor prev backup could be verified.".into())
+        }
+        "ROLLBACK_DONE" => {
+            if verify_live_matches_prev(&j, &p).is_err() {
+                restore_active_from_prev(&j, &p)?;
+            }
+            cleanup_transaction_state(&p)?;
+            Ok(true)
         }
         other => Err(format!("Unsupported .pico_swap.json phase '{other}'")),
     }
@@ -474,21 +582,19 @@ pub(crate) fn install_pico_loader_binaries_tx_inner(
     recover_pico_swap_v2(card_path)?;
 
     // 2. Validate incoming pair BEFORE touching /_pico or /_lumen/.pico_tx!
-    parse_pico_loader_7_header(bytes_7, bytes_9.len() as u64, bytes_7.len() as u64).map_err(
-        |e| {
-            format!(
-                "Loader pack '{clean_pack_id}' has invalid Pico-Loader binary bounds/header: {}",
-                e.message
-            )
-        },
-    )?;
+    parse_pico_loader_images(bytes_9, bytes_7).map_err(|e| {
+        format!(
+            "Loader pack '{clean_pack_id}' has invalid Pico-Loader binary bounds/header: {}",
+            e.message
+        )
+    })?;
 
     let new_sha9 = sha256_hex(bytes_9);
     let new_sha7 = sha256_hex(bytes_7);
     let p = TxPaths::for_card(card_path);
 
-    let had_prev9 = is_regular_file(&p.dst9);
-    let had_prev7 = is_regular_file(&p.dst7);
+    let had_prev9 = probe_regular_file(&p.dst9)? == ProbeStatus::Regular;
+    let had_prev7 = probe_regular_file(&p.dst7)? == ProbeStatus::Regular;
     let prev_bytes_9 = if had_prev9 {
         Some(
             fs::read(&p.dst9)
@@ -584,7 +690,10 @@ pub(crate) fn install_pico_loader_binaries_tx_inner(
     if let Err(err) = verify_active_pair_with_sha_and_image(&p.dst9, &p.dst7, &new_sha9, &new_sha7)
     {
         if restore_active_from_prev(&journal, &p).is_ok() {
-            let _ = cleanup_transaction_state(&p);
+            journal.phase = "ROLLBACK_DONE".into();
+            if write_journal_v2(&p.journal_path, &journal).is_ok() {
+                cleanup_transaction_state(&p).map_err(|ce| format!("{err}; cleanup failed: {ce}"))?;
+            }
         }
         return Err(err);
     }
@@ -913,5 +1022,79 @@ mod tests {
         assert_eq!(fs::read(root.join("_pico/picoLoader9.bin")).unwrap(), orig_9);
         assert!(!root.join("_lumen/.pico_tx").exists());
         assert!(!root.join("_lumen/.pico_swap.json").exists());
+    }
+
+    #[test]
+    fn p0_09_r2_08_p1_05_committing_no_prev_rollback_done_and_loader_header_bounds() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+
+        let next9 = build_loader9_bin(2048, 0x51);
+        let next7 = build_loader7_bin(2048, 5, PLOAD_ARM7_VRAM_BASE + 0x48C, true, 0x52);
+        let next_sha9 = sha256_hex(&next9);
+        let next_sha7 = sha256_hex(&next7);
+
+        // 1. P0-09: COMMITTING when no prior pair existed forward-completes verified new pair cleanly
+        fs::create_dir_all(root.join("_lumen/.pico_tx/new")).unwrap();
+        fs::create_dir_all(root.join("_lumen/.pico_tx/prev")).unwrap();
+        fs::create_dir_all(root.join("_pico")).unwrap();
+        fs::write(root.join("_lumen/.pico_tx/new/picoLoader9.bin"), &next9).unwrap();
+        fs::write(root.join("_lumen/.pico_tx/new/picoLoader7.bin"), &next7).unwrap();
+        let j_no_prev = PicoSwapJournalV2 {
+            schema_version: 2,
+            tx_id: "tx_fresh_01".into(),
+            writer: "aura-lens".into(),
+            phase: "COMMITTING".into(),
+            target_pack_id: "upstream".into(),
+            had_prev9: false,
+            had_prev7: false,
+            prev_sha9: String::new(),
+            prev_sha7: String::new(),
+            new_sha9: next_sha9.clone(),
+            new_sha7: next_sha7.clone(),
+        };
+        write_journal_v2(&root.join("_lumen/.pico_swap.json"), &j_no_prev).unwrap();
+
+        assert!(recover_pico_swap_v2(root).unwrap());
+        assert_eq!(fs::read(root.join("_pico/picoLoader9.bin")).unwrap(), next9);
+        assert_eq!(fs::read(root.join("_pico/picoLoader7.bin")).unwrap(), next7);
+        assert!(!root.join("_lumen/.pico_swap.json").exists());
+
+        // 2. R2-08: ROLLBACK_DONE checks live prevSha and restores if mismatched
+        let orig9 = build_loader9_bin(2048, 0x33);
+        let orig7 = build_loader7_bin(2048, 4, PLOAD_ARM7_VRAM_BASE + 0x500, true, 0x34);
+        let orig_sha9 = sha256_hex(&orig9);
+        let orig_sha7 = sha256_hex(&orig7);
+        fs::create_dir_all(root.join("_lumen/.pico_tx/prev")).unwrap();
+        fs::create_dir_all(root.join("_lumen/.pico_tx/new")).unwrap();
+        fs::write(root.join("_lumen/.pico_tx/prev/picoLoader9.bin"), &orig9).unwrap();
+        fs::write(root.join("_lumen/.pico_tx/prev/picoLoader7.bin"), &orig7).unwrap();
+        // Live dst9 still holds next9 (interrupted before rollback completed)
+        fs::write(root.join("_pico/picoLoader9.bin"), &next9).unwrap();
+        let j_rb_done = PicoSwapJournalV2 {
+            schema_version: 2,
+            tx_id: "tx_rb_01".into(),
+            writer: "lumen".into(),
+            phase: "ROLLBACK_DONE".into(),
+            target_pack_id: "upstream".into(),
+            had_prev9: true,
+            had_prev7: true,
+            prev_sha9: orig_sha9,
+            prev_sha7: orig_sha7,
+            new_sha9: next_sha9,
+            new_sha7: next_sha7,
+        };
+        write_journal_v2(&root.join("_lumen/.pico_swap.json"), &j_rb_done).unwrap();
+        assert!(recover_pico_swap_v2(root).unwrap());
+        assert_eq!(fs::read(root.join("_pico/picoLoader9.bin")).unwrap(), orig9);
+        assert_eq!(fs::read(root.join("_pico/picoLoader7.bin")).unwrap(), orig7);
+        assert!(!root.join("_lumen/.pico_swap.json").exists());
+
+        // 3. P1-05: Blank ARM9 (all 0xFF) and PLE1-overlapping entryPoint rejected
+        let blank9 = build_loader9_bin(2048, 0xFF);
+        assert!(install_pico_loader_binaries_tx(root, "blank9", &blank9, &next7).is_err());
+
+        let overlap7 = build_loader7_bin(2048, 5, PLOAD_ARM7_VRAM_BASE + 0x484, true, 0x52);
+        assert!(install_pico_loader_binaries_tx(root, "overlap7", &next9, &overlap7).is_err());
     }
 }

@@ -195,10 +195,10 @@ pub fn min_header_bytes_for_api(api_version: u16) -> usize {
 /// matching `pload_validate_images` in `aura-core/include/aura/pico_loader_header.h`.
 ///
 /// Header offsets:
-/// - `0x00..0x04`: ARM7 `entryPoint` (`u32` LE, halfword-aligned, in `[0x06000000 + min_hdr, 0x06000000 + size_7 - 2]`)
+/// - `0x00..0x04`: ARM7 `entryPoint` (`u32` LE, 4-byte ARM-aligned, in `[0x06000000 + min_hdr, 0x06000000 + size_7 - 4]`)
 /// - `0x0A..0x0C`: Pico-Loader `apiVersion` (`u16` LE, in `1..=16`)
 /// - `0x480..0x484`: optional `PLE1` magic (`0x31454C50` LE), checked only when `size_7 >= 0x48C` and `api_version >= 4`;
-///   safe entry requires `entryPoint >= 0x0600048C && entryPoint < 0x06000000 + size_7`.
+///   entryPoint overlapping `[0x06000480..0x0600048C)` is rejected (`P1-05`).
 pub fn parse_pico_loader_7_header(
     data_7: &[u8],
     size_9: u64,
@@ -253,16 +253,16 @@ pub fn parse_pico_loader_7_header(
         ));
     }
 
-    if (entry_point & 1) != 0 {
+    if (entry_point & 3) != 0 {
         return Err(CoreError::new(
             ErrorCode::Serialization,
-            format!("Unaligned picoLoader7.bin entryPoint 0x{entry_point:08X}"),
+            format!("Unaligned picoLoader7.bin ARM entryPoint 0x{entry_point:08X}"),
         ));
     }
 
     let size_7_u32 = size_7 as u32;
     let min_ep = PLOAD_ARM7_VRAM_BASE + (min_hdr as u32);
-    let max_ep = PLOAD_ARM7_VRAM_BASE + size_7_u32 - 2;
+    let max_ep = PLOAD_ARM7_VRAM_BASE + size_7_u32 - 4;
     if entry_point < min_ep || entry_point > max_ep {
         return Err(CoreError::new(
             ErrorCode::Serialization,
@@ -280,8 +280,17 @@ pub fn parse_pico_loader_7_header(
             .is_some_and(|b| u32::from_le_bytes(b) == PLE1_MAGIC);
 
     let ple1_min_ep = PLOAD_ARM7_VRAM_BASE + PLE1_SAFE_ENTRY_MIN_OFFSET;
-    let ple1_max_ep = PLOAD_ARM7_VRAM_BASE + size_7_u32;
-    let ple1_safe_entry = has_ple1 && entry_point >= ple1_min_ep && entry_point < ple1_max_ep;
+    let ple1_max_ep = PLOAD_ARM7_VRAM_BASE + size_7_u32 - 4;
+    if has_ple1 && entry_point < ple1_min_ep {
+        return Err(CoreError::new(
+            ErrorCode::Serialization,
+            format!(
+                "picoLoader7.bin entryPoint 0x{entry_point:08X} overlaps PLE1 block [0x{0:08X}..0x{ple1_min_ep:08X})",
+                PLOAD_ARM7_VRAM_BASE + PLE1_MAGIC_OFFSET as u32
+            ),
+        ));
+    }
+    let ple1_safe_entry = has_ple1 && entry_point >= ple1_min_ep && entry_point <= ple1_max_ep;
 
     Ok(PicoLoaderBinaryInfo {
         api_version,
@@ -291,6 +300,30 @@ pub fn parse_pico_loader_7_header(
         size_9,
         size_7,
     })
+}
+
+/// Validates complete ARM9 + ARM7 Pico-Loader image pair (`pload_validate_images` parity, `P1-05`).
+pub fn parse_pico_loader_images(
+    data_9: &[u8],
+    data_7: &[u8],
+) -> Result<PicoLoaderBinaryInfo, CoreError> {
+    let size_9 = data_9.len() as u64;
+    if !(PLOAD_MIN_ARM9_SIZE..=PLOAD_MAX_ARM9_SIZE).contains(&size_9) {
+        return Err(CoreError::new(
+            ErrorCode::Serialization,
+            format!(
+                "Invalid picoLoader9.bin size ({size_9} bytes; expected {PLOAD_MIN_ARM9_SIZE}..={PLOAD_MAX_ARM9_SIZE})"
+            ),
+        ));
+    }
+    let head9 = &data_9[..data_9.len().min(256)];
+    if head9.iter().all(|&b| b == 0) || head9.iter().all(|&b| b == 0xFF) {
+        return Err(CoreError::new(
+            ErrorCode::Serialization,
+            "Blank picoLoader9.bin payload",
+        ));
+    }
+    parse_pico_loader_7_header(data_7, size_9, data_7.len() as u64)
 }
 
 struct ReadPairResult {
@@ -343,7 +376,7 @@ fn read_loader_pair(dir: &Path, label: &str) -> ReadPairResult {
     };
 
     let hashes = Some((sha256_hex(&bytes_9), sha256_hex(&bytes_7)));
-    match parse_pico_loader_7_header(&bytes_7, bytes_9.len() as u64, bytes_7.len() as u64) {
+    match parse_pico_loader_images(&bytes_9, &bytes_7) {
         Ok(info) => ReadPairResult {
             info: Some(info),
             hashes,
@@ -553,12 +586,31 @@ mod tests {
 
     #[test]
     fn detects_unsafe_ple1_entry_point() {
-        let bin7 = build_loader7_bin(0x0600_0480, 5, true);
-        let info = parse_pico_loader_7_header(&bin7, 32768, bin7.len() as u64).unwrap();
-        assert_eq!(info.api_version, 5);
-        assert_eq!(info.entry_point_hex, "0x06000480");
-        assert!(info.has_ple1);
-        assert!(!info.ple1_safe_entry);
+        let bin7_480 = build_loader7_bin(0x0600_0480, 5, true);
+        assert!(parse_pico_loader_7_header(&bin7_480, 32768, bin7_480.len() as u64).is_err());
+
+        let bin7_488 = build_loader7_bin(0x0600_0488, 5, true);
+        assert!(parse_pico_loader_7_header(&bin7_488, 32768, bin7_488.len() as u64).is_err());
+    }
+
+    #[test]
+    fn rejects_blank_arm9_2byte_alignment_and_incomplete_tail_bounds() {
+        let valid7 = build_loader7_bin(0x0600_048C, 4, true);
+        let blank9 = vec![0u8; 1024];
+        assert!(parse_pico_loader_images(&blank9, &valid7).is_err());
+
+        let valid9 = build_loader9_bin(0xA5);
+        assert!(parse_pico_loader_images(&valid9, &valid7).is_ok());
+
+        // 2-byte Thumb-aligned entryPoint (0x0600_048E) must be rejected (4-byte ARM required)
+        let thumb_ep = build_loader7_bin(0x0600_048E, 4, true);
+        assert!(parse_pico_loader_images(&valid9, &thumb_ep).is_err());
+
+        // EntryPoint at size7 - 2 (0x0600_07FE) leaves only 2 bytes; must be rejected (requires size7 - 4)
+        let tail_2b = build_loader7_bin(0x0600_0800 - 2, 4, true);
+        assert!(parse_pico_loader_images(&valid9, &tail_2b).is_err());
+        let tail_4b = build_loader7_bin(0x0600_0800 - 4, 4, true);
+        assert!(parse_pico_loader_images(&valid9, &tail_4b).is_ok());
     }
 
     #[test]

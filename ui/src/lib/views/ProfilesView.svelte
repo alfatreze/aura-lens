@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import Badge from '../ui/Badge.svelte';
   import Button from '../ui/Button.svelte';
   import Icon from '../ui/Icon.svelte';
@@ -7,6 +8,7 @@
   import {
     createProfile,
     deleteProfile,
+    getActiveVolumeJob,
     inspectProfiles,
     resolveQuarantinedSave,
     transferProfileDsSave,
@@ -14,6 +16,7 @@
   } from '../api';
   import {
     formatBytes,
+    type ActiveVolumeJobInfo,
     type ProfilesInventory,
     type RgbColorDoc,
     type SaveTransferReport,
@@ -68,8 +71,10 @@
   let inventory = $state<ProfilesInventory | null>(null);
   let loading = $state(false);
   let busy = $state(false);
+  let unresolvedJob = $state<ActiveVolumeJobInfo | null>(null);
   let errorMsg = $state<string | null>(null);
   let successMsg = $state<string | null>(null);
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
 
   // Create profile form modal
   let createOpen = $state(false);
@@ -103,9 +108,75 @@
     if (path !== lastCardPath) {
       lastCardPath = path;
       transferReport = null;
+      stopUnresolvedJobPolling();
+      unresolvedJob = null;
+      busy = false;
+      void syncActiveVolumeJob(path);
       void reloadProfiles();
     }
   });
+
+  onDestroy(() => {
+    stopUnresolvedJobPolling();
+  });
+
+  function stopUnresolvedJobPolling() {
+    if (pollTimer !== null) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  }
+
+  function startUnresolvedJobPolling(path: string) {
+    if (pollTimer !== null) return;
+    pollTimer = setInterval(() => {
+      void (async () => {
+        try {
+          const active = await getActiveVolumeJob(path);
+          if (path !== cardPath) {
+            stopUnresolvedJobPolling();
+            return;
+          }
+          if (active) {
+            unresolvedJob = active;
+            busy = true;
+          } else {
+            stopUnresolvedJobPolling();
+            unresolvedJob = null;
+            busy = false;
+            await reloadProfiles();
+            onChanged?.();
+          }
+        } catch {
+          // Keep unresolved lock active if status check itself fails.
+        }
+      })();
+    }, 1000);
+  }
+
+  async function syncActiveVolumeJob(path: string): Promise<ActiveVolumeJobInfo | null> {
+    try {
+      const active = await getActiveVolumeJob(path);
+      if (path !== cardPath) return active;
+      unresolvedJob = active;
+      if (active) {
+        busy = true;
+        startUnresolvedJobPolling(path);
+      } else {
+        stopUnresolvedJobPolling();
+      }
+      return active;
+    } catch {
+      return null;
+    }
+  }
+
+  async function releaseBusyOrTrackUnresolved() {
+    const active = await syncActiveVolumeJob(cardPath);
+    if (!active) {
+      busy = false;
+    }
+  }
 
   function isPinValid(pin: string): boolean {
     return pin === '' || /^[UDLRABXY]{4}$/i.test(pin);
@@ -186,6 +257,10 @@
       errorMsg = 'Kid-lock PIN must be empty or 4 buttons from [U, D, L, R, A, B, X, Y].';
       return;
     }
+    if (unresolvedJob) {
+      errorMsg = `Waiting for active SD operation (${unresolvedJob.operation}) to finish before starting another write.`;
+      return;
+    }
     busy = true;
     errorMsg = null;
     successMsg = null;
@@ -208,7 +283,7 @@
     } catch (e) {
       errorMsg = e instanceof Error ? e.message : String(e);
     } finally {
-      busy = false;
+      await releaseBusyOrTrackUnresolved();
     }
   }
 
@@ -230,6 +305,10 @@
       errorMsg = 'Kid-lock PIN must be empty or 4 buttons from [U, D, L, R, A, B, X, Y].';
       return;
     }
+    if (unresolvedJob) {
+      errorMsg = `Waiting for active SD operation (${unresolvedJob.operation}) to finish before saving edits.`;
+      return;
+    }
     busy = true;
     errorMsg = null;
     successMsg = null;
@@ -248,12 +327,16 @@
     } catch (e) {
       errorMsg = e instanceof Error ? e.message : String(e);
     } finally {
-      busy = false;
+      await releaseBusyOrTrackUnresolved();
     }
   }
 
   async function handleConfirmDelete() {
     if (!confirmDeleteUid) return;
+    if (unresolvedJob) {
+      errorMsg = `Waiting for active SD operation (${unresolvedJob.operation}) to finish before deleting a profile.`;
+      return;
+    }
     const uid = confirmDeleteUid;
     busy = true;
     errorMsg = null;
@@ -266,7 +349,7 @@
     } catch (e) {
       errorMsg = e instanceof Error ? e.message : String(e);
     } finally {
-      busy = false;
+      await releaseBusyOrTrackUnresolved();
     }
   }
 
@@ -318,12 +401,16 @@
     } catch (e) {
       errorMsg = e instanceof Error ? e.message : String(e);
     } finally {
-      busy = false;
+      await releaseBusyOrTrackUnresolved();
     }
   }
 
   async function handleAssignQuarantinedSave(dirName: string) {
     if (!inventory) return;
+    if (unresolvedJob) {
+      errorMsg = `Waiting for active SD operation (${unresolvedJob.operation}) to finish before recording quarantine assignment.`;
+      return;
+    }
     const assignedUid =
       quarantineAssignMap[dirName] ||
       inventory.manifest.activeUid ||
@@ -340,13 +427,13 @@
       const updated = await resolveQuarantinedSave(cardPath, dirName, assignedUid);
       inventory = updated;
       syncQuarantineAssignDefaults(updated);
-      successMsg = `Assigned quarantined 3DS save (${dirName}) to ${profileLabelForUid(assignedUid)} and updated active_save_owner.json.`;
+      successMsg = `Recorded offline assignment intent for ${dirName} → ${profileLabelForUid(assignedUid)} in .pending_quarantine_reconcile.json. Launch Aura on your 3DS to finalize live ownership.`;
       onChanged?.();
     } catch (e) {
       errorMsg = e instanceof Error ? e.message : String(e);
     } finally {
       resolvingDirName = null;
-      busy = false;
+      await releaseBusyOrTrackUnresolved();
     }
   }
 
@@ -364,7 +451,7 @@
         <div class="eyebrow">Multi-User Profiles &amp; Save Isolation</div>
         <h2>Aura Profiles</h2>
         <p class="muted" style="margin: 4px 0 0; font-size: 13px;">
-          Manage up to 8 profiles in <span class="mono">/_aura/profiles/profiles.json</span>, configure D-pad/ABXY kid-lock PINs, and copy or move DS <span class="mono">.sav</span> files with CRC-8 path isolation.
+          Manage up to 8 profiles in <span class="mono">/_aura/profiles/profiles.json</span>, configure D-pad/ABXY kid-lock PINs, and copy or move DS <span class="mono">.sav</span> files with FNV-32 path isolation.
         </p>
       </div>
       <div class="hero-actions">
@@ -398,6 +485,22 @@
       </div>
     {/if}
   </div>
+
+  {#if unresolvedJob}
+    <div class="notice danger">
+      <div class="notice-row">
+        <span class="notice-icon"><Icon name="warning" size={16} /></span>
+        <div>
+          <strong>Unresolved SD Operation: <span class="mono">{unresolvedJob.operation}</span></strong>
+          <div style="font-size: 12.5px; margin-top: 2px;">
+            {unresolvedJob.timedOut
+              ? 'The request timed out, but the background SD card writer thread is still running. Keep the SD card inserted and wait until it completes before retrying or ejecting.'
+              : 'An SD write operation is currently active on this card. Write and eject actions are locked until it completes.'}
+          </div>
+        </div>
+      </div>
+    </div>
+  {/if}
 
   {#if errorMsg}
     <div class="notice danger">
@@ -458,7 +561,7 @@
           <div>
             <h3>Quarantined HOME Menu Saves</h3>
             <p class="muted" style="margin: 2px 0 0; font-size: 12.5px;">
-              Unclaimed or recovered 3DS save snapshots found in <span class="mono">/_aura/profiles/.quarantine/</span>. Assign an owner to copy the save tree into <span class="mono">/_aura/p/&lt;uid8&gt;/3ds/&lt;TITLEID&gt;/</span> and update <span class="mono">active_save_owner.json</span>.
+              Unclaimed or recovered 3DS save snapshots found in <span class="mono">/_aura/profiles/.quarantine/</span>. Assigning a profile queues an offline intent in <span class="mono">.pending_quarantine_reconcile.json</span> (keeping the quarantine backup untouched until Aura finalizes ownership on your 3DS).
             </p>
           </div>
           <Badge tone="warn">{inventory.quarantinedSaves.length} pending</Badge>
@@ -466,6 +569,9 @@
 
         <div class="quarantine-list">
           {#each inventory.quarantinedSaves as entry (entry.dirName)}
+            {@const queuedIntent = (inventory.pendingQuarantineReconcile ?? []).find(
+              (r) => r.quarantineDir === `/${entry.relPath}` || r.titleIdHex === entry.titleIdHex,
+            )}
             <div class="quarantine-row">
               <div class="quarantine-meta">
                 <div class="quarantine-title-line">
@@ -474,6 +580,9 @@
                   <span class="muted tnum" style="font-size: 12px;">
                     {entry.fileCount} file{entry.fileCount === 1 ? '' : 's'} · {formatBytes(entry.totalBytes)}
                   </span>
+                  {#if queuedIntent}
+                    <Badge tone="info">Queued → {queuedIntent.assignedUid}</Badge>
+                  {/if}
                 </div>
                 <div class="muted mono" style="font-size: 11.5px;">/{entry.relPath}</div>
               </div>
@@ -709,7 +818,7 @@
           variant="primary"
           size="sm"
           loading={busy}
-          disabled={inventory.items.length < 2}
+          disabled={inventory.items.length < 2 || busy}
           onclick={handleTransferSave}
         >
           <Icon name="swap" size={14} />

@@ -241,6 +241,7 @@ export function mockBackup(resumed = false, mode: BackupMode = 'full'): BackupRe
     backup_dir: '/Users/demo/Backups/aura-lens-backup-mock',
     backup_mode: mode,
     files_copied: resumed ? 420 : 1420,
+    files_verified: 1420,
     files_skipped: resumed ? 1000 : 0,
     files_total: 1420,
     bytes_copied: bytes,

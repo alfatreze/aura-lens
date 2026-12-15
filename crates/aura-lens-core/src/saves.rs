@@ -53,8 +53,20 @@ pub struct SaveRestorePreview {
     pub files: Vec<SavePreviewFile>,
 }
 
-fn is_ignored_name(name: &str) -> bool {
-    name.starts_with('.') || name.starts_with("._")
+pub fn is_os_metadata_junk(name: &str) -> bool {
+    name == ".DS_Store"
+        || name.starts_with("._")
+        || name == ".Spotlight-V100"
+        || name == ".Trashes"
+        || name == ".fseventsd"
+}
+
+pub fn is_incomplete_snapshot_dir_name(name: &str) -> bool {
+    is_os_metadata_junk(name)
+        || name.starts_with('.')
+        || name.ends_with(".part")
+        || name.ends_with(".bak")
+        || name.ends_with(".tmp")
 }
 
 fn count_files_recursive(dir: &Path) -> (usize, u64) {
@@ -63,9 +75,12 @@ fn count_files_recursive(dir: &Path) -> (usize, u64) {
     };
     let mut files = 0usize;
     let mut bytes = 0u64;
-    for entry in entries.flatten() {
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
         let name = entry.file_name().to_string_lossy().into_owned();
-        if is_ignored_name(&name) {
+        if is_os_metadata_junk(&name) {
             continue;
         }
         let p = entry.path();
@@ -97,19 +112,39 @@ fn scan_save_root(
     let Ok(title_dirs) = fs::read_dir(&base) else {
         return;
     };
-    for title_ent in title_dirs.flatten() {
+    for title_res in title_dirs {
+        let Ok(title_ent) = title_res else {
+            continue;
+        };
         let title_name = title_ent.file_name().to_string_lossy().into_owned();
-        if is_ignored_name(&title_name) || !title_ent.path().is_dir() {
+        let title_path = title_ent.path();
+        let Ok(title_meta) = fs::symlink_metadata(&title_path) else {
+            continue;
+        };
+        if is_incomplete_snapshot_dir_name(&title_name)
+            || title_meta.file_type().is_symlink()
+            || !title_meta.is_dir()
+        {
             continue;
         }
         let mut snapshots = Vec::new();
-        if let Ok(snaps) = fs::read_dir(title_ent.path()) {
-            for snap_ent in snaps.flatten() {
+        if let Ok(snaps) = fs::read_dir(&title_path) {
+            for snap_res in snaps {
+                let Ok(snap_ent) = snap_res else {
+                    continue;
+                };
                 let snap_name = snap_ent.file_name().to_string_lossy().into_owned();
-                if is_ignored_name(&snap_name) || !snap_ent.path().is_dir() {
+                let snap_path = snap_ent.path();
+                let Ok(snap_meta) = fs::symlink_metadata(&snap_path) else {
+                    continue;
+                };
+                if is_incomplete_snapshot_dir_name(&snap_name)
+                    || snap_meta.file_type().is_symlink()
+                    || !snap_meta.is_dir()
+                {
                     continue;
                 }
-                let (file_count, total_bytes) = count_files_recursive(&snap_ent.path());
+                let (file_count, total_bytes) = count_files_recursive(&snap_path);
                 snapshots.push(SaveSnapshotInfo {
                     snapshot_name: snap_name.clone(),
                     rel_path: format!("{rel_root}/{title_name}/{snap_name}"),
@@ -173,15 +208,28 @@ pub fn validate_save_snapshot_rel_path(rel_path: &str) -> Result<String, String>
     if !allowed {
         return Err("Save snapshot path must reside under 3ds/Checkpoint/ or _aura/saves/".into());
     }
+    if let Some(leaf) = clean.rsplit('/').next()
+        && is_incomplete_snapshot_dir_name(leaf)
+    {
+        return Err(format!(
+            "Refusing incomplete/staging save snapshot folder '{leaf}'."
+        ));
+    }
     Ok(clean.to_string())
 }
 
 fn collect_preview_files(root: &Path, dir: &Path, out: &mut Vec<SavePreviewFile>) -> Result<(), String> {
     let entries = fs::read_dir(dir)
         .map_err(|e| format!("Failed reading save snapshot {}: {e}", dir.display()))?;
-    for ent in entries.flatten() {
+    for ent_res in entries {
+        let ent = ent_res.map_err(|e| {
+            format!(
+                "Directory enumeration error in save snapshot {}: {e}",
+                dir.display()
+            )
+        })?;
         let name = ent.file_name().to_string_lossy().into_owned();
-        if is_ignored_name(&name) {
+        if is_os_metadata_junk(&name) {
             continue;
         }
         let p = ent.path();

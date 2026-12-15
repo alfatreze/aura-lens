@@ -17,6 +17,7 @@ import {
 } from './mockApi';
 import type {
   ActiveSaveOwnerRecord,
+  ActiveVolumeJobInfo,
   AppleDoubleSweepReport,
   ArtCompileReport,
   ArtCompileRequest,
@@ -38,6 +39,7 @@ import type {
   MigrationPhaseId,
   MigrationPlan,
   PackBundle,
+  PendingQuarantineReconcileEntry,
   PicoLoaderInventory,
   PlayCardExportReport,
   ProfileInventoryItem,
@@ -197,6 +199,13 @@ export async function runExecutePlan(
 export async function ejectVolume(path: string): Promise<string> {
   if (!isTauriRuntime()) return `Safely ejected ${path} (mock)`;
   return invoke<string>('eject_volume', { path });
+}
+
+export async function getActiveVolumeJob(
+  cardPath: string,
+): Promise<ActiveVolumeJobInfo | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<ActiveVolumeJobInfo | null>('get_active_volume_job', { cardPath });
 }
 
 export async function onProgress(cb: (ev: ProgressEvent) => void): Promise<UnlistenFn> {
@@ -720,6 +729,7 @@ let mockActive3dsOwners: ActiveSaveOwnerRecord[] = [
 ];
 
 let mockQuarantinedSaves: QuarantinedSaveEntry[] = [];
+let mockPendingQuarantineReconcile: PendingQuarantineReconcileEntry[] = [];
 
 function buildMockProfilesInventory(cardPath: string): ProfilesInventory {
   return {
@@ -737,6 +747,7 @@ function buildMockProfilesInventory(cardPath: string): ProfilesInventory {
     active3dsOwners: mockActive3dsOwners.map((o) => ({ ...o })),
     pendingSwapJournal: null,
     quarantinedSaves: mockQuarantinedSaves.map((q) => ({ ...q })),
+    pendingQuarantineReconcile: mockPendingQuarantineReconcile.map((r) => ({ ...r })),
   };
 }
 
@@ -879,25 +890,15 @@ export async function resolveQuarantinedSave(
     if (!entry) {
       throw new Error(`Quarantined save not found: ${quarantineDirName}`);
     }
-    mockQuarantinedSaves = mockQuarantinedSaves.filter((q) => q.dirName !== quarantineDirName);
-    mockActive3dsOwners = [
-      ...mockActive3dsOwners.filter((o) => o.titleIdHex !== entry.titleIdHex),
+    mockPendingQuarantineReconcile = [
+      ...mockPendingQuarantineReconcile.filter((r) => r.titleIdHex !== entry.titleIdHex),
       {
         titleIdHex: entry.titleIdHex,
-        ownerUid: assignedUid,
-        sha256Hex: '4f8d2b1c9e70a3126b44d19f22c8103a8b55d601e4a7f90c231b00aa12345678',
+        assignedUid,
+        sha256: '4f8d2b1c9e70a3126b44d19f22c8103a8b55d601e4a7f90c231b00aa12345678',
+        quarantineDir: `/_aura/profiles/.quarantine/${quarantineDirName}`,
       },
     ];
-    mockProfileItems = mockProfileItems.map((item) => {
-      if (item.profile.uid8 !== assignedUid) return item;
-      const titles = Array.from(new Set([...item.ctr_3ds_title_ids, entry.titleIdHex])).sort();
-      return {
-        ...item,
-        ctr_3ds_title_ids: titles,
-        ctr_3ds_save_count: titles.length,
-        ctr_save_count: item.ctr_save_count + entry.fileCount,
-      };
-    });
     return buildMockProfilesInventory(cardPath);
   }
   return invoke<ProfilesInventory>('resolve_quarantined_save', {

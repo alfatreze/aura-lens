@@ -12,6 +12,44 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// Validates a relative path inside a 3DS save tree WITHOUT trimming whitespace,
+/// matching `aura-core` (`SaveFileEntry::relPath`) raw filename parity (`P2-08`).
+pub fn validate_save_tree_rel_path_raw(rel: &str) -> Result<(), CoreError> {
+    if rel.is_empty() {
+        return Err(CoreError::new(
+            ErrorCode::InvalidPathReference,
+            "Relative path cannot be empty.",
+        ));
+    }
+    if rel.starts_with('/') || rel.starts_with('\\') {
+        return Err(CoreError::new(
+            ErrorCode::InvalidPathReference,
+            format!("Path must be relative to save root: {rel}"),
+        ));
+    }
+    if rel.contains('\\') || rel.contains('\0') {
+        return Err(CoreError::new(
+            ErrorCode::InvalidPathReference,
+            format!("Path contains unsupported separator or NUL byte: {rel}"),
+        ));
+    }
+    if rel.as_bytes().get(1) == Some(&b':') {
+        return Err(CoreError::new(
+            ErrorCode::InvalidPathReference,
+            format!("Windows drive prefix is not allowed: {rel}"),
+        ));
+    }
+    for segment in rel.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(CoreError::new(
+                ErrorCode::InvalidPathReference,
+                format!("Unsafe path segment in '{rel}'"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Validates that a relative path is safe to use inside a card root (no traversal,
 /// no leading slash, no backslashes, no drive prefixes, no empty segments).
 pub fn validate_rel_path(rel: &str) -> Result<(), CoreError> {
@@ -161,11 +199,17 @@ pub fn validate_safe_delete_path(rel: &str) -> Result<(), CoreError> {
 
     if matches!(
         full_lower.as_str(),
-        "_pico/biosnds7.rom" | "_pico/usrcheat.dat"
+        "_pico/biosnds7.rom"
+            | "_pico/usrcheat.dat"
+            | "_pico/picoloader7.bin"
+            | "_pico/picoloader9.bin"
+            | "_pico/aplist.bin"
+            | "_pico/patchlist.bin"
+            | "_pico/savelist.bin"
     ) {
         return Err(CoreError::new(
             ErrorCode::UnsafeDeletion,
-            format!("Refusing to delete user BIOS or cheat database: {rel}"),
+            format!("Refusing to delete protected Pico-Loader / user BIOS or cheat file: {rel}"),
         ));
     }
 
@@ -184,6 +228,67 @@ pub fn validate_safe_delete_path(rel: &str) -> Result<(), CoreError> {
                 ),
             ));
         }
+    }
+
+    Ok(())
+}
+
+/// Validates a descendant relative path discovered inside a `DeleteRelPath` directory tree (`P1-10`).
+/// Refuses any save file, save/checkpoint/config/CFW folder, or protected Pico runtime file.
+pub fn validate_safe_delete_descendant_rel(rel: &str) -> Result<(), CoreError> {
+    validate_save_tree_rel_path_raw(rel)?;
+    let segments_lower: Vec<String> = rel.split('/').map(|s| s.to_ascii_lowercase()).collect();
+    let full_lower = segments_lower.join("/");
+    let leaf = segments_lower.last().map(|s| s.as_str()).unwrap_or("");
+
+    if leaf.ends_with(".sav")
+        || leaf.ends_with(".sav1")
+        || leaf.ends_with(".sav2")
+        || leaf.ends_with(".sav3")
+    {
+        return Err(CoreError::new(
+            ErrorCode::UnsafeDeletion,
+            format!("Refusing to delete tree containing protected save file: {rel}"),
+        ));
+    }
+
+    if segments_lower.iter().any(|seg| {
+        matches!(
+            seg.as_str(),
+            "saves"
+                | "checkpoint"
+                | ".luma"
+                | "luma"
+                | "gm9"
+                | "boot9strap"
+                | "_aura"
+                | "nintendo 3ds"
+                | "roms"
+                | "games"
+                | "dcim"
+        )
+    }) {
+        return Err(CoreError::new(
+            ErrorCode::UnsafeDeletion,
+            format!("Refusing to delete tree containing protected save/CFW directory: {rel}"),
+        ));
+    }
+
+    if matches!(
+        leaf,
+        "biosnds7.rom"
+            | "boot.firm"
+            | "boot.3dsx"
+            | "picoloader7.bin"
+            | "picoloader9.bin"
+    ) || matches!(
+        full_lower.as_str(),
+        "_pico/usrcheat.dat" | "_pico/aplist.bin" | "_pico/patchlist.bin" | "_pico/savelist.bin"
+    ) {
+        return Err(CoreError::new(
+            ErrorCode::UnsafeDeletion,
+            format!("Refusing to delete tree containing protected runtime/user file: {rel}"),
+        ));
     }
 
     Ok(())

@@ -3,12 +3,14 @@ use crate::github::{cached_artifact_path, verify_cached_artifact_file};
 use crate::loaders::install_pico_loader_binaries_tx_inner;
 use aura_lens_core::{
     MigrationPlan, PlanOp, ResolvedArtifact, sha256_hex, validate_editable_config_path,
-    validate_plan_id, validate_rel_path, validate_safe_delete_path,
+    validate_plan_id, validate_rel_path, validate_safe_delete_descendant_rel,
+    validate_safe_delete_path,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -76,6 +78,7 @@ pub struct BackupReport {
     pub backup_dir: String,
     pub backup_mode: BackupMode,
     pub files_copied: u64,
+    pub files_verified: u64,
     pub files_skipped: u64,
     pub files_total: u64,
     pub bytes_copied: u64,
@@ -134,7 +137,9 @@ fn collect_files(
 ) -> Result<(), String> {
     let entries =
         fs::read_dir(root).map_err(|e| format!("Failed reading {}: {e}", root.display()))?;
-    for entry in entries.flatten() {
+    for entry_res in entries {
+        let entry = entry_res
+            .map_err(|e| format!("Failed iterating {}: {e}", root.display()))?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if should_skip_backup_entry(&name) {
             continue;
@@ -198,27 +203,64 @@ pub fn check_space(bytes_needed: u64, available_bytes: u64) -> Result<(), String
     Ok(())
 }
 
-fn sweep_backup_temps(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if let Ok(meta) = fs::symlink_metadata(&p) {
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            if meta.is_dir() {
-                sweep_backup_temps(&p);
-            } else if meta.is_file()
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.ends_with(".dsdoc.tmp"))
-            {
-                let _ = fs::remove_file(&p);
-            }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BackupManifestFileEntry {
+    rel_path: String,
+    size_bytes: u64,
+    sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BackupManifestDoc {
+    source_card: String,
+    backup_mode: BackupMode,
+    created_unix: u64,
+    files_copied: u64,
+    files_verified: u64,
+    files_skipped: u64,
+    files_total: u64,
+    bytes_copied: u64,
+    files: Vec<BackupManifestFileEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BackupStateDoc {
+    schema_version: u32,
+    source_card: String,
+    backup_mode: BackupMode,
+    updated_unix: u64,
+    #[serde(default)]
+    registered_temps: Vec<String>,
+    #[serde(default)]
+    file_digests: BTreeMap<String, String>,
+    report: BackupReport,
+}
+
+fn stream_file_sha256_and_len(path: &Path, buf: &mut [u8]) -> std::io::Result<(u64, String)> {
+    let mut f = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
+    loop {
+        let n = f.read(buf)?;
+        if n == 0 {
+            break;
         }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
     }
+    let hex: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok((total, hex))
+}
+
+fn write_backup_state_doc(backup_dir: &Path, doc: &BackupStateDoc) -> Result<(), String> {
+    let state_path = backup_dir.join("backup-state.json");
+    let bytes = serde_json::to_vec_pretty(doc)
+        .map_err(|e| format!("Failed serializing backup state: {e}"))?;
+    write_validated_atomic(&state_path, &bytes, validate_json_object)
 }
 
 const STREAM_BUFFER_BYTES: usize = 4 * 1024 * 1024;
@@ -244,26 +286,30 @@ pub fn is_large_game_binary(rel: &Path) -> bool {
     has_title && has_content && is_app
 }
 
-struct PausedSnapshot {
+struct PausedSnapshot<'a> {
     backup_mode: BackupMode,
     files_copied: u64,
+    files_verified: u64,
     files_skipped: u64,
     files_total: u64,
     bytes_copied: u64,
     bytes_total: u64,
     resumed: bool,
+    registered_temps: &'a [String],
+    file_digests: &'a BTreeMap<String, String>,
 }
 
 fn save_paused_report(
     backup_dir: &Path,
-    card_path: &Path,
-    snap: PausedSnapshot,
+    canon_card: &Path,
+    snap: PausedSnapshot<'_>,
     paused_reason: String,
 ) -> BackupReport {
     let report = BackupReport {
         backup_dir: backup_dir.display().to_string(),
         backup_mode: snap.backup_mode,
         files_copied: snap.files_copied,
+        files_verified: snap.files_verified,
         files_skipped: snap.files_skipped,
         files_total: snap.files_total,
         bytes_copied: snap.bytes_copied,
@@ -273,14 +319,16 @@ fn save_paused_report(
         manifest_path: None,
         paused_reason: Some(paused_reason),
     };
-    let state_path = backup_dir.join("backup-state.json");
-    if let Ok(bytes) = serde_json::to_vec_pretty(&serde_json::json!({
-        "source_card": card_path.display().to_string(),
-        "updated_unix": unix_timestamp(),
-        "report": report,
-    })) {
-        let _ = fs::write(state_path, bytes);
-    }
+    let doc = BackupStateDoc {
+        schema_version: 2,
+        source_card: canon_card.display().to_string(),
+        backup_mode: snap.backup_mode,
+        updated_unix: unix_timestamp(),
+        registered_temps: snap.registered_temps.to_vec(),
+        file_digests: snap.file_digests.clone(),
+        report: report.clone(),
+    };
+    let _ = write_backup_state_doc(backup_dir, &doc);
     report
 }
 
@@ -329,11 +377,12 @@ fn stream_copy_file<F: FnMut(ProgressEvent)>(
     file_size: u64,
     buf: &mut [u8],
     tracker: &mut StreamTracker<'_, F>,
-) -> std::io::Result<()> {
+) -> std::io::Result<String> {
     tracker.emit(0, file_size);
 
     let mut reader = File::open(src)?;
     let mut writer = File::create(tmp_dest)?;
+    let mut hasher = Sha256::new();
     let mut file_done = 0u64;
 
     loop {
@@ -342,6 +391,7 @@ fn stream_copy_file<F: FnMut(ProgressEvent)>(
             break;
         }
         writer.write_all(&buf[..n])?;
+        hasher.update(&buf[..n]);
         file_done = file_done.saturating_add(n as u64);
         tracker.bytes_written_this_run = tracker.bytes_written_this_run.saturating_add(n as u64);
 
@@ -351,10 +401,160 @@ fn stream_copy_file<F: FnMut(ProgressEvent)>(
         }
     }
 
+    if file_done != file_size {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "Source file size changed mid-backup (expected {file_size} bytes, read {file_done})"
+            ),
+        ));
+    }
+
     writer.flush()?;
+    writer.sync_all()?;
     drop(writer);
+
+    let src_sha: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+
+    let (staged_len, staged_sha) = stream_file_sha256_and_len(tmp_dest, buf)?;
+    if staged_len != file_size || staged_sha != src_sha {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            "Staged backup readback SHA-256 verification failed",
+        ));
+    }
+
     fs::rename(tmp_dest, dest)?;
+
+    let (final_len, final_sha) = stream_file_sha256_and_len(dest, buf)?;
+    if final_len != file_size || final_sha != src_sha {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            "Finalized backup readback SHA-256 verification failed",
+        ));
+    }
+
     tracker.emit(file_size, file_size);
+    Ok(src_sha)
+}
+
+fn validate_and_bind_resume_folder(
+    backup_dir: &Path,
+    canon_card: &Path,
+    mode: BackupMode,
+) -> Result<(Vec<String>, BTreeMap<String, String>), String> {
+    let expected_card = canon_card.display().to_string();
+    let state_path = backup_dir.join("backup-state.json");
+    let manifest_path = backup_dir.join("backup-manifest.json");
+
+    let mut bound = false;
+    let mut registered_temps = Vec::new();
+    let mut file_digests = BTreeMap::new();
+
+    match fs::symlink_metadata(&state_path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Failed inspecting backup-state.json: {e}")),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err("backup-state.json is not a regular file.".into());
+            }
+            let raw = fs::read_to_string(&state_path)
+                .map_err(|e| format!("Failed reading backup-state.json: {e}"))?;
+            let state: BackupStateDoc = serde_json::from_str(&raw)
+                .map_err(|e| format!("Invalid backup-state.json format: {e}"))?;
+            if state.source_card != expected_card {
+                return Err(format!(
+                    "Backup folder belongs to a different source card ('{}', expected '{}').",
+                    state.source_card, expected_card
+                ));
+            }
+            if state.backup_mode != mode {
+                return Err(format!(
+                    "Backup folder mode mismatch ({:?} vs requested {:?}).",
+                    state.backup_mode, mode
+                ));
+            }
+            bound = true;
+            registered_temps = state.registered_temps;
+            file_digests.extend(state.file_digests);
+        }
+    }
+
+    match fs::symlink_metadata(&manifest_path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Failed inspecting backup-manifest.json: {e}")),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err("backup-manifest.json is not a regular file.".into());
+            }
+            let raw = fs::read_to_string(&manifest_path)
+                .map_err(|e| format!("Failed reading backup-manifest.json: {e}"))?;
+            let manifest: BackupManifestDoc = serde_json::from_str(&raw)
+                .map_err(|e| format!("Invalid backup-manifest.json format: {e}"))?;
+            if manifest.source_card != expected_card {
+                return Err(format!(
+                    "Backup manifest belongs to a different source card ('{}', expected '{}').",
+                    manifest.source_card, expected_card
+                ));
+            }
+            if manifest.backup_mode != mode {
+                return Err(format!(
+                    "Backup manifest mode mismatch ({:?} vs requested {:?}).",
+                    manifest.backup_mode, mode
+                ));
+            }
+            bound = true;
+            for entry in manifest.files {
+                file_digests.insert(entry.rel_path, entry.sha256);
+            }
+        }
+    }
+
+    if !bound {
+        return Err(
+            "Selected folder is missing backup-state.json or backup-manifest.json bound to this SD card and mode."
+                .into(),
+        );
+    }
+
+    Ok((registered_temps, file_digests))
+}
+
+fn clean_registered_backup_temps(
+    backup_dir: &Path,
+    registered_temps: &[String],
+) -> Result<(), String> {
+    for tmp_rel in registered_temps {
+        validate_rel_path(tmp_rel).map_err(|e| e.message)?;
+        let file_name = Path::new(tmp_rel)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        if !file_name.ends_with(".dsdoc.tmp") {
+            return Err(format!(
+                "Refusing to delete non-temp registered path '{tmp_rel}'."
+            ));
+        }
+        let abs = backup_dir.join(tmp_rel);
+        match fs::symlink_metadata(&abs) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Failed inspecting temp file {}: {e}", abs.display())),
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(format!(
+                        "Refusing to remove non-regular temp path {}",
+                        abs.display()
+                    ));
+                }
+                fs::remove_file(&abs)
+                    .map_err(|e| format!("Failed cleaning registered temp {}: {e}", abs.display()))?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -387,6 +587,17 @@ where
         return Err("Backup destination cannot be inside the SD card itself.".into());
     }
 
+    let mut existing_digests = BTreeMap::new();
+    let backup_dir = if resume_existing {
+        let (reg_temps, digests) =
+            validate_and_bind_resume_folder(&canon_dest, &canon_card, mode)?;
+        clean_registered_backup_temps(&canon_dest, &reg_temps)?;
+        existing_digests = digests;
+        canon_dest.clone()
+    } else {
+        canon_dest.join(format!("aura-lens-backup-{}", unix_timestamp()))
+    };
+
     let mut all_files = Vec::new();
     collect_files(&canon_card, &canon_card, &mut all_files)?;
     let files: Vec<_> = match mode {
@@ -397,38 +608,56 @@ where
             .collect(),
     };
 
-    let backup_dir = if resume_existing {
-        sweep_backup_temps(&canon_dest);
-        canon_dest.clone()
-    } else {
-        canon_dest.join(format!("aura-lens-backup-{}", unix_timestamp()))
-    };
-
     let files_total = files.len() as u64;
     let bytes_total: u64 = files.iter().map(|(_, _, sz)| *sz).sum();
 
+    let mut buf = vec![0u8; STREAM_BUFFER_BYTES];
     let mut completed_bytes_existing = 0u64;
     let mut bytes_remaining = 0u64;
     let mut files_skipped = 0u64;
+    let mut files_verified = 0u64;
     let mut manifest_entries = Vec::new();
     let mut pending_indices = Vec::new();
+    let mut registered_temps: Vec<String> = Vec::new();
 
-    for (idx, (_, rel, size)) in files.iter().enumerate() {
+    for (idx, (src, rel, size)) in files.iter().enumerate() {
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
         let dest = backup_dir.join(rel);
-        let already_ok = if resume_existing {
-            fs::symlink_metadata(&dest)
-                .map(|m| m.is_file() && m.len() == *size)
-                .unwrap_or(false)
+        let verified_sha_opt = if resume_existing {
+            match fs::symlink_metadata(&dest) {
+                Ok(m) if !m.file_type().is_symlink() && m.is_file() && m.len() == *size => {
+                    match (
+                        stream_file_sha256_and_len(src, &mut buf),
+                        stream_file_sha256_and_len(&dest, &mut buf),
+                    ) {
+                        (Ok((src_len, src_sha)), Ok((dst_len, dst_sha)))
+                            if src_len == *size
+                                && dst_len == *size
+                                && src_sha == dst_sha
+                                && existing_digests
+                                    .get(&rel_str)
+                                    .is_none_or(|exp| exp == &dst_sha) =>
+                        {
+                            Some(dst_sha)
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
         } else {
-            false
+            None
         };
-        if already_ok {
+        if let Some(verified_sha) = verified_sha_opt {
             files_skipped += 1;
+            files_verified += 1;
             completed_bytes_existing = completed_bytes_existing.saturating_add(*size);
-            manifest_entries.push(serde_json::json!({
-                "rel_path": rel.display().to_string(),
-                "size_bytes": size,
-            }));
+            existing_digests.insert(rel_str.clone(), verified_sha.clone());
+            manifest_entries.push(BackupManifestFileEntry {
+                rel_path: rel_str,
+                size_bytes: *size,
+                sha256: verified_sha,
+            });
         } else {
             bytes_remaining = bytes_remaining.saturating_add(*size);
             pending_indices.push(idx);
@@ -441,15 +670,18 @@ where
         if resume_existing {
             return Ok(save_paused_report(
                 &backup_dir,
-                card_path,
+                &canon_card,
                 PausedSnapshot {
                     backup_mode: mode,
                     files_copied: 0,
+                    files_verified,
                     files_skipped,
                     files_total,
                     bytes_copied: completed_bytes_existing,
                     bytes_total,
                     resumed: true,
+                    registered_temps: &registered_temps,
+                    file_digests: &existing_digests,
                 },
                 space_err,
             ));
@@ -462,18 +694,42 @@ where
             .map_err(|e| format!("Failed creating backup folder: {e}"))?;
     }
 
+    // Persist bound backup-state.json before copying files so any crash/pause identifies card, mode & temps.
+    let initial_state = BackupStateDoc {
+        schema_version: 2,
+        source_card: canon_card.display().to_string(),
+        backup_mode: mode,
+        updated_unix: unix_timestamp(),
+        registered_temps: Vec::new(),
+        file_digests: existing_digests.clone(),
+        report: BackupReport {
+            backup_dir: backup_dir.display().to_string(),
+            backup_mode: mode,
+            files_copied: 0,
+            files_verified,
+            files_skipped,
+            files_total,
+            bytes_copied: completed_bytes_existing,
+            bytes_total,
+            completed: false,
+            resumed: resume_existing,
+            manifest_path: None,
+            paused_reason: None,
+        },
+    };
+    write_backup_state_doc(&backup_dir, &initial_state)?;
+
     let mut files_copied = 0u64;
     let mut bytes_copied = completed_bytes_existing;
     let run_start = Instant::now();
     let mut bytes_written_this_run = 0u64;
-    let mut buf = vec![0u8; STREAM_BUFFER_BYTES];
 
     if files_skipped > 0 {
         on_progress(ProgressEvent {
             kind: "backup".into(),
             current: files_skipped,
             total: files_total,
-            label: format!("Resuming: {files_skipped} existing files verified"),
+            label: format!("Resuming: {files_skipped} existing files verified by SHA-256"),
             bytes_done: completed_bytes_existing,
             bytes_total,
             file_bytes_done: 0,
@@ -485,6 +741,7 @@ where
 
     for (offset, idx) in pending_indices.into_iter().enumerate() {
         let (src, rel, size) = &files[idx];
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
         let dest = backup_dir.join(rel);
         if let Some(parent) = dest.parent()
             && let Err(e) = fs::create_dir_all(parent)
@@ -492,15 +749,18 @@ where
             let reason = format!("Paused while creating folder for {}: {e}", rel.display());
             return Ok(save_paused_report(
                 &backup_dir,
-                card_path,
+                &canon_card,
                 PausedSnapshot {
                     backup_mode: mode,
                     files_copied,
+                    files_verified,
                     files_skipped,
                     files_total,
                     bytes_copied,
                     bytes_total,
                     resumed: resume_existing,
+                    registered_temps: &registered_temps,
+                    file_digests: &existing_digests,
                 },
                 reason,
             ));
@@ -510,10 +770,43 @@ where
             ".{}.dsdoc.tmp",
             dest.file_name().and_then(|n| n.to_str()).unwrap_or("file")
         );
+        let tmp_rel = match rel.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => {
+                format!("{}/{tmp_name}", parent.to_string_lossy().replace('\\', "/"))
+            }
+            _ => tmp_name.clone(),
+        };
         let tmp_dest = dest
             .parent()
             .unwrap_or_else(|| Path::new("."))
-            .join(tmp_name);
+            .join(&tmp_name);
+
+        if !registered_temps.contains(&tmp_rel) {
+            registered_temps.push(tmp_rel.clone());
+        }
+        let mid_state = BackupStateDoc {
+            schema_version: 2,
+            source_card: canon_card.display().to_string(),
+            backup_mode: mode,
+            updated_unix: unix_timestamp(),
+            registered_temps: registered_temps.clone(),
+            file_digests: existing_digests.clone(),
+            report: BackupReport {
+                backup_dir: backup_dir.display().to_string(),
+                backup_mode: mode,
+                files_copied,
+                files_verified,
+                files_skipped,
+                files_total,
+                bytes_copied,
+                bytes_total,
+                completed: false,
+                resumed: resume_existing,
+                manifest_path: None,
+                paused_reason: None,
+            },
+        };
+        let _ = write_backup_state_doc(&backup_dir, &mid_state);
 
         let mut tracker = StreamTracker {
             start: run_start,
@@ -527,50 +820,63 @@ where
             on_progress: &mut on_progress,
         };
 
-        if let Err(e) = stream_copy_file(src, &tmp_dest, &dest, *size, &mut buf, &mut tracker) {
-            let _ = fs::remove_file(&tmp_dest);
-            let reason = format!(
-                "Backup paused on {} ({e}). Free up space if needed and click Resume Backup.",
-                rel.display()
-            );
-            return Ok(save_paused_report(
-                &backup_dir,
-                card_path,
-                PausedSnapshot {
-                    backup_mode: mode,
-                    files_copied,
-                    files_skipped,
-                    files_total,
-                    bytes_copied,
-                    bytes_total,
-                    resumed: resume_existing,
-                },
-                reason,
-            ));
-        }
+        let copied_sha =
+            match stream_copy_file(src, &tmp_dest, &dest, *size, &mut buf, &mut tracker) {
+                Ok(sha) => sha,
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp_dest);
+                    let reason = format!(
+                        "Backup paused on {} ({e}). Free up space if needed and click Resume Backup.",
+                        rel.display()
+                    );
+                    return Ok(save_paused_report(
+                        &backup_dir,
+                        &canon_card,
+                        PausedSnapshot {
+                            backup_mode: mode,
+                            files_copied,
+                            files_verified,
+                            files_skipped,
+                            files_total,
+                            bytes_copied,
+                            bytes_total,
+                            resumed: resume_existing,
+                            registered_temps: &registered_temps,
+                            file_digests: &existing_digests,
+                        },
+                        reason,
+                    ));
+                }
+            };
         bytes_written_this_run = tracker.bytes_written_this_run;
+        registered_temps.retain(|p| p != &tmp_rel);
+        existing_digests.insert(rel_str.clone(), copied_sha.clone());
 
         files_copied += 1;
+        files_verified += 1;
         bytes_copied = bytes_copied.saturating_add(*size);
-        manifest_entries.push(serde_json::json!({
-            "rel_path": rel.display().to_string(),
-            "size_bytes": size,
-        }));
+        manifest_entries.push(BackupManifestFileEntry {
+            rel_path: rel_str,
+            size_bytes: *size,
+            sha256: copied_sha,
+        });
     }
 
     let manifest_path = backup_dir.join("backup-manifest.json");
-    let manifest_json = serde_json::to_vec_pretty(&serde_json::json!({
-        "source_card": card_path.display().to_string(),
-        "backup_mode": mode,
-        "created_unix": unix_timestamp(),
-        "files_copied": files_copied,
-        "files_skipped": files_skipped,
-        "files_total": files_total,
-        "bytes_copied": bytes_copied,
-        "files": manifest_entries,
-    }))
-    .map_err(|e| format!("Failed serializing backup manifest: {e}"))?;
-    fs::write(&manifest_path, manifest_json)
+    let manifest_doc = BackupManifestDoc {
+        source_card: canon_card.display().to_string(),
+        backup_mode: mode,
+        created_unix: unix_timestamp(),
+        files_copied,
+        files_verified,
+        files_skipped,
+        files_total,
+        bytes_copied,
+        files: manifest_entries,
+    };
+    let manifest_json = serde_json::to_vec_pretty(&manifest_doc)
+        .map_err(|e| format!("Failed serializing backup manifest: {e}"))?;
+    write_validated_atomic(&manifest_path, &manifest_json, validate_json_object)
         .map_err(|e| format!("Failed writing backup manifest: {e}"))?;
 
     let state_path = backup_dir.join("backup-state.json");
@@ -582,6 +888,7 @@ where
         backup_dir: backup_dir.display().to_string(),
         backup_mode: mode,
         files_copied,
+        files_verified,
         files_skipped,
         files_total,
         bytes_copied,
@@ -619,26 +926,55 @@ where
     backup_or_resume_card(card_path, existing_backup_dir, mode, true, on_progress)
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
-    fs::create_dir_all(dst).map_err(|e| format!("Failed creating {}: {e}", dst.display()))?;
-    let entries =
-        fs::read_dir(src).map_err(|e| format!("Failed reading {}: {e}", src.display()))?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|e| format!("Failed reading metadata {}: {e}", path.display()))?;
-        if meta.file_type().is_symlink() {
-            continue;
+fn sweep_appledouble(dir: &Path) -> Result<(), String> {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "Failed reading {} for AppleDouble sweep: {e}",
+                dir.display()
+            ));
         }
-        let target = dst.join(entry.file_name());
-        if meta.is_dir() {
-            copy_dir_recursive(&path, &target)?;
-        } else if meta.is_file() {
-            fs::copy(&path, &target)
-                .map_err(|e| format!("Failed backing up {}: {e}", path.display()))?;
+    };
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| {
+            format!(
+                "Failed iterating {} for AppleDouble sweep: {e}",
+                dir.display()
+            )
+        })?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("._") {
+            let p = entry.path();
+            if let Ok(meta) = fs::symlink_metadata(&p)
+                && !meta.file_type().is_symlink()
+                && meta.is_file()
+                && meta.len() <= 8192
+            {
+                let _ = fs::remove_file(p);
+            }
         }
     }
     Ok(())
+}
+
+fn read_and_verify_cached_artifact(
+    cache_dir: &Path,
+    art: &ResolvedArtifact,
+) -> Result<Vec<u8>, String> {
+    if art.sha256.trim().is_empty() {
+        return Err(format!(
+            "Artifact '{}' is missing an expected SHA-256 digest.",
+            art.id
+        ));
+    }
+    let cached = cached_artifact_path(cache_dir, &art.id, &art.version_tag, &art.filename);
+    verify_cached_artifact_file(
+        &cached,
+        (art.size_bytes > 0).then_some(art.size_bytes),
+        Some(art.sha256.as_str()),
+    )
 }
 
 /// Writes `bytes` to a temporary file beside `dest`, flushes with `sync_all()`,
@@ -681,36 +1017,6 @@ fn write_verified_file(dest: &Path, bytes: &[u8], expected_sha256: &str) -> Resu
     fs::rename(&tmp_path, dest)
         .map_err(|e| format!("Failed moving verified file into {}: {e}", dest.display()))?;
     Ok(actual_sha)
-}
-
-fn sweep_appledouble(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with("._") {
-            let p = entry.path();
-            if let Ok(meta) = fs::symlink_metadata(&p)
-                && meta.is_file()
-                && meta.len() <= 8192
-            {
-                let _ = fs::remove_file(p);
-            }
-        }
-    }
-}
-
-fn read_and_verify_cached_artifact(
-    cache_dir: &Path,
-    art: &ResolvedArtifact,
-) -> Result<Vec<u8>, String> {
-    let cached = cached_artifact_path(cache_dir, &art.id, &art.version_tag, &art.filename);
-    verify_cached_artifact_file(
-        &cached,
-        (art.size_bytes > 0).then_some(art.size_bytes),
-        (!art.sha256.is_empty()).then_some(art.sha256.as_str()),
-    )
 }
 
 fn is_root_boot_binary(rel: &str) -> bool {
@@ -818,14 +1124,65 @@ fn version_existing_boot_file_if_needed(
     Ok(())
 }
 
+fn is_pico_support_file_rel(rel: &str) -> bool {
+    matches!(
+        rel,
+        "_pico/aplist.bin" | "_pico/patchlist.bin" | "_pico/savelist.bin"
+    )
+}
+
 #[derive(Default)]
 struct PendingPicoPair {
     pack_id: Option<String>,
     bytes_9: Option<Vec<u8>>,
     bytes_7: Option<Vec<u8>>,
+    support_files: Vec<(String, Vec<u8>)>,
+    pair_committed: bool,
 }
 
 impl PendingPicoPair {
+    fn write_support_files(
+        card_path: &Path,
+        support_files: Vec<(String, Vec<u8>)>,
+    ) -> Result<(), String> {
+        let mut prev_support: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
+        for (rel, _) in &support_files {
+            let abs = resolve_confined_card_path(card_path, rel)?;
+            let prev = match fs::symlink_metadata(&abs) {
+                Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => Some(
+                    fs::read(&abs)
+                        .map_err(|e| format!("Failed reading existing {}: {e}", abs.display()))?,
+                ),
+                Ok(_) => {
+                    return Err(format!(
+                        "Existing Pico support path {} is not a regular file.",
+                        abs.display()
+                    ));
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => None,
+                Err(e) => return Err(format!("Failed inspecting {}: {e}", abs.display())),
+            };
+            prev_support.push((abs, prev));
+        }
+
+        for (rel, bytes) in support_files {
+            let abs = resolve_confined_card_path(card_path, &rel)?;
+            let expected = sha256_hex(&bytes);
+            if let Err(err) = write_verified_file(&abs, &bytes, &expected) {
+                for (prev_abs, prev_opt) in prev_support {
+                    if let Some(old) = prev_opt {
+                        let old_sha = sha256_hex(&old);
+                        let _ = write_verified_file(&prev_abs, &old, &old_sha);
+                    } else {
+                        let _ = fs::remove_file(&prev_abs);
+                    }
+                }
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
     fn maybe_stage_and_commit(
         &mut self,
         card_path: &Path,
@@ -839,6 +1196,17 @@ impl PendingPicoPair {
         } else if dest_rel == "_pico/picoLoader7.bin" {
             self.pack_id = Some(pack_id.to_string());
             self.bytes_7 = Some(bytes);
+        } else if is_pico_support_file_rel(dest_rel) {
+            if let Some(existing) = self.support_files.iter_mut().find(|(r, _)| r == dest_rel) {
+                existing.1 = bytes;
+            } else {
+                self.support_files.push((dest_rel.to_string(), bytes));
+            }
+            if self.pair_committed {
+                let pending = std::mem::take(&mut self.support_files);
+                Self::write_support_files(card_path, pending)?;
+            }
+            return Ok(true);
         } else {
             return Ok(false);
         }
@@ -848,39 +1216,313 @@ impl PendingPicoPair {
             let b7 = self.bytes_7.take().unwrap();
             let id = self.pack_id.take().unwrap_or_else(|| "pico_loader".into());
             install_pico_loader_binaries_tx_inner(card_path, &id, &b9, &b7)?;
+            self.pair_committed = true;
+            let pending = std::mem::take(&mut self.support_files);
+            if !pending.is_empty() {
+                Self::write_support_files(card_path, pending)?;
+            }
         }
         Ok(true)
     }
 
     fn flush_remaining(&mut self, card_path: &Path) -> Result<(), String> {
         match (self.bytes_9.take(), self.bytes_7.take()) {
-            (None, None) => Ok(()),
+            (None, None) => {
+                let pending = std::mem::take(&mut self.support_files);
+                if !pending.is_empty() {
+                    Self::write_support_files(card_path, pending)?;
+                }
+                Ok(())
+            }
             (Some(b9), Some(b7)) => {
                 let id = self.pack_id.take().unwrap_or_else(|| "pico_loader".into());
-                install_pico_loader_binaries_tx_inner(card_path, &id, &b9, &b7)
-            }
-            (Some(b9), None) => {
-                let p7 = card_path.join("_pico/picoLoader7.bin");
-                if !p7.is_file() {
-                    return Err("Incomplete Pico-Loader update: picoLoader9.bin staged without picoLoader7.bin.".into());
+                install_pico_loader_binaries_tx_inner(card_path, &id, &b9, &b7)?;
+                self.pair_committed = true;
+                let pending = std::mem::take(&mut self.support_files);
+                if !pending.is_empty() {
+                    Self::write_support_files(card_path, pending)?;
                 }
-                let b7 = fs::read(&p7)
-                    .map_err(|e| format!("Failed reading existing {}: {e}", p7.display()))?;
-                let id = self.pack_id.take().unwrap_or_else(|| "pico_loader".into());
-                install_pico_loader_binaries_tx_inner(card_path, &id, &b9, &b7)
+                Ok(())
             }
-            (None, Some(b7)) => {
-                let p9 = card_path.join("_pico/picoLoader9.bin");
-                if !p9.is_file() {
-                    return Err("Incomplete Pico-Loader update: picoLoader7.bin staged without picoLoader9.bin.".into());
-                }
-                let b9 = fs::read(&p9)
-                    .map_err(|e| format!("Failed reading existing {}: {e}", p9.display()))?;
-                let id = self.pack_id.take().unwrap_or_else(|| "pico_loader".into());
-                install_pico_loader_binaries_tx_inner(card_path, &id, &b9, &b7)
-            }
+            (Some(_), None) => Err(
+                "Incomplete Pico-Loader update: picoLoader9.bin staged without picoLoader7.bin."
+                    .into(),
+            ),
+            (None, Some(_)) => Err(
+                "Incomplete Pico-Loader update: picoLoader7.bin staged without picoLoader9.bin."
+                    .into(),
+            ),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct RollbackInventoryEntry {
+    rel_path: String,
+    is_dir: bool,
+    size_bytes: u64,
+    sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RollbackInventoryDoc {
+    schema_version: u32,
+    target_rel: String,
+    entries: Vec<RollbackInventoryEntry>,
+}
+
+fn walk_delete_tree_checked(
+    src_root: &Path,
+    delete_root_rel: &str,
+    rel_prefix: &str,
+    out: &mut Vec<RollbackInventoryEntry>,
+) -> Result<(), String> {
+    let entries = fs::read_dir(src_root)
+        .map_err(|e| format!("Failed reading delete candidate {}: {e}", src_root.display()))?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| {
+            format!(
+                "Failed iterating delete candidate {}: {e}",
+                src_root.display()
+            )
+        })?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let desc_rel = format!("{rel_prefix}/{name}");
+        let suffix_rel = desc_rel
+            .strip_prefix(&format!("{delete_root_rel}/"))
+            .unwrap_or(&desc_rel);
+        validate_safe_delete_descendant_rel(suffix_rel).map_err(|e| e.message)?;
+        if desc_rel.to_ascii_lowercase().starts_with("_pico/") {
+            validate_safe_delete_descendant_rel(&desc_rel).map_err(|e| e.message)?;
+        }
+
+        let p = entry.path();
+        let meta = fs::symlink_metadata(&p)
+            .map_err(|e| format!("Failed inspecting delete candidate {}: {e}", p.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to delete tree containing symlink: /{desc_rel}"
+            ));
+        }
+        if meta.is_dir() {
+            out.push(RollbackInventoryEntry {
+                rel_path: desc_rel.clone(),
+                is_dir: true,
+                size_bytes: 0,
+                sha256: String::new(),
+            });
+            walk_delete_tree_checked(&p, delete_root_rel, &desc_rel, out)?;
+        } else if meta.is_file() {
+            out.push(RollbackInventoryEntry {
+                rel_path: desc_rel,
+                is_dir: false,
+                size_bytes: meta.len(),
+                sha256: String::new(),
+            });
+        } else {
+            return Err(format!(
+                "Refusing to delete unsupported non-regular entry: /{desc_rel}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn preflight_delete_tree(
+    target: &Path,
+    rel_path: &str,
+) -> Result<Vec<RollbackInventoryEntry>, String> {
+    let meta = match fs::symlink_metadata(target) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("Failed inspecting /{rel_path}: {e}")),
+        Ok(m) => m,
+    };
+    if meta.file_type().is_symlink() {
+        return Err(format!("Refusing to delete symlink /{rel_path}"));
+    }
+    let mut entries = Vec::new();
+    if meta.is_dir() {
+        walk_delete_tree_checked(target, rel_path, rel_path, &mut entries)?;
+    } else if meta.is_file() {
+        validate_safe_delete_descendant_rel(rel_path).map_err(|e| e.message)?;
+        entries.push(RollbackInventoryEntry {
+            rel_path: rel_path.to_string(),
+            is_dir: false,
+            size_bytes: meta.len(),
+            sha256: String::new(),
+        });
+    } else {
+        return Err(format!("Refusing to delete non-regular target /{rel_path}"));
+    }
+    Ok(entries)
+}
+
+fn verify_rollback_backup_tree(
+    backup_root: &Path,
+    rel_prefix: &str,
+    expected_entries: &[RollbackInventoryEntry],
+) -> Result<(), String> {
+    let mut expected_map: BTreeMap<String, &RollbackInventoryEntry> = BTreeMap::new();
+    for entry in expected_entries {
+        expected_map.insert(entry.rel_path.clone(), entry);
+    }
+
+    let mut observed: BTreeSet<String> = BTreeSet::new();
+    let mut buf = vec![0u8; 64 * 1024];
+
+    fn check_dir(
+        dir: &Path,
+        prefix: &str,
+        expected_map: &BTreeMap<String, &RollbackInventoryEntry>,
+        observed: &mut BTreeSet<String>,
+        buf: &mut [u8],
+    ) -> Result<(), String> {
+        let entries = fs::read_dir(dir)
+            .map_err(|e| format!("Failed reading rollback backup {}: {e}", dir.display()))?;
+        for entry_res in entries {
+            let entry = entry_res.map_err(|e| {
+                format!("Failed iterating rollback backup {}: {e}", dir.display())
+            })?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let desc_rel = format!("{prefix}/{name}");
+            let p = entry.path();
+            let meta = fs::symlink_metadata(&p)
+                .map_err(|e| format!("Failed inspecting rollback backup {}: {e}", p.display()))?;
+            if meta.file_type().is_symlink() {
+                return Err(format!("Unexpected symlink in rollback backup: {desc_rel}"));
+            }
+            let exp = expected_map.get(&desc_rel).ok_or_else(|| {
+                format!("Unexpected extra entry in rollback backup: {desc_rel}")
+            })?;
+            observed.insert(desc_rel.clone());
+            if meta.is_dir() {
+                if !exp.is_dir {
+                    return Err(format!("Expected file in rollback backup at {desc_rel}, found dir"));
+                }
+                check_dir(&p, &desc_rel, expected_map, observed, buf)?;
+            } else if meta.is_file() {
+                if exp.is_dir {
+                    return Err(format!("Expected dir in rollback backup at {desc_rel}, found file"));
+                }
+                let (actual_len, actual_sha) = stream_file_sha256_and_len(&p, buf)
+                    .map_err(|e| format!("Failed verifying rollback backup {desc_rel}: {e}"))?;
+                if actual_len != exp.size_bytes || actual_sha != exp.sha256 {
+                    return Err(format!(
+                        "Rollback backup verification mismatch for {desc_rel} (size {actual_len} vs {}, sha {actual_sha} vs {})",
+                        exp.size_bytes, exp.sha256
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    let target_meta = fs::symlink_metadata(backup_root)
+        .map_err(|e| format!("Failed inspecting rollback backup {}: {e}", backup_root.display()))?;
+    if target_meta.is_dir() {
+        check_dir(backup_root, rel_prefix, &expected_map, &mut observed, &mut buf)?;
+    } else if target_meta.is_file() {
+        let exp = expected_map.get(rel_prefix).ok_or_else(|| {
+            format!("Rollback inventory missing single file entry {rel_prefix}")
+        })?;
+        let (actual_len, actual_sha) = stream_file_sha256_and_len(backup_root, &mut buf)
+            .map_err(|e| format!("Failed verifying rollback backup {rel_prefix}: {e}"))?;
+        if actual_len != exp.size_bytes || actual_sha != exp.sha256 {
+            return Err(format!(
+                "Rollback backup verification mismatch for {rel_prefix}"
+            ));
+        }
+        observed.insert(rel_prefix.to_string());
+    }
+
+    if observed.len() != expected_map.len() {
+        return Err(format!(
+            "Rollback backup missing entries ({} verified vs {} expected)",
+            observed.len(),
+            expected_map.len()
+        ));
+    }
+    Ok(())
+}
+
+fn backup_delete_target_with_inventory(
+    target: &Path,
+    rel_path: &str,
+    backup_target: &Path,
+    inventory_path: &Path,
+) -> Result<usize, String> {
+    let mut entries = preflight_delete_tree(target, rel_path)?;
+    let target_meta = fs::symlink_metadata(target)
+        .map_err(|e| format!("Failed inspecting /{rel_path}: {e}"))?;
+
+    let mut buf = vec![0u8; 64 * 1024];
+    if target_meta.is_dir() {
+        fs::create_dir_all(backup_target).map_err(|e| {
+            format!(
+                "Failed creating rollback dir {}: {e}",
+                backup_target.display()
+            )
+        })?;
+        for entry in &mut entries {
+            let suffix = entry
+                .rel_path
+                .strip_prefix(&format!("{rel_path}/"))
+                .ok_or_else(|| format!("Invalid descendant path {}", entry.rel_path))?;
+            let src_abs = target.join(suffix);
+            let dst_abs = backup_target.join(suffix);
+            if entry.is_dir {
+                fs::create_dir_all(&dst_abs).map_err(|e| {
+                    format!(
+                        "Failed creating rollback subdir {}: {e}",
+                        dst_abs.display()
+                    )
+                })?;
+            } else {
+                let (src_len, src_sha) = stream_file_sha256_and_len(&src_abs, &mut buf)
+                    .map_err(|e| format!("Failed hashing source {}: {e}", entry.rel_path))?;
+                entry.size_bytes = src_len;
+                entry.sha256 = src_sha.clone();
+                let bytes = fs::read(&src_abs)
+                    .map_err(|e| format!("Failed reading source {}: {e}", entry.rel_path))?;
+                write_verified_file(&dst_abs, &bytes, &src_sha)?;
+            }
+        }
+    } else {
+        if let Some(parent) = backup_target.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed creating rollback dir: {e}"))?;
+        }
+        let (src_len, src_sha) = stream_file_sha256_and_len(target, &mut buf)
+            .map_err(|e| format!("Failed hashing source /{rel_path}: {e}"))?;
+        if let Some(first) = entries.first_mut() {
+            first.size_bytes = src_len;
+            first.sha256 = src_sha.clone();
+        }
+        let bytes = fs::read(target)
+            .map_err(|e| format!("Failed reading source /{rel_path}: {e}"))?;
+        write_verified_file(backup_target, &bytes, &src_sha)?;
+    }
+
+    entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    verify_rollback_backup_tree(backup_target, rel_path, &entries)?;
+
+    let doc = RollbackInventoryDoc {
+        schema_version: 1,
+        target_rel: rel_path.to_string(),
+        entries: entries.clone(),
+    };
+    let doc_bytes = serde_json::to_vec_pretty(&doc)
+        .map_err(|e| format!("Failed serializing rollback inventory: {e}"))?;
+    write_validated_atomic(inventory_path, &doc_bytes, validate_json_object)?;
+    let read_back_raw = fs::read_to_string(inventory_path)
+        .map_err(|e| format!("Failed verifying rollback inventory: {e}"))?;
+    let read_back: RollbackInventoryDoc = serde_json::from_str(&read_back_raw)
+        .map_err(|e| format!("Corrupt rollback inventory after write: {e}"))?;
+    if read_back.target_rel != rel_path || read_back.entries != entries {
+        return Err("Rollback inventory readback verification mismatch.".into());
+    }
+
+    Ok(entries.iter().filter(|e| !e.is_dir).count())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -972,7 +1614,8 @@ where
             }
             PlanOp::DeleteRelPath { rel_path, .. } => {
                 validate_safe_delete_path(rel_path).map_err(|e| e.message)?;
-                resolve_confined_card_path(&canon_card, rel_path)?;
+                let target = resolve_confined_card_path(&canon_card, rel_path)?;
+                let _ = preflight_delete_tree(&target, rel_path)?;
             }
         }
     }
@@ -1370,37 +2013,49 @@ where
                 rel_path, reason, ..
             } => {
                 let target = resolve_confined_card_path(&canon_card, rel_path)?;
-                if !target.exists() {
-                    records.push(ExecutedOpRecord {
-                        label: format!("Remove /{rel_path}"),
-                        status: OpStatus::Skipped,
-                        dest_rel: rel_path.clone(),
-                        verified_sha256: None,
-                        detail: "Already absent".into(),
-                    });
-                } else {
-                    let backup_target = plan_journal_dir.join("deleted").join(rel_path);
-                    if target.is_dir() {
-                        copy_dir_recursive(&target, &backup_target)?;
-                        fs::remove_dir_all(&target)
-                            .map_err(|e| format!("Failed removing dir {rel_path}: {e}"))?;
-                    } else {
-                        if let Some(p) = backup_target.parent() {
-                            fs::create_dir_all(p)
-                                .map_err(|e| format!("Failed creating rollback dir: {e}"))?;
-                        }
-                        fs::copy(&target, &backup_target)
-                            .map_err(|e| format!("Failed backing up {rel_path}: {e}"))?;
-                        fs::remove_file(&target)
-                            .map_err(|e| format!("Failed removing file {rel_path}: {e}"))?;
+                match fs::symlink_metadata(&target) {
+                    Err(e) if e.kind() == ErrorKind::NotFound => {
+                        records.push(ExecutedOpRecord {
+                            label: format!("Remove /{rel_path}"),
+                            status: OpStatus::Skipped,
+                            dest_rel: rel_path.clone(),
+                            verified_sha256: None,
+                            detail: "Already absent".into(),
+                        });
                     }
-                    records.push(ExecutedOpRecord {
-                        label: format!("Remove /{rel_path}"),
-                        status: OpStatus::Deleted,
-                        dest_rel: rel_path.clone(),
-                        verified_sha256: None,
-                        detail: format!("{reason} (backed up in rollback journal)"),
-                    });
+                    Err(e) => {
+                        return Err(format!("Failed inspecting /{rel_path}: {e}"));
+                    }
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(format!("Refusing to delete symlink /{rel_path}"));
+                        }
+                        let backup_target = plan_journal_dir.join("deleted").join(rel_path);
+                        let inventory_path =
+                            plan_journal_dir.join(format!("rollback_inventory_{idx}.json"));
+                        let backed_up_files = backup_delete_target_with_inventory(
+                            &target,
+                            rel_path,
+                            &backup_target,
+                            &inventory_path,
+                        )?;
+                        if meta.is_dir() {
+                            fs::remove_dir_all(&target)
+                                .map_err(|e| format!("Failed removing dir {rel_path}: {e}"))?;
+                        } else {
+                            fs::remove_file(&target)
+                                .map_err(|e| format!("Failed removing file {rel_path}: {e}"))?;
+                        }
+                        records.push(ExecutedOpRecord {
+                            label: format!("Remove /{rel_path}"),
+                            status: OpStatus::Deleted,
+                            dest_rel: rel_path.clone(),
+                            verified_sha256: None,
+                            detail: format!(
+                                "{reason} ({backed_up_files} files verified in rollback inventory)"
+                            ),
+                        });
+                    }
                 }
             }
         }
@@ -1423,7 +2078,7 @@ where
 
     if !plan.phase.is_uf2_phase() {
         for dir in touched_dirs {
-            sweep_appledouble(&dir);
+            sweep_appledouble(&dir)?;
         }
     }
 
@@ -1503,7 +2158,7 @@ pub fn save_config_file(
     let expected = sha256_hex(bytes);
     let verified = write_verified_file(&dest, bytes, &expected)?;
     if let Some(parent) = dest.parent() {
-        sweep_appledouble(parent);
+        sweep_appledouble(parent)?;
     }
 
     Ok(ConfigSaveReport {
@@ -1748,25 +2403,77 @@ mod tests {
         let root = tempdir().unwrap();
         let card = root.path().join("card");
         let partial = root.path().join("partial_backup");
+        let other_card = root.path().join("other_card");
         fs::create_dir_all(card.join("Nintendo 3DS")).unwrap();
         fs::create_dir_all(&partial).unwrap();
+        fs::create_dir_all(&other_card).unwrap();
 
         fs::write(card.join("a.bin"), b"alpha-12345").unwrap();
         fs::write(card.join("b.bin"), b"bravo-67890").unwrap();
 
-        // Simulate partial backup: a.bin finished, b.bin left a .dsdoc.tmp
+        // Simulate partial backup bound to `card` + `BackupMode::Full`: a.bin finished, b.bin left a registered .dsdoc.tmp
         fs::write(partial.join("a.bin"), b"alpha-12345").unwrap();
         fs::write(partial.join(".b.bin.dsdoc.tmp"), b"half").unwrap();
+        fs::write(partial.join("unrelated.dsdoc.tmp"), b"keep-unregistered").unwrap();
+
+        // Unbound folder without backup-state/manifest MUST fail closed without touching temps
+        assert!(resume_backup_card(&card, &partial, BackupMode::Full, |_| {}).is_err());
+        assert!(partial.join(".b.bin.dsdoc.tmp").is_file());
+
+        let canon_card = fs::canonicalize(&card).unwrap();
+        let mut digests = BTreeMap::new();
+        digests.insert("a.bin".into(), sha256_hex(b"alpha-12345"));
+        let state = BackupStateDoc {
+            schema_version: 2,
+            source_card: canon_card.display().to_string(),
+            backup_mode: BackupMode::Full,
+            updated_unix: 1,
+            registered_temps: vec![".b.bin.dsdoc.tmp".into()],
+            file_digests: digests,
+            report: BackupReport {
+                backup_dir: partial.display().to_string(),
+                backup_mode: BackupMode::Full,
+                files_copied: 1,
+                files_verified: 1,
+                files_skipped: 0,
+                files_total: 2,
+                bytes_copied: 11,
+                bytes_total: 22,
+                completed: false,
+                resumed: false,
+                manifest_path: None,
+                paused_reason: Some("paused".into()),
+            },
+        };
+        write_backup_state_doc(&partial, &state).unwrap();
+
+        // Wrong source card or wrong backup mode MUST fail without cleaning temps
+        assert!(resume_backup_card(&other_card, &partial, BackupMode::Full, |_| {}).is_err());
+        assert!(resume_backup_card(&card, &partial, BackupMode::Essential, |_| {}).is_err());
+        assert!(partial.join(".b.bin.dsdoc.tmp").is_file());
 
         let report = resume_backup_card(&card, &partial, BackupMode::Full, |_| {}).unwrap();
         assert!(report.completed);
         assert!(report.resumed);
         assert_eq!(report.files_skipped, 1);
         assert_eq!(report.files_copied, 1);
+        assert_eq!(report.files_verified, 2);
         assert_eq!(report.files_total, 2);
         assert!(partial.join("b.bin").is_file());
         assert!(!partial.join(".b.bin.dsdoc.tmp").exists());
+        assert!(partial.join("unrelated.dsdoc.tmp").is_file());
         assert!(report.manifest_path.is_some());
+
+        // Same-size tampered file on resume MUST be detected by SHA-256 and re-copied
+        let mut tampered_bytes = b"ALPHA-12345".to_vec();
+        assert_eq!(tampered_bytes.len(), b"alpha-12345".len());
+        fs::write(partial.join("a.bin"), &tampered_bytes).unwrap();
+        tampered_bytes.clear();
+        let report2 = resume_backup_card(&card, &partial, BackupMode::Full, |_| {}).unwrap();
+        assert_eq!(report2.files_skipped, 1);
+        assert_eq!(report2.files_copied, 1);
+        assert_eq!(report2.files_verified, 2);
+        assert_eq!(fs::read(partial.join("a.bin")).unwrap(), b"alpha-12345");
     }
 
     #[test]
@@ -2306,5 +3013,185 @@ mod tests {
         assert_eq!(intent_json["plan_id"], "intent-before-fail");
         assert_eq!(intent_json["status"], "in_progress");
         assert_eq!(intent_json["operations"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn p1_10_and_p1_15_delete_preflight_rollback_inventory_and_single_pico_rejection() {
+        use aura_lens_core::{PLE1_MAGIC, PLOAD_ARM7_VRAM_BASE};
+
+        let root = tempdir().unwrap();
+        let card = root.path().join("card");
+        let cache = root.path().join("cache");
+        let journal = root.path().join("journal");
+        let outside = root.path().join("outside");
+        fs::create_dir_all(card.join("TTMenu/saves")).unwrap();
+        fs::create_dir_all(card.join("_pico")).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir_all(&journal).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(card.join("TTMenu/saves/game.sav"), b"SAVE").unwrap();
+
+        // 1. P1-10: Preflight rejects DeleteRelPath containing protected save/dir BEFORE any mutation
+        let unsafe_delete_plan = MigrationPlan {
+            plan_id: "p1-10-unsafe-delete".into(),
+            phase: MigrationPhaseId::FlashcartWoodR4,
+            title: "Unsafe Delete".into(),
+            summary: "test".into(),
+            guide_url: "https://sanrax.github.io/flashcart-guides/".into(),
+            operations: vec![
+                PlanOp::Mkdir {
+                    rel_path: "should_not_exist".into(),
+                },
+                PlanOp::DeleteRelPath {
+                    rel_path: "TTMenu".into(),
+                    reason: "Old kernel".into(),
+                    is_menuhax_extdata: false,
+                },
+            ],
+            has_deletions: true,
+            safety_notices: vec![],
+            console_steps: vec![],
+            notes: vec![],
+        };
+        let err = execute_plan(
+            &card,
+            &unsafe_delete_plan,
+            &BTreeMap::new(),
+            &cache,
+            &journal,
+            ExecuteConfirmation {
+                confirm_writes: true,
+                confirm_deletes: true,
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.contains("protected"));
+        assert!(!card.join("should_not_exist").exists());
+        assert!(card.join("TTMenu/saves/game.sav").is_file());
+
+        // Symlink inside DeleteRelPath is also rejected in preflight
+        #[cfg(unix)]
+        {
+            fs::remove_dir_all(card.join("TTMenu/saves")).unwrap();
+            std::os::unix::fs::symlink(&outside, card.join("TTMenu/link_out")).unwrap();
+            let sym_err = execute_plan(
+                &card,
+                &unsafe_delete_plan,
+                &BTreeMap::new(),
+                &cache,
+                &journal,
+                ExecuteConfirmation {
+                    confirm_writes: true,
+                    confirm_deletes: true,
+                },
+                |_| {},
+            )
+            .unwrap_err();
+            assert!(sym_err.contains("symlink"));
+            fs::remove_file(card.join("TTMenu/link_out")).unwrap();
+        }
+
+        // Clean DeleteRelPath writes & verifies rollback_inventory_0.json before removing target
+        fs::write(card.join("TTMenu/old.dat"), b"OLD_KERNEL_DATA").unwrap();
+        let clean_delete_plan = MigrationPlan {
+            plan_id: "p1-10-clean-delete".into(),
+            phase: MigrationPhaseId::FlashcartWoodR4,
+            title: "Clean Delete".into(),
+            summary: "test".into(),
+            guide_url: "https://sanrax.github.io/flashcart-guides/".into(),
+            operations: vec![PlanOp::DeleteRelPath {
+                rel_path: "TTMenu".into(),
+                reason: "Old kernel".into(),
+                is_menuhax_extdata: false,
+            }],
+            has_deletions: true,
+            safety_notices: vec![],
+            console_steps: vec![],
+            notes: vec![],
+        };
+        let report = execute_plan(
+            &card,
+            &clean_delete_plan,
+            &BTreeMap::new(),
+            &cache,
+            &journal,
+            ExecuteConfirmation {
+                confirm_writes: true,
+                confirm_deletes: true,
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert!(!card.join("TTMenu").exists());
+        let j_dir = Path::new(&report.journal_path).parent().unwrap();
+        let inv: RollbackInventoryDoc =
+            serde_json::from_slice(&fs::read(j_dir.join("rollback_inventory_0.json")).unwrap())
+                .unwrap();
+        assert_eq!(inv.target_rel, "TTMenu");
+        assert!(inv.entries.iter().any(|e| {
+            e.rel_path == "TTMenu/old.dat"
+                && e.size_bytes == 15
+                && e.sha256 == sha256_hex(b"OLD_KERNEL_DATA")
+        }));
+
+        // 2. P1-15: Single-component Pico update MUST be rejected even when active picoLoader7.bin exists
+        let orig9 = vec![0x31u8; 1024];
+        let mut orig7 = vec![0x42u8; 2048];
+        orig7[0x00..0x04].copy_from_slice(&(PLOAD_ARM7_VRAM_BASE + 0x500).to_le_bytes());
+        orig7[0x0A..0x0C].copy_from_slice(&4u16.to_le_bytes());
+        orig7[0x480..0x484].copy_from_slice(&PLE1_MAGIC.to_le_bytes());
+        fs::write(card.join("_pico/picoLoader9.bin"), &orig9).unwrap();
+        fs::write(card.join("_pico/picoLoader7.bin"), &orig7).unwrap();
+
+        let single9_bytes = vec![0x77u8; 1024];
+        let p9_cache = cached_artifact_path(&cache, "p9", "1.0", "picoLoader9.bin");
+        fs::create_dir_all(p9_cache.parent().unwrap()).unwrap();
+        fs::write(&p9_cache, &single9_bytes).unwrap();
+        let mut artifacts = BTreeMap::new();
+        artifacts.insert(
+            "p9".into(),
+            ResolvedArtifact {
+                id: "p9".into(),
+                version_tag: "1.0".into(),
+                filename: "picoLoader9.bin".into(),
+                sha256: sha256_hex(&single9_bytes),
+                size_bytes: single9_bytes.len() as u64,
+                download_url: "https://github.com/LNH-team/pico-loader".into(),
+            },
+        );
+        let single_pico_plan = MigrationPlan {
+            plan_id: "p1-15-single-pico".into(),
+            phase: MigrationPhaseId::DspicoSdSetup,
+            title: "Single Pico".into(),
+            summary: "test".into(),
+            guide_url: "https://github.com/LNH-team/pico-loader".into(),
+            operations: vec![PlanOp::StageArtifact {
+                artifact_id: "p9".into(),
+                dest_rel: "_pico/picoLoader9.bin".into(),
+                expected_sha256: sha256_hex(&single9_bytes),
+                size_bytes: single9_bytes.len() as u64,
+                description: "Single pico9 without pico7".into(),
+            }],
+            has_deletions: false,
+            safety_notices: vec![],
+            console_steps: vec![],
+            notes: vec![],
+        };
+        let single_err = execute_plan(
+            &card,
+            &single_pico_plan,
+            &artifacts,
+            &cache,
+            &journal,
+            ExecuteConfirmation {
+                confirm_writes: true,
+                confirm_deletes: false,
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(single_err.contains("Incomplete Pico-Loader update"));
+        assert_eq!(fs::read(card.join("_pico/picoLoader9.bin")).unwrap(), orig9);
     }
 }

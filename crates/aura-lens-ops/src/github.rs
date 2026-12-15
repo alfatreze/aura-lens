@@ -1,12 +1,13 @@
 use aura_lens_core::{
-    ConsoleModel, DeviceTarget, MigrationPhaseId, Region, ResolvedArtifact, sha256_hex,
-    soundhax_filename,
+    ConsoleModel, DeviceTarget, MigrationPhaseId, Region, ResolvedArtifact, is_strict_hex64,
+    sha256_hex, soundhax_filename,
 };
+use crate::atomic_fs;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::Path;
 
 const ALLOWED_GITHUB_HOSTS: &[&str] = &[
@@ -24,6 +25,18 @@ pub(crate) struct GithubAsset {
     pub(crate) name: String,
     pub(crate) browser_download_url: String,
     pub(crate) size: u64,
+    #[serde(default)]
+    pub(crate) digest: Option<String>,
+}
+
+fn asset_sha256_hex(asset: &GithubAsset) -> Option<String> {
+    let raw = asset.digest.as_deref()?.trim();
+    let hex_part = raw.strip_prefix("sha256:").unwrap_or(raw).trim();
+    if is_strict_hex64(hex_part) {
+        Some(hex_part.to_ascii_lowercase())
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -97,14 +110,20 @@ fn cache_sha_sidecar_path(dest_file: &Path) -> std::path::PathBuf {
 }
 
 /// Verifies a cached artifact file on disk against optional expected byte size, expected SHA-256,
-/// and any companion `.sha256` sidecar. Never trusts a size-only match when a hash is available.
+/// and companion `.sha256` sidecar. Rejects unpinned cache entries lacking both `expected_sha256`
+/// and a valid companion `.sha256` sidecar (`P1-15`).
 pub fn verify_cached_artifact_file(
     dest_file: &Path,
     expected_size: Option<u64>,
     expected_sha256: Option<&str>,
 ) -> Result<Vec<u8>, String> {
-    if !dest_file.is_file() {
-        return Err(format!("Cached artifact missing: {}", dest_file.display()));
+    let meta = fs::symlink_metadata(dest_file)
+        .map_err(|e| format!("Cached artifact missing ({}): {e}", dest_file.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "Cached artifact {} is not a regular file.",
+            dest_file.display()
+        ));
     }
     let existing = fs::read(dest_file)
         .map_err(|e| format!("Failed reading cached {}: {e}", dest_file.display()))?;
@@ -122,27 +141,60 @@ pub fn verify_cached_artifact_file(
     }
 
     let actual_sha = sha256_hex(&existing);
+    let mut verified_by_hash = false;
+
     if let Some(exp_sha) = expected_sha256 {
         let exp_lower = exp_sha.trim().to_ascii_lowercase();
+        if !is_strict_hex64(&exp_lower) {
+            return Err(format!(
+                "Invalid expected SHA-256 digest '{exp_sha}' for {}.",
+                dest_file.display()
+            ));
+        }
         if actual_sha != exp_lower {
             return Err(format!(
                 "Cached artifact {} failed SHA-256 verification (expected {exp_lower}, got {actual_sha}).",
                 dest_file.display()
             ));
         }
+        verified_by_hash = true;
     }
 
     let sidecar = cache_sha_sidecar_path(dest_file);
-    if sidecar.is_file() {
-        let recorded = fs::read_to_string(&sidecar)
-            .map_err(|e| format!("Failed reading cache SHA sidecar {}: {e}", sidecar.display()))?;
-        let recorded_lower = recorded.trim().to_ascii_lowercase();
-        if recorded_lower.len() != 64 || actual_sha != recorded_lower {
+    match fs::symlink_metadata(&sidecar) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
             return Err(format!(
-                "Cached artifact {} failed companion SHA-256 sidecar verification.",
-                dest_file.display()
+                "Failed inspecting cache SHA sidecar {}: {e}",
+                sidecar.display()
             ));
         }
+        Ok(sc_meta) => {
+            if sc_meta.file_type().is_symlink() || !sc_meta.is_file() {
+                return Err(format!(
+                    "Cache SHA sidecar {} is not a regular file.",
+                    sidecar.display()
+                ));
+            }
+            let recorded = fs::read_to_string(&sidecar).map_err(|e| {
+                format!("Failed reading cache SHA sidecar {}: {e}", sidecar.display())
+            })?;
+            let recorded_lower = recorded.trim().to_ascii_lowercase();
+            if !is_strict_hex64(&recorded_lower) || actual_sha != recorded_lower {
+                return Err(format!(
+                    "Cached artifact {} failed companion SHA-256 sidecar verification.",
+                    dest_file.display()
+                ));
+            }
+            verified_by_hash = true;
+        }
+    }
+
+    if !verified_by_hash {
+        return Err(format!(
+            "Cached artifact {} lacks an expected SHA-256 pin or companion .sha256 sidecar.",
+            dest_file.display()
+        ));
     }
 
     Ok(existing)
@@ -271,7 +323,11 @@ async fn fetch_bytes_verified(
         ));
     }
     fs::rename(&tmp, dest_file).map_err(|e| format!("Failed finalizing cache file: {e}"))?;
-    let _ = fs::write(cache_sha_sidecar_path(dest_file), format!("{actual_sha}\n"));
+    let sidecar_bytes = format!("{actual_sha}\n");
+    let expected_sidecar = sidecar_bytes.as_bytes();
+    atomic_fs::write_validated_atomic(&cache_sha_sidecar_path(dest_file), expected_sidecar, |b| {
+        b == expected_sidecar
+    })?;
     Ok(bytes)
 }
 
@@ -543,6 +599,7 @@ pub(crate) async fn fetch_pico_loader_asset(
         .iter()
         .find(|a| a.name == asset_name)
         .ok_or_else(|| format!("Could not find {asset_name} in LNH-team/pico-loader"))?;
+    let digest = asset_sha256_hex(asset);
     download_and_cache_verified(
         client,
         cache_dir,
@@ -551,7 +608,7 @@ pub(crate) async fn fetch_pico_loader_asset(
         &asset.name,
         &asset.browser_download_url,
         (asset.size > 0).then_some(asset.size),
-        None,
+        digest.as_deref(),
     )
     .await
 }
@@ -568,6 +625,7 @@ pub(crate) async fn fetch_sanrax_ysmenu_asset(
         .iter()
         .find(|a| a.name == asset_name)
         .ok_or_else(|| format!("Could not find {asset_name} in Sanrax/YSMenu-Custom-Packages"))?;
+    let digest = asset_sha256_hex(asset);
     download_and_cache_verified(
         client,
         cache_dir,
@@ -576,7 +634,7 @@ pub(crate) async fn fetch_sanrax_ysmenu_asset(
         &asset.name,
         &asset.browser_download_url,
         (asset.size > 0).then_some(asset.size),
-        None,
+        digest.as_deref(),
     )
     .await
 }
@@ -593,6 +651,7 @@ pub(crate) async fn fetch_akmenu_next_asset_by_id(
         .iter()
         .find(|a| a.name == asset_name)
         .ok_or_else(|| format!("Could not find {asset_name} in coderkei/akmenu-next"))?;
+    let digest = asset_sha256_hex(asset);
     download_and_cache_verified(
         client,
         cache_dir,
@@ -601,7 +660,7 @@ pub(crate) async fn fetch_akmenu_next_asset_by_id(
         &asset.name,
         &asset.browser_download_url,
         (asset.size > 0).then_some(asset.size),
-        None,
+        digest.as_deref(),
     )
     .await
 }
@@ -1396,5 +1455,16 @@ mod tests {
         assert!(
             verify_cached_artifact_file(&cached, Some(expected_bytes.len() as u64), None).is_err()
         );
+
+        // P1-15: Unpinned cache entry without expected SHA-256 and without companion .sha256 sidecar MUST be rejected
+        let unpinned = dir.path().join("unpinned.zip");
+        fs::write(&unpinned, expected_bytes).unwrap();
+        let unpinned_err = verify_cached_artifact_file(
+            &unpinned,
+            Some(expected_bytes.len() as u64),
+            None,
+        )
+        .unwrap_err();
+        assert!(unpinned_err.contains("sidecar") || unpinned_err.contains("SHA-256"));
     }
 }

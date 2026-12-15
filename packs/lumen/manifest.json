@@ -2,8 +2,9 @@
   "schemaVersion": 1,
   "artifact": "LUMEN_SWITCHER.nds",
   "sourceRepo": "lumen",
-  "sourceHead": "87fb13a32a395ce15537c79336c3aa2e6718fdc9",
+  "sourceHead": "88c9064b7ac510f085316ddb2fd55933ee02b6a0",
+  "auraCoreHead": "c763c2241d9d87fe4805a7abc7451e87393c7e40",
   "protocolVersion": 2,
-  "sizeBytes": 274944,
-  "sha256": "d31ffb89e981441dffcdb67ec3e37a9618483571f174f3b40cbebd74a07a892e"
+  "sizeBytes": 282112,
+  "sha256": "aeb27ae471938acabca37f494ac02dc0e95beba201dd33d6df687d3baf6c1d68"
 }

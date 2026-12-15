@@ -5,6 +5,7 @@
     buildMigrationPlan,
     checkUpstreamReleases,
     ejectVolume,
+    getActiveVolumeJob,
     getBuiltinPacks,
     inspectCard,
     isTauriRuntime,
@@ -385,6 +386,11 @@
 
   async function handleEject() {
     if (!selectedPath) return;
+    const activeJob = await getActiveVolumeJob(selectedPath);
+    if (activeJob) {
+      ejectMessage = `Cannot eject SD card while '${activeJob.operation}' is still running${activeJob.timedOut ? ' (timed out — waiting for SD writer thread to exit)' : ''}. Wait for the background SD operation to finish.`;
+      return;
+    }
     ejecting = true;
     try {
       ejectMessage = await ejectVolume(selectedPath);

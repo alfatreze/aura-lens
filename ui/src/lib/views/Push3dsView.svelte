@@ -235,17 +235,20 @@
     else artBack = picked;
   }
 
-  async function handleCompileArt() {
+  async function handleCompileArt(targetFilter?: string[]) {
     if (!cardPath || !artCode.trim() || !artFront.trim()) return;
     compilingArt = true;
     artError = null;
-    artReport = null;
+    if (!targetFilter) {
+      artReport = null;
+    }
     try {
       artReport = await compileGameArt(cardPath, {
         game_code: artCode.trim(),
         front_source: artFront.trim(),
         spine_source: artSpine.trim() || null,
         back_source: artBack.trim() || null,
+        target_filter: targetFilter ?? null,
       });
     } catch (err) {
       artError = err instanceof Error ? err.message : String(err);
@@ -253,6 +256,10 @@
       compilingArt = false;
     }
   }
+
+  let failedArtTargets = $derived(
+    (artReport?.targets ?? []).filter((t) => t.status === 'failed').map((t) => t.target_id),
+  );
 </script>
 
 <div class="push-layout view-enter">
@@ -500,13 +507,53 @@
       <div class="notice danger">{artError}</div>
     {/if}
     {#if artReport}
-      <div class="notice success" style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
-        <span
-          style={`width: 14px; height: 14px; border-radius: 4px; background: rgb(${artReport.dominant_accent_rgb.join(',')}); display: inline-block;`}
-        ></span>
-        <span>
-          Compiled <span class="mono">{artReport.game_code}</span> → DS: <span class="mono">{artReport.ds_bmp_rel_path}</span> · 3DS: <span class="mono">{artReport.ctr_dir_rel_path}</span> ({artReport.ctr_t3x_compiled ? '.t3x compiled' : 'RGB565 fallback'})
-        </span>
+      {@const isPartialOrFailed =
+        artReport.overall_status === 'partial' ||
+        artReport.overall_status === 'failed' ||
+        failedArtTargets.length > 0}
+      <div
+        class={`notice ${artReport.overall_status === 'failed' ? 'danger' : isPartialOrFailed ? 'warn' : 'success'}`}
+        style="display: flex; flex-direction: column; gap: 8px;"
+      >
+        <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+          <span
+            style={`width: 14px; height: 14px; border-radius: 4px; background: rgb(${artReport.dominant_accent_rgb.join(',')}); display: inline-block;`}
+          ></span>
+          <span>
+            {#if isPartialOrFailed}
+              <strong>
+                {artReport.overall_status === 'failed' ? 'Box Art Compile Failed' : 'Partial Box Art Compile'}
+              </strong>
+              — Some targets for <span class="mono">{artReport.game_code}</span> failed while existing SD backups (<span class="mono">.bak</span>) were retained.
+            {:else}
+              Compiled <span class="mono">{artReport.game_code}</span> → DS: <span class="mono">{artReport.ds_bmp_rel_path}</span> · 3DS: <span class="mono">{artReport.ctr_dir_rel_path}</span> ({artReport.ctr_t3x_compiled ? '.t3x compiled' : 'RGB565 fallback'})
+            {/if}
+          </span>
+        </div>
+
+        {#if (artReport.targets ?? []).length > 0 && isPartialOrFailed}
+          <ul style="margin: 0; padding-left: 18px; font-size: 12px;">
+            {#each artReport.targets ?? [] as t}
+              <li>
+                <span class="mono">{t.target_id}</span> (<span class="mono">{t.rel_path}</span>):
+                <strong>{t.status}</strong>{t.error ? ` — ${t.error}` : ''}
+              </li>
+            {/each}
+          </ul>
+          {#if failedArtTargets.length > 0}
+            <div>
+              <Button
+                variant="secondary"
+                size="xs"
+                loading={compilingArt}
+                disabled={compilingArt || !cardPath}
+                onclick={() => handleCompileArt(failedArtTargets)}
+              >
+                Retry Failed Targets Only ({failedArtTargets.join(', ')})
+              </Button>
+            </div>
+          {/if}
+        {/if}
       </div>
     {/if}
 
@@ -516,7 +563,7 @@
         size="sm"
         loading={compilingArt}
         disabled={compilingArt || !cardPath || !artCode.trim() || !artFront.trim()}
-        onclick={handleCompileArt}
+        onclick={() => handleCompileArt()}
       >
         {cardPath ? 'Compile Box Art to SD' : 'Select an SD Card First'}
       </Button>

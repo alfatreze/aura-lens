@@ -788,13 +788,10 @@
             </Badge>
           </div>
           <p class="backup-done-msg tnum">
-            {#if backupReport.resumed && backupReport.files_copied === 0}
-              All {backupReport.files_total.toLocaleString()} files ({formatBytes(backupReport.bytes_total)}) are verified and up to date.
-            {:else if backupReport.resumed && backupReport.files_skipped > 0}
-              Copied {backupReport.files_copied.toLocaleString()} updated files and verified {backupReport.files_skipped.toLocaleString()} unchanged files ({formatBytes(backupReport.bytes_total)} total).
-            {:else}
-              Saved {backupReport.files_total.toLocaleString()} files ({formatBytes(backupReport.bytes_total)}).
-            {/if}
+            Copied: <strong>{backupReport.files_copied.toLocaleString()}</strong> ·
+            SHA-256 Verified: <strong>{backupReport.files_verified.toLocaleString()}</strong> ·
+            Unchanged Skipped: <strong>{backupReport.files_skipped.toLocaleString()}</strong>
+            ({backupReport.files_total.toLocaleString()} files, {formatBytes(backupReport.bytes_total)} total).
           </p>
           <div class="mono muted backup-done-path">
             Saved to: {backupReport.backup_dir}
@@ -1316,16 +1313,29 @@
           </div>
         </div>
       {:else if phase3Done && execReport && !executing}
+        {@const verifiedCount = execReport.records.filter((r) => r.status === 'verified').length}
+        {@const deletedCount = execReport.records.filter((r) => r.status === 'deleted').length}
+        {@const skippedCount = execReport.records.filter((r) => r.status === 'skipped').length}
+        {@const failedCount = execReport.records.filter((r) => r.status === 'failed').length}
         <div class="backup-done-card">
           <div class="backup-done-top">
             <div class="backup-done-title">
               <span class="done-icon"><Icon name="check" size={15} /></span>
-              <strong>{execReport.records.length} / {execReport.records.length} Operations Verified</strong>
+              <strong class="tnum">
+                {verifiedCount} Verified{deletedCount > 0 ? ` · ${deletedCount} Quarantined` : ''}{skippedCount > 0 ? ` · ${skippedCount} Skipped` : ''}{failedCount > 0 ? ` · ${failedCount} Failed` : ''}
+                ({execReport.records.length} total)
+              </strong>
             </div>
-            <Badge tone="accent">SHA-256 Verified</Badge>
+            <Badge tone={failedCount > 0 ? 'warn' : 'accent'}>
+              {failedCount > 0 ? 'Partial Failure' : 'SHA-256 Verified'}
+            </Badge>
           </div>
           <p class="backup-done-msg">
-            All staged files were written and verified on your card. Click <strong>Continue</strong> below for hardware instructions.
+            {#if failedCount > 0}
+              {failedCount} operation{failedCount === 1 ? '' : 's'} failed; inspect the execution journal before proceeding.
+            {:else}
+              All applied file writes were verified with SHA-256 read-back ({verifiedCount} verified, {deletedCount} quarantined, {skippedCount} already absent/skipped). Click <strong>Continue</strong> below for hardware instructions.
+            {/if}
           </p>
           <div class="mono muted backup-done-path">
             Journal: {execReport.journal_path}

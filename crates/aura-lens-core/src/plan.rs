@@ -327,12 +327,29 @@ fn append_kernel_migration_ops(
         return;
     }
 
+    let is_active_pico_boot_or_runtime = |rel: &str| -> bool {
+        let lower = rel.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "_pico/picoloader7.bin"
+                | "_pico/picoloader9.bin"
+                | "_pico/aplist.bin"
+                | "_pico/patchlist.bin"
+                | "_pico/savelist.bin"
+                | "_pico/themes"
+                | "_picoboot.nds"
+        )
+    };
+
     let mut deleted_early: Vec<String> = Vec::new();
     if let Some(dest_cheat) = dest_cheat_path
         && let Some(src_cheat) = report.cheat_db_rel_path.as_deref()
         && src_cheat != dest_cheat
     {
         for old_rel in &report.detected_kernel_paths {
+            if is_active_pico_boot_or_runtime(old_rel) {
+                continue;
+            }
             if path_overlaps(old_rel, dest_cheat)
                 && !path_overlaps(old_rel, src_cheat)
                 && validate_safe_delete_path(old_rel).is_ok()
@@ -364,7 +381,7 @@ fn append_kernel_migration_ops(
 
     let mut quarantined = 0usize;
     for old_rel in &report.detected_kernel_paths {
-        if deleted_early.contains(old_rel) {
+        if deleted_early.contains(old_rel) || is_active_pico_boot_or_runtime(old_rel) {
             continue;
         }
         if validate_safe_delete_path(old_rel).is_err() {

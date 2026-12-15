@@ -1,6 +1,6 @@
 use crate::error::{CoreError, ErrorCode};
 use crate::schema::RgbColorDoc;
-use crate::verify::validate_rel_path;
+use crate::verify::{validate_rel_path, validate_save_tree_rel_path_raw};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -22,8 +22,10 @@ pub const PROFILES_MANIFEST_REL: &str = "_aura/profiles/profiles.json";
 pub const PROFILE_QUARANTINE_REL: &str = "_aura/profiles/.quarantine";
 pub const ACTIVE_SAVE_OWNER_REL: &str = "_aura/profiles/active_save_owner.json";
 pub const PROFILE_SWAP_JOURNAL_REL: &str = "_aura/profiles/.swap_journal.json";
+pub const PROFILE_DELETE_JOURNAL_REL: &str = "_aura/profiles/.pending_delete.json";
 pub const PENDING_QUARANTINE_RECONCILE_REL: &str =
     "_aura/profiles/.pending_quarantine_reconcile.json";
+pub const MAX_ACTIVE_SAVE_OWNERS_BYTES: u64 = 4 * 1024 * 1024;
 pub const LAUNCH_STATE_REL: &str = "_aura/state/launch.json";
 pub const PROFILES_ROOT_REL: &str = "_aura/p";
 
@@ -103,22 +105,36 @@ pub struct ActiveSaveOwnerRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingSwapJournal {
-    #[serde(default, alias = "schema_version")]
+    #[serde(alias = "schema_version")]
     pub schema_version: u32,
     #[serde(default)]
     pub state: String,
-    #[serde(default)]
     pub phase: String,
     #[serde(alias = "title_id_hex", alias = "titleId", alias = "title_id")]
     pub title_id_hex: String,
-    #[serde(default, alias = "media_type")]
+    #[serde(alias = "media_type")]
     pub media_type: u8,
-    #[serde(default, alias = "from_uid", alias = "fromUid8", alias = "from_uid8")]
+    #[serde(alias = "from_uid", alias = "fromUid8", alias = "from_uid8")]
     pub from_uid: String,
-    #[serde(default, alias = "to_uid", alias = "toUid8", alias = "to_uid8")]
+    #[serde(alias = "to_uid", alias = "toUid8", alias = "to_uid8")]
     pub to_uid: String,
-    #[serde(default, alias = "file_count")]
+    #[serde(alias = "outgoing_sha256")]
+    pub outgoing_sha256: String,
+    #[serde(alias = "incoming_sha256")]
+    pub incoming_sha256: String,
+    #[serde(alias = "file_count")]
     pub file_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingProfileDeleteJournal {
+    pub schema_version: u32,
+    pub uid8: String,
+    pub phase: String,
+    #[serde(default)]
+    pub quarantine_dir: Option<String>,
+    pub created_unix: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,6 +206,8 @@ pub struct ProfilesInventory {
     pub pending_swap_journal: Option<PendingSwapJournal>,
     #[serde(rename = "quarantinedSaves")]
     pub quarantined_saves: Vec<QuarantinedSaveEntry>,
+    #[serde(default, rename = "pendingQuarantineReconcile")]
+    pub pending_quarantine_reconcile: Vec<PendingQuarantineReconcileEntry>,
 }
 
 pub fn profile_avatar_preset_color(avatar_id: u8) -> RgbColorDoc {
@@ -375,7 +393,10 @@ fn sanitize_theme_or_fx_id(raw: &str, fallback: &str) -> String {
     }
 }
 
-pub fn clamp_user_profile(p: &mut UserProfile) {
+/// Normalizes profile fields to canonical bounds and returns diagnostic warnings
+/// whenever invalid/reserved fields (such as `0x030C` SDK Soft Reset hotkeys) are reset (`P2-11`).
+pub fn clamp_user_profile_with_warnings(p: &mut UserProfile) -> Vec<String> {
+    let mut warnings = Vec::new();
     p.uid8 = sanitize_uid8(&p.uid8);
 
     let cleaned: String = p
@@ -403,16 +424,49 @@ pub fn clamp_user_profile(p: &mut UserProfile) {
     }
 
     p.avatar_id %= 12;
+    if !is_valid_kid_lock_pin(&p.pin_combo) {
+        warnings.push(format!(
+            "Profile '{}' had invalid kid-lock PIN; cleared PIN.",
+            p.uid8
+        ));
+    }
     p.pin_combo = validate_kid_lock_pin(&p.pin_combo).unwrap_or_default();
     p.theme_id = sanitize_theme_or_fx_id(&p.theme_id, "sakura");
     p.backdrop_fx_id = sanitize_theme_or_fx_id(&p.backdrop_fx_id, "prism-rays");
     if p.language_override < -1 || p.language_override > 5 {
+        warnings.push(format!(
+            "Profile '{}' had out-of-range languageOverride ({}); reset to Auto (-1).",
+            p.uid8, p.language_override
+        ));
         p.language_override = -1;
     }
-    p.exit_combo_keys &= 0x0FFF;
-    if p.exit_combo_keys == 0 || validate_hotkey_set(p.exit_combo_keys, 0, 0).is_err() {
+    let raw_combo = p.exit_combo_keys;
+    let masked_combo = raw_combo & 0x0FFF;
+    if raw_combo != masked_combo {
+        warnings.push(format!(
+            "Profile '{}' exitComboKeys 0x{raw_combo:04X} had unsupported bits; masked to 0x{masked_combo:04X}.",
+            p.uid8
+        ));
+    }
+    p.exit_combo_keys = masked_combo;
+    if p.exit_combo_keys == 0 {
+        warnings.push(format!(
+            "Profile '{}' exitComboKeys was empty (0x0000); reset to default QuickReturn (0x{AURA_DEFAULT_QUICK_RETURN:04X}).",
+            p.uid8
+        ));
+        p.exit_combo_keys = AURA_DEFAULT_QUICK_RETURN;
+    } else if let Err(err) = validate_hotkey_set(p.exit_combo_keys, 0, 0) {
+        warnings.push(format!(
+            "Profile '{}' exitComboKeys 0x{:04X} rejected ({}); reset to default QuickReturn (0x{AURA_DEFAULT_QUICK_RETURN:04X}).",
+            p.uid8, p.exit_combo_keys, err.message
+        ));
         p.exit_combo_keys = AURA_DEFAULT_QUICK_RETURN;
     }
+    warnings
+}
+
+pub fn clamp_user_profile(p: &mut UserProfile) {
+    let _ = clamp_user_profile_with_warnings(p);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -791,14 +845,7 @@ pub fn canonicalize_rom_path(raw_path: &str) -> Result<String, CoreError> {
     Ok(out)
 }
 
-/// Deterministic CRC-8 (SMBUS poly 0x07) over canonicalized ROM path bytes,
-/// matching `aura_crc8_path` in `aura_resolve_save.h` byte-for-byte.
-pub fn crc8_path(raw_path: &str) -> u8 {
-    let canon = canonicalize_rom_path(raw_path).ok();
-    let bytes: &[u8] = match &canon {
-        Some(s) => s.as_bytes(),
-        None => strip_drive_prefix(raw_path).as_bytes(),
-    };
+fn crc8_bytes(bytes: &[u8]) -> u8 {
     let mut crc: u8 = 0x00;
     for &byte in bytes {
         let ch = if byte == b'\\' { b'/' } else { byte };
@@ -812,6 +859,17 @@ pub fn crc8_path(raw_path: &str) -> u8 {
         }
     }
     crc
+}
+
+/// Deterministic CRC-8 (SMBUS poly 0x07) over canonicalized ROM path bytes,
+/// matching `aura_crc8_path` in `aura_resolve_save.h` byte-for-byte.
+pub fn crc8_path(raw_path: &str) -> u8 {
+    let canon = canonicalize_rom_path(raw_path).ok();
+    let bytes: &[u8] = match &canon {
+        Some(s) => s.as_bytes(),
+        None => strip_drive_prefix(raw_path).as_bytes(),
+    };
+    crc8_bytes(bytes)
 }
 
 /// Deterministic 32-bit FNV-1a digest over canonicalized ROM path bytes,
@@ -921,6 +979,24 @@ pub fn resolve_ds_save_rel_path(
     resolve_effective_ds_sav_rel_path(false, uid8, game_code4, rom_path)
 }
 
+fn raw_prefix4(raw_code: &str) -> String {
+    let mut out = String::with_capacity(4);
+    for &b in raw_code.as_bytes() {
+        if out.len() >= 4 {
+            break;
+        }
+        if b.is_ascii_digit() || b.is_ascii_uppercase() {
+            out.push(b as char);
+        } else if b.is_ascii_lowercase() {
+            out.push(b.to_ascii_uppercase() as char);
+        }
+    }
+    while out.len() < 4 {
+        out.push('X');
+    }
+    out
+}
+
 /// Resolves the legacy v1 CRC-8 DS `.sav` path relative to card root (without leading `/`)
 /// (`_aura/p/<uid8>/nds/<GAMECODE4>_<crc8_2hex>.sav`) for conflict discovery & migration.
 pub fn resolve_legacy_crc8_ds_sav_rel_path(
@@ -937,7 +1013,43 @@ pub fn resolve_legacy_crc8_ds_sav_rel_path(
     Ok(rel)
 }
 
-pub fn validate_and_normalize_manifest(m: &mut ProfilesManifest) -> Result<(), CoreError> {
+/// Enumerates all historical v1 CRC-8 save aliases (`CODE_crcRoot`, `RAW4_crcRoot`,
+/// `CODE_crcNoRoot`, `RAW4_crcNoRoot`) deduplicated in priority order, matching
+/// `aura_enumerate_legacy_crc8_saves` in `aura_resolve_save.h` (`P0-10`).
+pub fn enumerate_legacy_crc8_ds_sav_rel_paths(
+    uid8: &str,
+    raw_game_code: &str,
+    rom_path: &str,
+) -> Result<Vec<String>, CoreError> {
+    let canon = canonicalize_rom_path(rom_path)?;
+    let unrooted = canon.strip_prefix('/').unwrap_or(&canon);
+    let unrooted = if unrooted.is_empty() {
+        canon.as_str()
+    } else {
+        unrooted
+    };
+    let clean_uid = sanitize_uid8(uid8);
+    let stripped_code = sanitize_gamecode4(raw_game_code);
+    let raw_code = raw_prefix4(raw_game_code);
+    let crc_root = crc8_bytes(canon.as_bytes());
+    let crc_no_root = crc8_bytes(unrooted.as_bytes());
+
+    let mut out = Vec::new();
+    for crc in [crc_root, crc_no_root] {
+        for code in [&stripped_code, &raw_code] {
+            let rel = format!("_aura/p/{clean_uid}/nds/{code}_{crc:02x}.sav");
+            validate_rel_path(&rel)?;
+            if !out.contains(&rel) {
+                out.push(rel);
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn validate_and_normalize_manifest_with_warnings(
+    m: &mut ProfilesManifest,
+) -> Result<Vec<String>, CoreError> {
     if m.schema_version != PROFILES_SCHEMA_VERSION {
         return Err(CoreError::new(
             ErrorCode::Serialization,
@@ -954,13 +1066,26 @@ pub fn validate_and_normalize_manifest(m: &mut ProfilesManifest) -> Result<(), C
         ));
     }
     if m.profiles.len() > MAX_PROFILES {
-        m.profiles.truncate(MAX_PROFILES);
+        return Err(CoreError::new(
+            ErrorCode::Serialization,
+            format!(
+                "Profiles manifest exceeds maximum of {MAX_PROFILES} profiles (found {}).",
+                m.profiles.len()
+            ),
+        ));
     }
 
+    let mut warnings = Vec::new();
     let mut seen_uids = BTreeSet::new();
     let mut owner_count: usize = 0;
     for p in &mut m.profiles {
-        clamp_user_profile(p);
+        if p.uid8.trim().is_empty() {
+            return Err(CoreError::new(
+                ErrorCode::Serialization,
+                "Profile entry uid8 cannot be empty.",
+            ));
+        }
+        warnings.extend(clamp_user_profile_with_warnings(p));
         if p.is_owner {
             owner_count += 1;
         }
@@ -996,17 +1121,29 @@ pub fn validate_and_normalize_manifest(m: &mut ProfilesManifest) -> Result<(), C
             ),
         ));
     }
+    Ok(warnings)
+}
+
+pub fn validate_and_normalize_manifest(m: &mut ProfilesManifest) -> Result<(), CoreError> {
+    let _ = validate_and_normalize_manifest_with_warnings(m)?;
     Ok(())
 }
 
-pub fn parse_profiles_manifest(json: &str) -> Result<ProfilesManifest, CoreError> {
+pub fn parse_profiles_manifest_with_warnings(
+    json: &str,
+) -> Result<(ProfilesManifest, Vec<String>), CoreError> {
     let mut manifest: ProfilesManifest = serde_json::from_str(json).map_err(|e| {
         CoreError::new(
             ErrorCode::Serialization,
             format!("Invalid profiles.json format: {e}"),
         )
     })?;
-    validate_and_normalize_manifest(&mut manifest)?;
+    let warnings = validate_and_normalize_manifest_with_warnings(&mut manifest)?;
+    Ok((manifest, warnings))
+}
+
+pub fn parse_profiles_manifest(json: &str) -> Result<ProfilesManifest, CoreError> {
+    let (manifest, _) = parse_profiles_manifest_with_warnings(json)?;
     Ok(manifest)
 }
 
@@ -1038,8 +1175,12 @@ fn is_strict_hex16_nonzero(raw: &str) -> bool {
         && raw.bytes().any(|b| b != b'0')
 }
 
-fn is_strict_uid8_token(raw: &str) -> bool {
+pub fn is_strict_uid8_token(raw: &str) -> bool {
     !raw.is_empty() && raw.len() <= 8 && raw.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+pub fn is_strict_hex64(raw: &str) -> bool {
+    raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn is_valid_journal_phase(phase: &str) -> bool {
@@ -1061,16 +1202,56 @@ pub fn parse_quarantine_save_dir_name(dir_name: &str) -> Option<(String, String)
     Some((title_part.to_ascii_uppercase(), ts_part.to_string()))
 }
 
-fn normalize_active_owner_record(mut rec: ActiveSaveOwnerRecord) -> ActiveSaveOwnerRecord {
-    rec.title_id_hex = rec.title_id_hex.trim().to_ascii_uppercase();
-    rec.owner_uid = sanitize_uid8(rec.owner_uid.trim());
-    rec.sha256_hex = rec.sha256_hex.trim().to_ascii_lowercase();
-    rec
+fn validate_and_normalize_active_owner_record(
+    mut rec: ActiveSaveOwnerRecord,
+) -> Result<ActiveSaveOwnerRecord, CoreError> {
+    if rec.title_id_hex.trim() != rec.title_id_hex || !is_strict_hex16_nonzero(&rec.title_id_hex) {
+        return Err(CoreError::new(
+            ErrorCode::Serialization,
+            format!(
+                "Invalid titleIdHex '{}' in active_save_owner.json (expected 16 non-zero hex digits).",
+                rec.title_id_hex
+            ),
+        ));
+    }
+    if !is_strict_uid8_token(&rec.owner_uid) {
+        return Err(CoreError::new(
+            ErrorCode::Serialization,
+            format!(
+                "Invalid ownerUid '{}' in active_save_owner.json (expected 1..=8 ASCII alphanumeric chars).",
+                rec.owner_uid
+            ),
+        ));
+    }
+    if !is_strict_hex64(&rec.sha256_hex) {
+        return Err(CoreError::new(
+            ErrorCode::Serialization,
+            format!(
+                "Invalid sha256 '{}' in active_save_owner.json (expected 64 hex chars).",
+                rec.sha256_hex
+            ),
+        ));
+    }
+    rec.title_id_hex = rec.title_id_hex.to_ascii_uppercase();
+    rec.owner_uid = rec.owner_uid.to_ascii_lowercase();
+    rec.sha256_hex = rec.sha256_hex.to_ascii_lowercase();
+    Ok(rec)
 }
 
-/// Parses `/_aura/profiles/active_save_owner.json` supporting array, `{ "owners": [...] }`,
-/// `{ "records": [...] }`, `{ "entries": [...] }`, or `{ "<TITLEID>": ... }` layouts.
+/// Parses and strictly validates `/_aura/profiles/active_save_owner.json` (`R2-05`).
+/// Accepts v2 (`schemaVersion: 2, digestVersion: 2, titles: [...]`) and legacy v1
+/// (`schemaVersion: 1, titles|owners: [...]` or array of strict records), while rejecting
+/// `{}`, invalid `ownerUid`, non-64-hex `sha256`, duplicate `titleIdHex`, or malformed records.
 pub fn parse_active_save_owner_manifest(json: &str) -> Result<Vec<ActiveSaveOwnerRecord>, CoreError> {
+    if json.len() as u64 > MAX_ACTIVE_SAVE_OWNERS_BYTES {
+        return Err(CoreError::new(
+            ErrorCode::Serialization,
+            format!(
+                "active_save_owner.json exceeds {} byte reader limit.",
+                MAX_ACTIVE_SAVE_OWNERS_BYTES
+            ),
+        ));
+    }
     let val: serde_json::Value = serde_json::from_str(json).map_err(|e| {
         CoreError::new(
             ErrorCode::Serialization,
@@ -1079,88 +1260,108 @@ pub fn parse_active_save_owner_manifest(json: &str) -> Result<Vec<ActiveSaveOwne
     })?;
 
     let mut records = Vec::new();
+    let parse_entry = |item: &serde_json::Value| -> Result<ActiveSaveOwnerRecord, CoreError> {
+        let obj = item.as_object().ok_or_else(|| {
+            CoreError::new(
+                ErrorCode::Serialization,
+                "active_save_owner.json entry must be a JSON object.",
+            )
+        })?;
+        for k in obj.keys() {
+            if !matches!(
+                k.as_str(),
+                "titleIdHex"
+                    | "title_id_hex"
+                    | "titleId"
+                    | "title_id"
+                    | "ownerUid"
+                    | "owner_uid"
+                    | "uid8"
+                    | "uid"
+                    | "sha256"
+                    | "sha256Hex"
+                    | "sha256_hex"
+            ) {
+                return Err(CoreError::new(
+                    ErrorCode::Serialization,
+                    format!("Unknown field '{k}' in active_save_owner.json record."),
+                ));
+            }
+        }
+        let rec: ActiveSaveOwnerRecord = serde_json::from_value(item.clone()).map_err(|e| {
+            CoreError::new(
+                ErrorCode::Serialization,
+                format!("Invalid active_save_owner.json entry: {e}"),
+            )
+        })?;
+        validate_and_normalize_active_owner_record(rec)
+    };
+
     match val {
         serde_json::Value::Array(arr) => {
-            for item in arr {
-                let rec: ActiveSaveOwnerRecord = serde_json::from_value(item).map_err(|e| {
-                    CoreError::new(
-                        ErrorCode::Serialization,
-                        format!("Invalid active_save_owner.json entry: {e}"),
-                    )
-                })?;
-                if !rec.title_id_hex.trim().is_empty() {
-                    records.push(normalize_active_owner_record(rec));
-                }
+            for item in &arr {
+                records.push(parse_entry(item)?);
             }
         }
         serde_json::Value::Object(map) => {
-            if let Some(arr) = map
+            let schema_ver = map
+                .get("schemaVersion")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| {
+                    CoreError::new(
+                        ErrorCode::Serialization,
+                        "active_save_owner.json missing integer schemaVersion.",
+                    )
+                })?;
+            if schema_ver != 1 && schema_ver != 2 {
+                return Err(CoreError::new(
+                    ErrorCode::Serialization,
+                    format!("Unsupported active_save_owner.json schemaVersion {schema_ver}."),
+                ));
+            }
+            if let Some(dv) = map.get("digestVersion") {
+                let dvu = dv.as_u64().ok_or_else(|| {
+                    CoreError::new(
+                        ErrorCode::Serialization,
+                        "active_save_owner.json digestVersion must be an integer.",
+                    )
+                })?;
+                if dvu != 1 && dvu != 2 {
+                    return Err(CoreError::new(
+                        ErrorCode::Serialization,
+                        format!("Unsupported active_save_owner.json digestVersion {dvu}."),
+                    ));
+                }
+            }
+            for k in map.keys() {
+                if !matches!(
+                    k.as_str(),
+                    "schemaVersion" | "digestVersion" | "titles" | "owners"
+                ) {
+                    return Err(CoreError::new(
+                        ErrorCode::Serialization,
+                        format!("Unknown top-level field '{k}' in active_save_owner.json."),
+                    ));
+                }
+            }
+            let arr = map
                 .get("titles")
                 .or_else(|| map.get("owners"))
-                .or_else(|| map.get("records"))
-                .or_else(|| map.get("entries"))
                 .and_then(|v| v.as_array())
-            {
-                for item in arr {
-                    let rec: ActiveSaveOwnerRecord =
-                        serde_json::from_value(item.clone()).map_err(|e| {
-                            CoreError::new(
-                                ErrorCode::Serialization,
-                                format!("Invalid active_save_owner.json entry: {e}"),
-                            )
-                        })?;
-                    if !rec.title_id_hex.trim().is_empty() {
-                        records.push(normalize_active_owner_record(rec));
-                    }
-                }
-            } else if map.contains_key("titleIdHex")
-                || map.contains_key("title_id_hex")
-                || map.contains_key("titleId")
-            {
-                let rec: ActiveSaveOwnerRecord =
-                    serde_json::from_value(serde_json::Value::Object(map)).map_err(|e| {
-                        CoreError::new(
-                            ErrorCode::Serialization,
-                            format!("Invalid active_save_owner.json record: {e}"),
-                        )
-                    })?;
-                if !rec.title_id_hex.trim().is_empty() {
-                    records.push(normalize_active_owner_record(rec));
-                }
-            } else {
-                for (key, item) in map {
-                    if matches!(key.as_str(), "schemaVersion" | "schema_version" | "version") {
-                        continue;
-                    }
-                    if let Some(uid_str) = item.as_str() {
-                        records.push(normalize_active_owner_record(ActiveSaveOwnerRecord {
-                            title_id_hex: key,
-                            owner_uid: uid_str.to_string(),
-                            sha256_hex: String::new(),
-                        }));
-                    } else if let Some(obj) = item.as_object() {
-                        let owner_uid = obj
-                            .get("ownerUid")
-                            .or_else(|| obj.get("owner_uid"))
-                            .or_else(|| obj.get("uid8"))
-                            .or_else(|| obj.get("uid"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default()
-                            .to_string();
-                        let sha256_hex = obj
-                            .get("sha256Hex")
-                            .or_else(|| obj.get("sha256_hex"))
-                            .or_else(|| obj.get("sha256"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default()
-                            .to_string();
-                        records.push(normalize_active_owner_record(ActiveSaveOwnerRecord {
-                            title_id_hex: key,
-                            owner_uid,
-                            sha256_hex,
-                        }));
-                    }
-                }
+                .ok_or_else(|| {
+                    CoreError::new(
+                        ErrorCode::Serialization,
+                        "active_save_owner.json missing 'titles' array.",
+                    )
+                })?;
+            if map.contains_key("titles") && map.contains_key("owners") {
+                return Err(CoreError::new(
+                    ErrorCode::Serialization,
+                    "active_save_owner.json cannot contain both 'titles' and 'owners'.",
+                ));
+            }
+            for item in arr {
+                records.push(parse_entry(item)?);
             }
         }
         _ => {
@@ -1171,11 +1372,23 @@ pub fn parse_active_save_owner_manifest(json: &str) -> Result<Vec<ActiveSaveOwne
         }
     }
 
+    let mut seen_tids = BTreeSet::new();
+    for rec in &records {
+        if !seen_tids.insert(rec.title_id_hex.clone()) {
+            return Err(CoreError::new(
+                ErrorCode::Serialization,
+                format!(
+                    "Duplicate titleIdHex '{}' in active_save_owner.json.",
+                    rec.title_id_hex
+                ),
+            ));
+        }
+    }
     records.sort_by(|a, b| a.title_id_hex.cmp(&b.title_id_hex));
     Ok(records)
 }
 
-/// Validates a `PendingSwapJournal` against `aura-core` v2 strict swap journal invariants.
+/// Validates a `PendingSwapJournal` against `aura-core` v2 strict swap journal invariants (`P0-04`).
 pub fn validate_swap_journal_strict(journal: &PendingSwapJournal) -> Result<(), CoreError> {
     if journal.schema_version != 2 {
         return Err(CoreError::new(
@@ -1184,6 +1397,12 @@ pub fn validate_swap_journal_strict(journal: &PendingSwapJournal) -> Result<(), 
                 "Unsupported swap journal schemaVersion {} (expected 2).",
                 journal.schema_version
             ),
+        ));
+    }
+    if !journal.state.is_empty() && journal.state != "RESTORING" {
+        return Err(CoreError::new(
+            ErrorCode::Serialization,
+            format!("Invalid swap journal state '{}'.", journal.state),
         ));
     }
     if !is_valid_journal_phase(&journal.phase) {
@@ -1228,12 +1447,70 @@ pub fn validate_swap_journal_strict(journal: &PendingSwapJournal) -> Result<(), 
             ),
         ));
     }
+    if !is_strict_hex64(&journal.outgoing_sha256) || !is_strict_hex64(&journal.incoming_sha256) {
+        return Err(CoreError::new(
+            ErrorCode::Serialization,
+            "Invalid swap journal outgoingSha256/incomingSha256 (expected 64 hex chars).",
+        ));
+    }
+    if journal.file_count > 1_000_000 {
+        return Err(CoreError::new(
+            ErrorCode::Serialization,
+            format!("Swap journal fileCount {} exceeds bounds.", journal.file_count),
+        ));
+    }
     Ok(())
 }
 
-/// Parses `/_aura/profiles/.swap_journal.json`.
+/// Parses and strictly validates `/_aura/profiles/.swap_journal.json` (`P0-04`).
 pub fn parse_pending_swap_journal(json: &str) -> Result<PendingSwapJournal, CoreError> {
-    let mut journal: PendingSwapJournal = serde_json::from_str(json).map_err(|e| {
+    let val: serde_json::Value = serde_json::from_str(json).map_err(|e| {
+        CoreError::new(
+            ErrorCode::Serialization,
+            format!("Invalid .swap_journal.json format: {e}"),
+        )
+    })?;
+    let obj = val.as_object().ok_or_else(|| {
+        CoreError::new(
+            ErrorCode::Serialization,
+            ".swap_journal.json must be a JSON object.",
+        )
+    })?;
+    for k in obj.keys() {
+        if !matches!(
+            k.as_str(),
+            "schemaVersion"
+                | "schema_version"
+                | "state"
+                | "phase"
+                | "titleIdHex"
+                | "title_id_hex"
+                | "titleId"
+                | "title_id"
+                | "mediaType"
+                | "media_type"
+                | "fromUid"
+                | "from_uid"
+                | "fromUid8"
+                | "from_uid8"
+                | "toUid"
+                | "to_uid"
+                | "toUid8"
+                | "to_uid8"
+                | "outgoingSha256"
+                | "outgoing_sha256"
+                | "incomingSha256"
+                | "incoming_sha256"
+                | "fileCount"
+                | "file_count"
+        ) {
+            return Err(CoreError::new(
+                ErrorCode::Serialization,
+                format!("Unknown field '{k}' in .swap_journal.json."),
+            ));
+        }
+    }
+    let mut journal: PendingSwapJournal = serde_json::from_value(val).map_err(|e| {
         CoreError::new(
             ErrorCode::Serialization,
             format!("Invalid .swap_journal.json format: {e}"),
@@ -1244,10 +1521,48 @@ pub fn parse_pending_swap_journal(json: &str) -> Result<PendingSwapJournal, Core
     journal.title_id_hex = journal.title_id_hex.trim().to_ascii_uppercase();
     journal.from_uid = journal.from_uid.trim().to_ascii_lowercase();
     journal.to_uid = journal.to_uid.trim().to_ascii_lowercase();
-    if journal.schema_version != 0 {
-        validate_swap_journal_strict(&journal)?;
-    }
+    journal.outgoing_sha256 = journal.outgoing_sha256.trim().to_ascii_lowercase();
+    journal.incoming_sha256 = journal.incoming_sha256.trim().to_ascii_lowercase();
+    validate_swap_journal_strict(&journal)?;
     Ok(journal)
+}
+
+/// Parses and validates `/_aura/profiles/.pending_delete.json` (`R2-13`).
+pub fn parse_pending_profile_delete_journal(
+    json: &str,
+) -> Result<PendingProfileDeleteJournal, CoreError> {
+    let mut doc: PendingProfileDeleteJournal = serde_json::from_str(json).map_err(|e| {
+        CoreError::new(
+            ErrorCode::Serialization,
+            format!("Invalid .pending_delete.json format: {e}"),
+        )
+    })?;
+    if doc.schema_version != 1 {
+        return Err(CoreError::new(
+            ErrorCode::Serialization,
+            format!(
+                "Unsupported .pending_delete.json schemaVersion {} (expected 1).",
+                doc.schema_version
+            ),
+        ));
+    }
+    doc.uid8 = doc.uid8.trim().to_ascii_lowercase();
+    if !is_strict_uid8_token(&doc.uid8) || doc.uid8 == "owner001" {
+        return Err(CoreError::new(
+            ErrorCode::Serialization,
+            format!("Invalid uid8 '{}' in .pending_delete.json.", doc.uid8),
+        ));
+    }
+    if !matches!(
+        doc.phase.as_str(),
+        "PENDING_MANIFEST" | "MANIFEST_COMMITTED" | "QUARANTINED"
+    ) {
+        return Err(CoreError::new(
+            ErrorCode::Serialization,
+            format!("Invalid phase '{}' in .pending_delete.json.", doc.phase),
+        ));
+    }
+    Ok(doc)
 }
 
 /// Validates a parsed v2 3DS save snapshot manifest (`<TITLEID>.meta.json`).
@@ -1344,9 +1659,9 @@ pub fn parse_pending_quarantine_reconcile(
 pub fn compute_3ds_save_tree_sha256(entries: &[SaveTreeEntry]) -> Result<String, CoreError> {
     let mut normalized: Vec<(String, bool, &[u8])> = Vec::with_capacity(entries.len());
     for entry in entries {
-        let trimmed = entry.rel_path.trim().replace('\\', "/");
-        let clean = trimmed.trim_start_matches('/');
-        validate_rel_path(clean)?;
+        let slashed = entry.rel_path.replace('\\', "/");
+        let clean = slashed.trim_start_matches('/');
+        validate_save_tree_rel_path_raw(clean)?;
         normalized.push((format!("/{clean}"), entry.is_dir, entry.bytes.as_slice()));
     }
     normalized.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
@@ -1440,7 +1755,7 @@ fn collect_3ds_save_tree_recursive(
         }
 
         let rel = format!("{rel_prefix}/{name}");
-        validate_rel_path(rel.trim_start_matches('/'))?;
+        validate_save_tree_rel_path_raw(rel.trim_start_matches('/'))?;
 
         if meta.is_dir() {
             collect_3ds_save_tree_recursive(&path, &rel, depth + 1, out)?;
@@ -1818,7 +2133,9 @@ pub fn inspect_profiles(card_path: &Path) -> Result<ProfilesInventory, CoreError
                 format!("Failed reading {}: {e}", manifest_path.display()),
             )
         })?;
-        (true, parse_profiles_manifest(&raw)?)
+        let (parsed, parse_warnings) = parse_profiles_manifest_with_warnings(&raw)?;
+        warnings.extend(parse_warnings);
+        (true, parsed)
     } else {
         let bak_path = card_path.join(format!("{PROFILES_MANIFEST_REL}.bak"));
         if bak_path.is_file() {
@@ -1832,7 +2149,9 @@ pub fn inspect_profiles(card_path: &Path) -> Result<ProfilesInventory, CoreError
                     format!("Failed reading {}: {e}", bak_path.display()),
                 )
             })?;
-            (true, parse_profiles_manifest(&raw)?)
+            let (parsed, parse_warnings) = parse_profiles_manifest_with_warnings(&raw)?;
+            warnings.extend(parse_warnings);
+            (true, parsed)
         } else {
             (false, default_profiles_manifest())
         }
@@ -1945,28 +2264,16 @@ pub fn inspect_profiles(card_path: &Path) -> Result<ProfilesInventory, CoreError
         match fs::read_to_string(&swap_journal_path) {
             Ok(raw) => match parse_pending_swap_journal(&raw) {
                 Ok(journal) => {
-                    let legacy_valid = journal.schema_version == 0
-                        && is_valid_title_id_hex(&journal.title_id_hex)
-                        && !journal.from_uid.is_empty()
-                        && !journal.to_uid.is_empty()
-                        && !journal.from_uid.eq_ignore_ascii_case(&journal.to_uid);
-                    if journal.schema_version == 0 && !legacy_valid {
-                        warnings.push(format!(
-                            "Found malformed legacy {PROFILE_SWAP_JOURNAL_REL}: invalid titleIdHex or UIDs."
-                        ));
-                        None
+                    let status_label = if journal.phase.is_empty() {
+                        journal.state.as_str()
                     } else {
-                        let status_label = if journal.phase.is_empty() {
-                            journal.state.as_str()
-                        } else {
-                            journal.phase.as_str()
-                        };
-                        warnings.push(format!(
-                            "Pending 3DS save swap journal detected for title {} (state: {}, {} -> {}).",
-                            journal.title_id_hex, status_label, journal.from_uid, journal.to_uid
-                        ));
-                        Some(journal)
-                    }
+                        journal.phase.as_str()
+                    };
+                    warnings.push(format!(
+                        "Pending 3DS save swap journal detected for title {} (state: {}, {} -> {}).",
+                        journal.title_id_hex, status_label, journal.from_uid, journal.to_uid
+                    ));
+                    Some(journal)
                 }
                 Err(e) => {
                     warnings.push(format!(
@@ -1988,6 +2295,29 @@ pub fn inspect_profiles(card_path: &Path) -> Result<ProfilesInventory, CoreError
     // Scan quarantined 3DS HOME Menu save snapshots (/_aura/profiles/.quarantine/<TITLEID>_<TIMESTAMP>/)
     let quarantined_saves = scan_quarantined_saves(card_path);
 
+    // Parse pending offline quarantine reconciliation intents (/_aura/profiles/.pending_quarantine_reconcile.json)
+    let reconcile_path = card_path.join(PENDING_QUARANTINE_RECONCILE_REL);
+    let pending_quarantine_reconcile = if reconcile_path.is_file() {
+        match fs::read_to_string(&reconcile_path) {
+            Ok(raw) => match parse_pending_quarantine_reconcile(&raw) {
+                Ok(doc) => doc.entries,
+                Err(e) => {
+                    warnings.push(format!(
+                        "Failed parsing {PENDING_QUARANTINE_RECONCILE_REL}: {}",
+                        e.message
+                    ));
+                    Vec::new()
+                }
+            },
+            Err(e) => {
+                warnings.push(format!("Failed reading {PENDING_QUARANTINE_RECONCILE_REL}: {e}"));
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
     if ignored_apple_double_count > 0 {
         warnings.push(format!(
             "Ignored {ignored_apple_double_count} macOS AppleDouble (._*) metadata file(s) during profile scan."
@@ -2004,6 +2334,7 @@ pub fn inspect_profiles(card_path: &Path) -> Result<ProfilesInventory, CoreError
         active_3ds_owners,
         pending_swap_journal,
         quarantined_saves,
+        pending_quarantine_reconcile,
     })
 }
 
@@ -2260,51 +2591,89 @@ mod tests {
 
     #[test]
     fn parses_active_save_owner_and_swap_journal_variants() {
-        let aura_core_obj = r#"{
-            "schemaVersion": 1,
-            "titles": [
-                { "titleIdHex": "000400000011c400", "ownerUid": "owner001", "sha256": "ABCD" }
-            ]
-        }"#;
-        let parsed_core = parse_active_save_owner_manifest(aura_core_obj).unwrap();
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        let sha_c = "c".repeat(64);
+
+        let aura_core_obj = format!(
+            r#"{{
+                "schemaVersion": 2,
+                "digestVersion": 2,
+                "titles": [
+                    {{ "titleIdHex": "000400000011c400", "ownerUid": "owner001", "sha256": "{sha_a}" }}
+                ]
+            }}"#
+        );
+        let parsed_core = parse_active_save_owner_manifest(&aura_core_obj).unwrap();
         assert_eq!(parsed_core.len(), 1);
         assert_eq!(parsed_core[0].title_id_hex, "000400000011C400");
         assert_eq!(parsed_core[0].owner_uid, "owner001");
-        assert_eq!(parsed_core[0].sha256_hex, "abcd");
+        assert_eq!(parsed_core[0].sha256_hex, sha_a);
 
-        let owners_obj = r#"{
-            "schemaVersion": 1,
-            "owners": [
-                { "titleIdHex": "00040000001b5000", "ownerUid": "alice002", "sha256Hex": "AABBCC" }
-            ]
-        }"#;
-        let parsed_obj = parse_active_save_owner_manifest(owners_obj).unwrap();
+        let owners_obj = format!(
+            r#"{{
+                "schemaVersion": 1,
+                "owners": [
+                    {{ "titleIdHex": "00040000001b5000", "ownerUid": "alice002", "sha256Hex": "{}" }}
+                ]
+            }}"#,
+            sha_b.to_ascii_uppercase()
+        );
+        let parsed_obj = parse_active_save_owner_manifest(&owners_obj).unwrap();
         assert_eq!(parsed_obj.len(), 1);
         assert_eq!(parsed_obj[0].title_id_hex, "00040000001B5000");
         assert_eq!(parsed_obj[0].owner_uid, "alice002");
-        assert_eq!(parsed_obj[0].sha256_hex, "aabbcc");
+        assert_eq!(parsed_obj[0].sha256_hex, sha_b);
 
-        let owners_arr = r#"[
-            { "title_id_hex": "0004000000164800", "owner_uid": "owner001", "sha256_hex": "112233" }
-        ]"#;
-        let parsed_arr = parse_active_save_owner_manifest(owners_arr).unwrap();
+        let owners_arr = format!(
+            r#"[
+                {{ "title_id_hex": "0004000000164800", "owner_uid": "owner001", "sha256_hex": "{sha_c}" }}
+            ]"#
+        );
+        let parsed_arr = parse_active_save_owner_manifest(&owners_arr).unwrap();
         assert_eq!(parsed_arr.len(), 1);
         assert_eq!(parsed_arr[0].title_id_hex, "0004000000164800");
         assert_eq!(parsed_arr[0].owner_uid, "owner001");
-        assert_eq!(parsed_arr[0].sha256_hex, "112233");
+        assert_eq!(parsed_arr[0].sha256_hex, sha_c);
 
-        let journal_json = r#"{
-            "state": "swapping",
-            "titleIdHex": "00040000001b5000",
-            "fromUid": "owner001",
-            "toUid": "alice002",
-            "fileCount": 3
-        }"#;
-        let journal = parse_pending_swap_journal(journal_json).unwrap();
-        assert_eq!(journal.state, "swapping");
+        // R2-05: Reject {}, malformed records, invalid ownerUid, short sha256, and duplicates
+        assert!(parse_active_save_owner_manifest("{}").is_err());
+        assert!(parse_active_save_owner_manifest(r#"{"schemaVersion":2}"#).is_err());
+        assert!(
+            parse_active_save_owner_manifest(&format!(
+                r#"{{"schemaVersion":2,"digestVersion":2,"titles":[{{"titleIdHex":"000400000011c400","ownerUid":"bad uid!","sha256":"{sha_a}"}}]}}"#
+            ))
+            .is_err()
+        );
+        assert!(
+            parse_active_save_owner_manifest(
+                r#"{"schemaVersion":2,"digestVersion":2,"titles":[{"titleIdHex":"000400000011c400","ownerUid":"owner001","sha256":"ABCD"}]}"#
+            )
+            .is_err()
+        );
+
+        let journal_json = format!(
+            r#"{{
+                "schemaVersion": 2,
+                "state": "RESTORING",
+                "phase": "COMMITTING_B",
+                "titleIdHex": "00040000001b5000",
+                "mediaType": 1,
+                "fromUid": "owner001",
+                "toUid": "alice002",
+                "outgoingSha256": "{sha_a}",
+                "incomingSha256": "{sha_b}",
+                "fileCount": 3
+            }}"#
+        );
+        let journal = parse_pending_swap_journal(&journal_json).unwrap();
+        assert_eq!(journal.state, "RESTORING");
+        assert_eq!(journal.phase, "COMMITTING_B");
         assert_eq!(journal.title_id_hex, "00040000001B5000");
         assert_eq!(journal.from_uid, "owner001");
         assert_eq!(journal.to_uid, "alice002");
+        assert_eq!(journal.outgoing_sha256, sha_a);
+        assert_eq!(journal.incoming_sha256, sha_b);
         assert_eq!(journal.file_count, 3);
     }
 
@@ -2351,25 +2720,38 @@ mod tests {
         )
         .unwrap();
 
+        let sha_owner = "d".repeat(64);
+        let sha_out = "e".repeat(64);
+        let sha_in = "f".repeat(64);
         fs::write(
             root.join(ACTIVE_SAVE_OWNER_REL),
-            r#"{
-                "schemaVersion": 1,
-                "owners": [
-                    { "titleIdHex": "00040000001B5000", "ownerUid": "owner001", "sha256Hex": "deadbeef" }
-                ]
-            }"#,
+            format!(
+                r#"{{
+                    "schemaVersion": 2,
+                    "digestVersion": 2,
+                    "titles": [
+                        {{ "titleIdHex": "00040000001B5000", "ownerUid": "owner001", "sha256": "{sha_owner}" }}
+                    ]
+                }}"#
+            ),
         )
         .unwrap();
         fs::write(
             root.join(PROFILE_SWAP_JOURNAL_REL),
-            r#"{
-                "state": "pending_commit",
-                "titleIdHex": "00040000001B5000",
-                "fromUid": "owner001",
-                "toUid": "alice002",
-                "fileCount": 2
-            }"#,
+            format!(
+                r#"{{
+                    "schemaVersion": 2,
+                    "state": "RESTORING",
+                    "phase": "COMMITTING_B",
+                    "titleIdHex": "00040000001B5000",
+                    "mediaType": 1,
+                    "fromUid": "owner001",
+                    "toUid": "alice002",
+                    "outgoingSha256": "{sha_out}",
+                    "incomingSha256": "{sha_in}",
+                    "fileCount": 2
+                }}"#
+            ),
         )
         .unwrap();
 
@@ -2379,7 +2761,8 @@ mod tests {
         assert_eq!(inv.active_3ds_owners[0].owner_uid, "owner001");
 
         let j = inv.pending_swap_journal.as_ref().unwrap();
-        assert_eq!(j.state, "pending_commit");
+        assert_eq!(j.state, "RESTORING");
+        assert_eq!(j.phase, "COMMITTING_B");
         assert_eq!(j.file_count, 2);
 
         assert_eq!(inv.quarantined_saves.len(), 1);
@@ -2515,68 +2898,96 @@ mod tests {
 
     #[test]
     fn validate_swap_journal_strict_enforces_p0_04_and_inspect_profiles_warns_on_malformed() {
-        let valid_v2 = r#"{
-            "schemaVersion": 2,
-            "state": "RESTORING",
-            "phase": "STAGED_A",
-            "titleIdHex": "00040000001b5000",
-            "mediaType": 1,
-            "fromUid": "owner001",
-            "toUid": "alice002",
-            "fileCount": 3
-        }"#;
-        let parsed = parse_pending_swap_journal(valid_v2).unwrap();
+        let sha_a = "1".repeat(64);
+        let sha_b = "2".repeat(64);
+        let valid_v2 = format!(
+            r#"{{
+                "schemaVersion": 2,
+                "state": "RESTORING",
+                "phase": "STAGED_A",
+                "titleIdHex": "00040000001b5000",
+                "mediaType": 1,
+                "fromUid": "owner001",
+                "toUid": "alice002",
+                "outgoingSha256": "{sha_a}",
+                "incomingSha256": "{sha_b}",
+                "fileCount": 3
+            }}"#
+        );
+        let parsed = parse_pending_swap_journal(&valid_v2).unwrap();
         assert_eq!(parsed.schema_version, 2);
         assert_eq!(parsed.phase, "STAGED_A");
         assert_eq!(parsed.media_type, 1);
         assert_eq!(parsed.title_id_hex, "00040000001B5000");
+        assert_eq!(parsed.outgoing_sha256, sha_a);
+        assert_eq!(parsed.incoming_sha256, sha_b);
         validate_swap_journal_strict(&parsed).unwrap();
+
+        // Missing schemaVersion, missing fileCount, or missing digests MUST NOT skip validation
+        assert!(
+            parse_pending_swap_journal(
+                r#"{"state":"RESTORING","titleIdHex":"00040000001B5000","fromUid":"owner001","toUid":"alice002"}"#
+            )
+            .is_err()
+        );
+        assert!(
+            parse_pending_swap_journal(&format!(
+                r#"{{"schemaVersion":2,"phase":"STAGED_A","mediaType":1,"titleIdHex":"00040000001B5000","fromUid":"owner001","toUid":"alice002","outgoingSha256":"{sha_a}","incomingSha256":"{sha_b}"}}"#
+            ))
+            .is_err()
+        );
+        assert!(
+            parse_pending_swap_journal(
+                r#"{"schemaVersion":2,"phase":"STAGED_A","mediaType":1,"titleIdHex":"00040000001B5000","fromUid":"owner001","toUid":"alice002","fileCount":1}"#
+            )
+            .is_err()
+        );
 
         // Reject schemaVersion != 2
         assert!(
-            parse_pending_swap_journal(
-                r#"{"schemaVersion":1,"phase":"STAGED_A","mediaType":1,"titleIdHex":"00040000001B5000","fromUid":"owner001","toUid":"alice002","fileCount":1}"#
-            )
+            parse_pending_swap_journal(&format!(
+                r#"{{"schemaVersion":1,"phase":"STAGED_A","mediaType":1,"titleIdHex":"00040000001B5000","fromUid":"owner001","toUid":"alice002","outgoingSha256":"{sha_a}","incomingSha256":"{sha_b}","fileCount":1}}"#
+            ))
             .is_err()
         );
         // Reject invalid phase
         assert!(
-            parse_pending_swap_journal(
-                r#"{"schemaVersion":2,"phase":"UNKNOWN","mediaType":1,"titleIdHex":"00040000001B5000","fromUid":"owner001","toUid":"alice002","fileCount":1}"#
-            )
+            parse_pending_swap_journal(&format!(
+                r#"{{"schemaVersion":2,"phase":"UNKNOWN","mediaType":1,"titleIdHex":"00040000001B5000","fromUid":"owner001","toUid":"alice002","outgoingSha256":"{sha_a}","incomingSha256":"{sha_b}","fileCount":1}}"#
+            ))
             .is_err()
         );
         // Reject mediaType != 1
         assert!(
-            parse_pending_swap_journal(
-                r#"{"schemaVersion":2,"phase":"STAGED_A","mediaType":2,"titleIdHex":"00040000001B5000","fromUid":"owner001","toUid":"alice002","fileCount":1}"#
-            )
+            parse_pending_swap_journal(&format!(
+                r#"{{"schemaVersion":2,"phase":"STAGED_A","mediaType":2,"titleIdHex":"00040000001B5000","fromUid":"owner001","toUid":"alice002","outgoingSha256":"{sha_a}","incomingSha256":"{sha_b}","fileCount":1}}"#
+            ))
             .is_err()
         );
         // Reject non-16-hex or all-zero titleIdHex
         assert!(
-            parse_pending_swap_journal(
-                r#"{"schemaVersion":2,"phase":"STAGED_A","mediaType":1,"titleIdHex":"000EC300","fromUid":"owner001","toUid":"alice002","fileCount":1}"#
-            )
+            parse_pending_swap_journal(&format!(
+                r#"{{"schemaVersion":2,"phase":"STAGED_A","mediaType":1,"titleIdHex":"000EC300","fromUid":"owner001","toUid":"alice002","outgoingSha256":"{sha_a}","incomingSha256":"{sha_b}","fileCount":1}}"#
+            ))
             .is_err()
         );
         assert!(
-            parse_pending_swap_journal(
-                r#"{"schemaVersion":2,"phase":"STAGED_A","mediaType":1,"titleIdHex":"0000000000000000","fromUid":"owner001","toUid":"alice002","fileCount":1}"#
-            )
+            parse_pending_swap_journal(&format!(
+                r#"{{"schemaVersion":2,"phase":"STAGED_A","mediaType":1,"titleIdHex":"0000000000000000","fromUid":"owner001","toUid":"alice002","outgoingSha256":"{sha_a}","incomingSha256":"{sha_b}","fileCount":1}}"#
+            ))
             .is_err()
         );
         // Reject non-ASCII UID and equal UIDs
         assert!(
-            parse_pending_swap_journal(
-                r#"{"schemaVersion":2,"phase":"STAGED_A","mediaType":1,"titleIdHex":"00040000001B5000","fromUid":"ééé","toUid":"alice002","fileCount":1}"#
-            )
+            parse_pending_swap_journal(&format!(
+                r#"{{"schemaVersion":2,"phase":"STAGED_A","mediaType":1,"titleIdHex":"00040000001B5000","fromUid":"ééé","toUid":"alice002","outgoingSha256":"{sha_a}","incomingSha256":"{sha_b}","fileCount":1}}"#
+            ))
             .is_err()
         );
         assert!(
-            parse_pending_swap_journal(
-                r#"{"schemaVersion":2,"phase":"STAGED_A","mediaType":1,"titleIdHex":"00040000001B5000","fromUid":"owner001","toUid":"owner001","fileCount":1}"#
-            )
+            parse_pending_swap_journal(&format!(
+                r#"{{"schemaVersion":2,"phase":"STAGED_A","mediaType":1,"titleIdHex":"00040000001B5000","fromUid":"owner001","toUid":"owner001","outgoingSha256":"{sha_a}","incomingSha256":"{sha_b}","fileCount":1}}"#
+            ))
             .is_err()
         );
 
@@ -2743,10 +3154,89 @@ mod tests {
         ] {
             let mut p = default_owner_profile();
             p.exit_combo_keys = colliding;
-            clamp_user_profile(&mut p);
+            let warns = clamp_user_profile_with_warnings(&mut p);
+            assert!(!warns.is_empty(), "expected warning when resetting 0x{colliding:04X}");
             assert_eq!(p.exit_combo_keys, AURA_DEFAULT_QUICK_RETURN);
             assert!(validate_hotkey_set(p.exit_combo_keys, 0, 0).is_ok());
         }
+    }
+
+    #[test]
+    fn r2_core_regressions_over_limit_profiles_legacy_crc8_variants_raw_names_and_hotkey_diagnostics() {
+        // P1-09: >8 profiles MUST be rejected cleanly instead of truncated
+        let mut profiles = vec![default_owner_profile()];
+        for i in 1..=8 {
+            let mut p = default_owner_profile();
+            p.uid8 = format!("kid0000{i}");
+            p.display_name = format!("Kid {i}");
+            p.is_owner = false;
+            profiles.push(p);
+        }
+        let mut over_manifest = ProfilesManifest {
+            schema_version: PROFILES_SCHEMA_VERSION,
+            active_uid: "owner001".into(),
+            show_boot_picker: true,
+            profiles,
+        };
+        assert_eq!(over_manifest.profiles.len(), 9);
+        assert!(validate_and_normalize_manifest(&mut over_manifest).is_err());
+
+        // P0-10: Enumerate all 4 historical CRC-8 variants for Mario Kart DS
+        let aliases = enumerate_legacy_crc8_ds_sav_rel_paths(
+            "alice002",
+            "NTR-AMCE",
+            "/roms/nds/Mario Kart DS.nds",
+        )
+        .unwrap();
+        assert_eq!(
+            aliases,
+            vec![
+                "_aura/p/alice002/nds/AMCE_e9.sav".to_string(),
+                "_aura/p/alice002/nds/NTRA_e9.sav".to_string(),
+                "_aura/p/alice002/nds/AMCE_71.sav".to_string(),
+                "_aura/p/alice002/nds/NTRA_71.sav".to_string(),
+            ]
+        );
+
+        // P2-08: Leading/trailing whitespace in valid entry names is NOT silently trimmed away
+        let spaced = vec![SaveTreeEntry {
+            rel_path: "/ spaced.bin".into(),
+            is_dir: false,
+            bytes: b"ABC".to_vec(),
+        }];
+        let unspaced = vec![SaveTreeEntry {
+            rel_path: "/spaced.bin".into(),
+            is_dir: false,
+            bytes: b"ABC".to_vec(),
+        }];
+        assert_ne!(
+            compute_3ds_save_tree_sha256(&spaced).unwrap(),
+            compute_3ds_save_tree_sha256(&unspaced).unwrap()
+        );
+
+        // P2-11: inspect_profiles surfaces diagnostic warning when 0x030C is reset
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("_aura/profiles")).unwrap();
+        let mut owner = default_owner_profile();
+        owner.exit_combo_keys = AURA_KEY_SDK_SOFT_RESET;
+        let m = ProfilesManifest {
+            schema_version: PROFILES_SCHEMA_VERSION,
+            active_uid: "owner001".into(),
+            show_boot_picker: true,
+            profiles: vec![owner],
+        };
+        fs::write(
+            root.join(PROFILES_MANIFEST_REL),
+            serde_json::to_string_pretty(&m).unwrap(),
+        )
+        .unwrap();
+        let inv = inspect_profiles(root).unwrap();
+        assert_eq!(
+            inv.manifest.profiles[0].exit_combo_keys,
+            AURA_DEFAULT_QUICK_RETURN
+        );
+        assert!(inv.warnings.iter().any(|w| w.contains("0x030C")));
     }
 
     #[test]

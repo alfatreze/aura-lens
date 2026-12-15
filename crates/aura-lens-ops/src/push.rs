@@ -5,10 +5,14 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::env;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+const MAX_CONTROL_LINE_BYTES: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -334,6 +338,19 @@ fn generate_nonce() -> Result<[u8; 8], String> {
     Ok(nonce)
 }
 
+pub fn expected_push_accept(
+    pairing_code: &str,
+    nonce: &[u8; 8],
+    payload_sha256: &[u8; 32],
+) -> String {
+    let mut msg = Vec::with_capacity(14 + 8 + 32);
+    msg.extend_from_slice(b"AURA_ACCEPT_V2");
+    msg.extend_from_slice(nonce);
+    msg.extend_from_slice(payload_sha256);
+    let mac = hmac_sha256(pairing_code.as_bytes(), &msg);
+    format!("ACCEPT:{}", hex_encode_32(&mac))
+}
+
 pub fn expected_push_ack(
     pairing_code: &str,
     nonce: &[u8; 8],
@@ -345,6 +362,46 @@ pub fn expected_push_ack(
     msg.extend_from_slice(payload_sha256);
     let mac = hmac_sha256(pairing_code.as_bytes(), &msg);
     format!("OK:{}", hex_encode_32(&mac))
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_len: usize) -> std::io::Result<String> {
+    let mut buf = Vec::with_capacity(128);
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            if buf.is_empty() {
+                return Err(std::io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "Connection closed before receiving response line",
+                ));
+            }
+            break;
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len() + take > max_len {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("Control line exceeded {max_len} byte limit"),
+                ));
+            }
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            break;
+        } else {
+            let take = avail.len();
+            if buf.len() + take > max_len {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("Control line exceeded {max_len} byte limit"),
+                ));
+            }
+            buf.extend_from_slice(avail);
+            reader.consume(take);
+        }
+    }
+    String::from_utf8(buf)
+        .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, format!("Invalid UTF-8 line: {e}")))
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -500,6 +557,7 @@ where
         0
     };
     let nonce = generate_nonce()?;
+    let expected_accept = expected_push_accept(pairing_code, &nonce, &sha256);
     let expected_ack = expected_push_ack(pairing_code, &nonce, &sha256);
     let header = encode_push_v2_header(
         kind,
@@ -526,18 +584,22 @@ where
         .flush()
         .map_err(|e| format!("Failed flushing v2 header: {e}"))?;
 
-    // Wait for explicit Tap-to-Accept confirmation ("ACCEPT\n") before streaming payload.
+    // Wait for authenticated Tap-to-Accept confirmation ("ACCEPT:<64-hex>\n") before streaming payload.
     let mut reader = BufReader::new(
         stream
             .try_clone()
             .map_err(|e| format!("Failed cloning TCP stream: {e}"))?,
     );
-    let mut gate_line = String::new();
-    reader
-        .read_line(&mut gate_line)
-        .map_err(|e| format!("Timed out waiting for 3DS Tap-to-Accept: {e}"))?;
-    if gate_line.trim() != "ACCEPT" {
-        return Err(format!("Aura 3DS declined push: {}", gate_line.trim()));
+    let gate_line = read_bounded_line(&mut reader, MAX_CONTROL_LINE_BYTES)
+        .map_err(|e| format!("Timed out or failed waiting for 3DS Tap-to-Accept: {e}"))?;
+    let gate_trimmed = gate_line.trim();
+    if gate_trimmed.starts_with("ERR:") {
+        return Err(format!("Aura 3DS declined push: {gate_trimmed}"));
+    }
+    if !constant_time_eq(gate_trimmed.as_bytes(), expected_accept.as_bytes()) {
+        return Err(format!(
+            "Aura 3DS failed Tap-to-Accept authentication: {gate_trimmed}"
+        ));
     }
 
     let mut f = File::open(file_path)
@@ -561,16 +623,38 @@ where
         .flush()
         .map_err(|e| format!("Failed flushing TCP stream: {e}"))?;
 
-    let mut ack = String::new();
-    reader
-        .read_line(&mut ack)
-        .map_err(|e| format!("Failed waiting for Aura 3DS final verification: {e}"))?;
-    let trimmed = ack.trim().to_string();
-    if !constant_time_eq(trimmed.as_bytes(), expected_ack.as_bytes()) {
-        return Err(format!(
-            "Aura 3DS rejected push or failed ACK authentication: {trimmed}"
-        ));
-    }
+    let final_ack = {
+        const MAX_VERIFYING_HEARTBEATS: usize = 120;
+        let mut ack_out = None;
+        for _ in 0..MAX_VERIFYING_HEARTBEATS {
+            let line = match read_bounded_line(&mut reader, MAX_CONTROL_LINE_BYTES) {
+                Ok(l) => l,
+                Err(e) => {
+                    return Err(format!(
+                        "UnknownCommit: Transfer of '{wire_filename}' finished streaming ({sent} bytes), \
+but the 3DS connection timed out or dropped before final ACK ({e}). \
+Inspect your 3DS Receive sheet / SD card before retrying."
+                    ));
+                }
+            };
+            let trimmed = line.trim().to_string();
+            if trimmed == "VERIFYING" {
+                continue;
+            }
+            if !constant_time_eq(trimmed.as_bytes(), expected_ack.as_bytes()) {
+                return Err(format!(
+                    "Aura 3DS rejected push or failed ACK authentication: {trimmed}"
+                ));
+            }
+            ack_out = Some(trimmed);
+            break;
+        }
+        ack_out.ok_or_else(|| {
+            format!(
+                "UnknownCommit: 3DS exceeded VERIFYING heartbeat limit while committing '{wire_filename}'."
+            )
+        })?
+    };
 
     Ok(PushReport {
         host_port: addr,
@@ -579,7 +663,7 @@ where
         title_id: (title_id != 0).then(|| format!("{title_id:016X}")),
         bytes_sent: sent,
         sha256_hex,
-        server_ack: trimmed,
+        server_ack: final_ack,
     })
 }
 
@@ -747,32 +831,35 @@ pub fn detect_local_aura_twl_bridge_build() -> Option<String> {
     None
 }
 
-fn copy_verified_atomic(src: &Path, dest: &Path) -> Result<(), String> {
-    let bytes = fs::read(src)
-        .map_err(|e| format!("Failed reading {}: {e}", src.display()))?;
-    let expected: [u8; 32] = Sha256::digest(&bytes).into();
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
-    }
-    let tmp = dest.with_extension("part");
+struct BundleStageItem {
+    rel: &'static str,
+    bytes: Vec<u8>,
+    expected_sha: [u8; 32],
+    staged_path: PathBuf,
+    dest_path: PathBuf,
+    backup_path: PathBuf,
+    had_prev: bool,
+    promoted: bool,
+}
+
+fn write_and_verify_in_stage(path: &Path, bytes: &[u8], expected: &[u8; 32]) -> Result<(), String> {
     {
-        let mut f = File::create(&tmp)
-            .map_err(|e| format!("Failed creating {}: {e}", tmp.display()))?;
-        f.write_all(&bytes)
-            .map_err(|e| format!("Failed writing {}: {e}", tmp.display()))?;
+        let mut f = File::create(path)
+            .map_err(|e| format!("Failed creating staged file {}: {e}", path.display()))?;
+        f.write_all(bytes)
+            .map_err(|e| format!("Failed writing staged file {}: {e}", path.display()))?;
         f.sync_all()
-            .map_err(|e| format!("Failed syncing {}: {e}", tmp.display()))?;
+            .map_err(|e| format!("Failed syncing staged file {}: {e}", path.display()))?;
     }
-    let readback = fs::read(&tmp)
-        .map_err(|e| format!("Failed verifying {}: {e}", tmp.display()))?;
+    let readback = fs::read(path)
+        .map_err(|e| format!("Failed verifying staged file {}: {e}", path.display()))?;
     let actual: [u8; 32] = Sha256::digest(&readback).into();
-    if actual != expected {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("SHA-256 readback mismatch staging {}", dest.display()));
+    if readback.len() != bytes.len() || actual != *expected {
+        return Err(format!(
+            "SHA-256 readback mismatch staging {}",
+            path.display()
+        ));
     }
-    fs::rename(&tmp, dest)
-        .map_err(|e| format!("Failed finalizing {}: {e}", dest.display()))?;
     Ok(())
 }
 
@@ -786,37 +873,160 @@ pub fn stage_aura_3ds_bundle_from_paths(
         return Err(format!("SD card folder not found: {}", card_path.display()));
     }
     if dsx_opt.is_none() && cia_opt.is_none() && twl_bridge_opt.is_none() {
-        return Err("No Aura 3DS binaries (.3dsx, .cia, or AURA_TWL_BRIDGE.nds) were found to stage.".into());
+        return Err(
+            "No Aura 3DS binaries (.3dsx, .cia, or AURA_TWL_BRIDGE.nds) were found to stage."
+                .into(),
+        );
     }
 
     let _guard = VolumeWriteGuard::acquire(card_path)?;
-    let mut staged_3dsx_rel = None;
-    let mut staged_cia_rel = None;
-    let mut staged_twl_bridge_rel = None;
 
+    let aura_dir = card_path.join("_aura");
+    fs::create_dir_all(&aura_dir)
+        .map_err(|e| format!("Failed creating {}: {e}", aura_dir.display()))?;
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let staging_dir = aura_dir.join(format!(".stage_bundle_{}_{seq}", std::process::id()));
+    if fs::symlink_metadata(&staging_dir).is_ok() {
+        return Err(format!(
+            "Staging collision at {}",
+            staging_dir.display()
+        ));
+    }
+    fs::create_dir_all(&staging_dir)
+        .map_err(|e| format!("Failed creating bundle staging dir {}: {e}", staging_dir.display()))?;
+
+    let mut specs: Vec<(&'static str, &Path)> = Vec::new();
     if let Some(dsx) = dsx_opt {
-        let rel = "3ds/Aura/Aura.3dsx";
-        copy_verified_atomic(dsx, &card_path.join(rel))?;
-        staged_3dsx_rel = Some(rel.to_string());
+        specs.push(("3ds/Aura/Aura.3dsx", dsx));
     }
     if let Some(cia) = cia_opt {
-        let rel = "cias/Aura.cia";
-        copy_verified_atomic(cia, &card_path.join(rel))?;
-        staged_cia_rel = Some(rel.to_string());
+        specs.push(("cias/Aura.cia", cia));
     }
     if let Some(bridge) = twl_bridge_opt {
-        let rel = "_aura/AURA_TWL_BRIDGE.nds";
-        copy_verified_atomic(bridge, &card_path.join(rel))?;
-        staged_twl_bridge_rel = Some(rel.to_string());
+        specs.push(("_aura/AURA_TWL_BRIDGE.nds", bridge));
     }
 
-    Ok(AuraStageReport {
-        card_path: card_path.display().to_string(),
-        staged_3dsx_rel,
-        staged_cia_rel,
-        staged_twl_bridge_rel,
-        sha256_verified: true,
-    })
+    let outcome: Result<AuraStageReport, String> = (|| {
+        let mut items: Vec<BundleStageItem> = Vec::with_capacity(specs.len());
+        for (idx, (rel, src)) in specs.iter().enumerate() {
+            let bytes = fs::read(src)
+                .map_err(|e| format!("Failed reading {}: {e}", src.display()))?;
+            if bytes.is_empty() {
+                return Err(format!("Refusing to stage empty file {}", src.display()));
+            }
+            let expected_sha: [u8; 32] = Sha256::digest(&bytes).into();
+            let staged_path = staging_dir.join(format!("new_{idx}.part"));
+            write_and_verify_in_stage(&staged_path, &bytes, &expected_sha)?;
+            let dest_path = card_path.join(rel);
+            let backup_path = staging_dir.join(format!("bak_{idx}.prev"));
+            items.push(BundleStageItem {
+                rel,
+                bytes,
+                expected_sha,
+                staged_path,
+                dest_path,
+                backup_path,
+                had_prev: false,
+                promoted: false,
+            });
+        }
+
+        // Preserve any prior copies before promoting any file, and promote atomically across all targets.
+        let promote_res: Result<(), String> = (|| {
+            for item in &mut items {
+                if let Some(parent) = item.dest_path.parent() {
+                    fs::create_dir_all(parent).map_err(|e| {
+                        format!("Failed creating destination dir {}: {e}", parent.display())
+                    })?;
+                }
+                match fs::symlink_metadata(&item.dest_path) {
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(format!(
+                            "Failed inspecting destination {}: {e}",
+                            item.dest_path.display()
+                        ));
+                    }
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.is_file() {
+                            return Err(format!(
+                                "Destination {} exists and is not a regular file.",
+                                item.dest_path.display()
+                            ));
+                        }
+                        fs::rename(&item.dest_path, &item.backup_path).map_err(|e| {
+                            format!(
+                                "Failed backing up existing {}: {e}",
+                                item.dest_path.display()
+                            )
+                        })?;
+                        item.had_prev = true;
+                    }
+                }
+            }
+
+            for item in &mut items {
+                fs::rename(&item.staged_path, &item.dest_path).map_err(|e| {
+                    format!(
+                        "Failed finalizing {}: {e}",
+                        item.dest_path.display()
+                    )
+                })?;
+                item.promoted = true;
+
+                let readback = fs::read(&item.dest_path).map_err(|e| {
+                    format!(
+                        "Failed verifying finalized {}: {e}",
+                        item.dest_path.display()
+                    )
+                })?;
+                let actual: [u8; 32] = Sha256::digest(&readback).into();
+                if readback.len() != item.bytes.len() || actual != item.expected_sha {
+                    return Err(format!(
+                        "Post-promotion SHA-256 verification failed for {}",
+                        item.dest_path.display()
+                    ));
+                }
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = promote_res {
+            for item in items.iter().rev() {
+                if item.promoted {
+                    let _ = fs::remove_file(&item.dest_path);
+                }
+                if item.had_prev && item.backup_path.is_file() {
+                    let _ = fs::rename(&item.backup_path, &item.dest_path);
+                }
+            }
+            return Err(err);
+        }
+
+        let staged_3dsx_rel = items
+            .iter()
+            .find(|i| i.rel == "3ds/Aura/Aura.3dsx")
+            .map(|i| i.rel.to_string());
+        let staged_cia_rel = items
+            .iter()
+            .find(|i| i.rel == "cias/Aura.cia")
+            .map(|i| i.rel.to_string());
+        let staged_twl_bridge_rel = items
+            .iter()
+            .find(|i| i.rel == "_aura/AURA_TWL_BRIDGE.nds")
+            .map(|i| i.rel.to_string());
+
+        Ok(AuraStageReport {
+            card_path: card_path.display().to_string(),
+            staged_3dsx_rel,
+            staged_cia_rel,
+            staged_twl_bridge_rel,
+            sha256_verified: true,
+        })
+    })();
+
+    let _ = fs::remove_dir_all(&staging_dir);
+    outcome
 }
 
 /// Atomically stages Aura.3dsx (`/3ds/Aura/Aura.3dsx`), Aura.cia (`/cias/Aura.cia`),
@@ -950,7 +1160,8 @@ mod tests {
             mac_msg.extend_from_slice(&name_buf);
             assert_eq!(hmac_sha256(b"654321", &mac_msg), hdr[64..96]);
 
-            sock.write_all(b"ACCEPT\n").unwrap();
+            let accept = expected_push_accept("654321", &nonce, &expected_sha);
+            sock.write_all(format!("{accept}\n").as_bytes()).unwrap();
 
             let mut rx_payload = vec![0u8; size as usize];
             sock.read_exact(&mut rx_payload).unwrap();
@@ -1083,11 +1294,14 @@ mod tests {
                 let size = u64::from_be_bytes(hdr[8..16].try_into().unwrap());
                 let mut nonce = [0u8; 8];
                 nonce.copy_from_slice(&hdr[24..32]);
+                let mut hdr_sha = [0u8; 32];
+                hdr_sha.copy_from_slice(&hdr[32..64]);
                 let mut name_buf = vec![0u8; name_len];
                 sock.read_exact(&mut name_buf).unwrap();
                 received_kinds.push(hdr[5]);
                 received_names.push(String::from_utf8(name_buf).unwrap());
-                sock.write_all(b"ACCEPT\n").unwrap();
+                let accept = expected_push_accept("123456", &nonce, &hdr_sha);
+                sock.write_all(format!("{accept}\n").as_bytes()).unwrap();
                 let mut payload = vec![0u8; size as usize];
                 sock.read_exact(&mut payload).unwrap();
                 let sha: [u8; 32] = Sha256::digest(&payload).into();
@@ -1123,9 +1337,14 @@ mod tests {
             sock.read_exact(&mut hdr).unwrap();
             let name_len = u16::from_be_bytes([hdr[6], hdr[7]]) as usize;
             let size = u64::from_be_bytes(hdr[8..16].try_into().unwrap());
+            let mut nonce = [0u8; 8];
+            nonce.copy_from_slice(&hdr[24..32]);
+            let mut hdr_sha = [0u8; 32];
+            hdr_sha.copy_from_slice(&hdr[32..64]);
             let mut drain = vec![0u8; name_len];
             sock.read_exact(&mut drain).unwrap();
-            sock.write_all(b"ACCEPT\n").unwrap();
+            let accept = expected_push_accept("123456", &nonce, &hdr_sha);
+            sock.write_all(format!("{accept}\n").as_bytes()).unwrap();
             let mut payload = vec![0u8; size as usize];
             sock.read_exact(&mut payload).unwrap();
             sock.write_all(b"OK\n").unwrap();
@@ -1143,9 +1362,14 @@ mod tests {
             sock.read_exact(&mut hdr).unwrap();
             let name_len = u16::from_be_bytes([hdr[6], hdr[7]]) as usize;
             let size = u64::from_be_bytes(hdr[8..16].try_into().unwrap());
+            let mut nonce = [0u8; 8];
+            nonce.copy_from_slice(&hdr[24..32]);
+            let mut hdr_sha = [0u8; 32];
+            hdr_sha.copy_from_slice(&hdr[32..64]);
             let mut drain = vec![0u8; name_len];
             sock.read_exact(&mut drain).unwrap();
-            sock.write_all(b"ACCEPT\n").unwrap();
+            let accept = expected_push_accept("123456", &nonce, &hdr_sha);
+            sock.write_all(format!("{accept}\n").as_bytes()).unwrap();
             let mut payload = vec![0u8; size as usize];
             sock.read_exact(&mut payload).unwrap();
             let fake_ack = format!("OK:{}", "00".repeat(32));
@@ -1234,10 +1458,13 @@ mod tests {
                 let size = u64::from_be_bytes(hdr[8..16].try_into().unwrap());
                 let mut nonce = [0u8; 8];
                 nonce.copy_from_slice(&hdr[24..32]);
+                let mut hdr_sha = [0u8; 32];
+                hdr_sha.copy_from_slice(&hdr[32..64]);
                 let mut name_buf = vec![0u8; name_len];
                 sock.read_exact(&mut name_buf).unwrap();
                 received.push((hdr[5], String::from_utf8(name_buf).unwrap()));
-                sock.write_all(b"ACCEPT\n").unwrap();
+                let accept = expected_push_accept("123456", &nonce, &hdr_sha);
+                sock.write_all(format!("{accept}\n").as_bytes()).unwrap();
                 let mut payload = vec![0u8; size as usize];
                 sock.read_exact(&mut payload).unwrap();
                 let sha: [u8; 32] = Sha256::digest(&payload).into();
@@ -1289,6 +1516,126 @@ mod tests {
             fs::read(sd.join("_aura/AURA_TWL_BRIDGE.nds")).unwrap(),
             b"TWL_BRIDGE_BYTES"
         );
+    }
+
+    #[test]
+    fn p1_11_and_r2_11_accept_hmac_verifying_heartbeats_bounded_lines_and_unknown_commit() {
+        let td = TempDir::new().unwrap();
+        let nds_path = td.path().join("Demo.nds");
+        fs::write(&nds_path, b"NDS_HEARTBEAT_DATA").unwrap();
+
+        // 1. Bare unauthenticated ACCEPT\n MUST be rejected before streaming
+        let listener1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr1 = listener1.local_addr().unwrap();
+        let h1 = thread::spawn(move || {
+            let (mut sock, _) = listener1.accept().unwrap();
+            let mut hdr = [0u8; PUSH_V2_HEADER_SIZE];
+            sock.read_exact(&mut hdr).unwrap();
+            let name_len = u16::from_be_bytes([hdr[6], hdr[7]]) as usize;
+            let mut name_buf = vec![0u8; name_len];
+            sock.read_exact(&mut name_buf).unwrap();
+            sock.write_all(b"ACCEPT\n").unwrap();
+        });
+        let err1 = push_file_to_3ds(&addr1.to_string(), "123456", &nds_path, |_, _| {}).unwrap_err();
+        h1.join().unwrap();
+        assert!(err1.contains("Tap-to-Accept authentication"));
+
+        // 2. Authenticated ACCEPT:<hmac> + VERIFYING heartbeats + OK:<hmac> succeeds cleanly
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let h2 = thread::spawn(move || {
+            let (mut sock, _) = listener2.accept().unwrap();
+            let mut hdr = [0u8; PUSH_V2_HEADER_SIZE];
+            sock.read_exact(&mut hdr).unwrap();
+            let name_len = u16::from_be_bytes([hdr[6], hdr[7]]) as usize;
+            let size = u64::from_be_bytes(hdr[8..16].try_into().unwrap());
+            let mut nonce = [0u8; 8];
+            nonce.copy_from_slice(&hdr[24..32]);
+            let mut hdr_sha = [0u8; 32];
+            hdr_sha.copy_from_slice(&hdr[32..64]);
+            let mut name_buf = vec![0u8; name_len];
+            sock.read_exact(&mut name_buf).unwrap();
+
+            let accept = expected_push_accept("123456", &nonce, &hdr_sha);
+            sock.write_all(format!("{accept}\n").as_bytes()).unwrap();
+
+            let mut payload = vec![0u8; size as usize];
+            sock.read_exact(&mut payload).unwrap();
+            let actual_sha: [u8; 32] = Sha256::digest(&payload).into();
+            sock.write_all(b"VERIFYING\nVERIFYING\n").unwrap();
+            let ack = expected_push_ack("123456", &nonce, &actual_sha);
+            sock.write_all(format!("{ack}\n").as_bytes()).unwrap();
+            ack
+        });
+        let rep = push_file_to_3ds(&addr2.to_string(), "123456", &nds_path, |_, _| {}).unwrap();
+        let expected_ack = h2.join().unwrap();
+        assert_eq!(rep.server_ack, expected_ack);
+
+        // 3. Disconnect/EOF after payload streaming returns explicit UnknownCommit
+        let listener3 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr3 = listener3.local_addr().unwrap();
+        let h3 = thread::spawn(move || {
+            let (mut sock, _) = listener3.accept().unwrap();
+            let mut hdr = [0u8; PUSH_V2_HEADER_SIZE];
+            sock.read_exact(&mut hdr).unwrap();
+            let name_len = u16::from_be_bytes([hdr[6], hdr[7]]) as usize;
+            let size = u64::from_be_bytes(hdr[8..16].try_into().unwrap());
+            let mut nonce = [0u8; 8];
+            nonce.copy_from_slice(&hdr[24..32]);
+            let mut hdr_sha = [0u8; 32];
+            hdr_sha.copy_from_slice(&hdr[32..64]);
+            let mut name_buf = vec![0u8; name_len];
+            sock.read_exact(&mut name_buf).unwrap();
+
+            let accept = expected_push_accept("123456", &nonce, &hdr_sha);
+            sock.write_all(format!("{accept}\n").as_bytes()).unwrap();
+
+            let mut payload = vec![0u8; size as usize];
+            sock.read_exact(&mut payload).unwrap();
+            sock.write_all(b"VERIFYING\n").unwrap();
+            drop(sock);
+        });
+        let err3 = push_file_to_3ds(&addr3.to_string(), "123456", &nds_path, |_, _| {}).unwrap_err();
+        h3.join().unwrap();
+        assert!(err3.contains("UnknownCommit"));
+
+        // 4. Bounded line reader rejects oversized control lines (> 256 bytes)
+        let oversized = vec![b'A'; 300];
+        let mut cursor = std::io::Cursor::new(oversized);
+        assert!(read_bounded_line(&mut cursor, MAX_CONTROL_LINE_BYTES).is_err());
+    }
+
+    #[test]
+    fn r2_09_bundle_staging_rolls_back_all_targets_without_touching_part_siblings() {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("src");
+        let sd = dir.path().join("sd");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(sd.join("3ds/Aura")).unwrap();
+        fs::create_dir_all(sd.join("cias/Aura.cia")).unwrap(); // Directory blocks promotion of 2nd artifact!
+
+        // Existing target 1 + unrelated Aura.part sibling must both remain untouched if bundle promotion fails
+        fs::write(sd.join("3ds/Aura/Aura.3dsx"), b"OLD_3DSX").unwrap();
+        fs::write(sd.join("3ds/Aura/Aura.part"), b"KEEP_UNRELATED_PART").unwrap();
+
+        let dsx = src.join("Aura.3dsx");
+        let cia = src.join("Aura.cia");
+        let bridge = src.join("AURA_TWL_BRIDGE.nds");
+        fs::write(&dsx, b"NEW_3DSX").unwrap();
+        fs::write(&cia, b"NEW_CIA").unwrap();
+        fs::write(&bridge, b"NEW_BRIDGE").unwrap();
+
+        let err = stage_aura_3ds_bundle_from_paths(&sd, Some(&dsx), Some(&cia), Some(&bridge))
+            .unwrap_err();
+        assert!(!err.is_empty());
+
+        // Prior 3dsx MUST be rolled back intact, no partial bridge written, and .part sibling untouched
+        assert_eq!(fs::read(sd.join("3ds/Aura/Aura.3dsx")).unwrap(), b"OLD_3DSX");
+        assert_eq!(
+            fs::read(sd.join("3ds/Aura/Aura.part")).unwrap(),
+            b"KEEP_UNRELATED_PART"
+        );
+        assert!(!sd.join("_aura/AURA_TWL_BRIDGE.nds").exists());
     }
 
     #[test]

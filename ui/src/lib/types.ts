@@ -248,6 +248,7 @@ export interface BackupReport {
   backup_dir: string;
   backup_mode: BackupMode;
   files_copied: number;
+  files_verified: number;
   files_skipped: number;
   files_total: number;
   bytes_copied: number;
@@ -256,6 +257,13 @@ export interface BackupReport {
   resumed: boolean;
   manifest_path: string | null;
   paused_reason: string | null;
+}
+
+export interface ActiveVolumeJobInfo {
+  volumeKey: string;
+  operation: string;
+  startedUnix: number;
+  timedOut: boolean;
 }
 
 export interface ExecutedOpRecord {
@@ -727,6 +735,13 @@ export interface ProfileInventoryItem {
   ctr_3ds_title_ids: string[];
 }
 
+export interface PendingQuarantineReconcileEntry {
+  titleIdHex: string;
+  assignedUid: string;
+  sha256: string;
+  quarantineDir: string;
+}
+
 export interface ProfilesInventory {
   card_path: string;
   manifest_exists: boolean;
@@ -737,6 +752,7 @@ export interface ProfilesInventory {
   active3dsOwners: ActiveSaveOwnerRecord[];
   pendingSwapJournal: PendingSwapJournal | null;
   quarantinedSaves: QuarantinedSaveEntry[];
+  pendingQuarantineReconcile?: PendingQuarantineReconcileEntry[];
 }
 
 export interface SaveTransferReport {

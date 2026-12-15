@@ -3,12 +3,12 @@ use crate::github::{
     build_client, cached_artifact_path, download_and_cache, fetch_akmenu_next_asset_by_id,
     fetch_latest_release, fetch_pico_loader_asset, fetch_sanrax_ysmenu_asset,
 };
-use crate::loaders::install_pico_loader_binaries_tx;
+use crate::loaders::install_pico_loader_binaries_tx_inner;
 use aura_lens_core::{
     BootHotkey, CatalogShellSpec, DeviceTarget, ShellEntry, ShellFamily, SwitcherConfig,
     SwitcherStatus, boot_entry_rel_path, builtin_shell_catalog, contains_switcher_marker,
-    inspect_switcher as core_inspect_switcher, is_ysmenu_brick_risk, sanitize_shell_id,
-    sha256_hex, validate_rel_path, validate_switcher_config,
+    inspect_switcher as core_inspect_switcher, is_ysmenu_brick_risk, parse_pico_loader_images,
+    sanitize_shell_id, sha256_hex, validate_rel_path, validate_switcher_config,
 };
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -29,13 +29,18 @@ pub struct EmbeddedSwitcherManifest {
     pub artifact: String,
     pub source_repo: String,
     pub source_head: String,
+    pub aura_core_head: String,
     pub protocol_version: u32,
     pub size_bytes: u64,
     pub sha256: String,
 }
 
+fn is_valid_git_sha_hex(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// Verifies the embedded `LUMEN_SWITCHER.nds` binary against `packs/lumen/manifest.json`
-/// (`sha256`, exact byte size, and protocol version).
+/// (`sha256`, exact byte size, source commit SHAs, and protocol version).
 pub fn verify_embedded_switcher_artifact() -> Result<EmbeddedSwitcherManifest, String> {
     let manifest: EmbeddedSwitcherManifest = serde_json::from_str(EMBEDDED_SWITCHER_MANIFEST_JSON)
         .map_err(|e| format!("Invalid packs/lumen/manifest.json: {e}"))?;
@@ -50,6 +55,14 @@ pub fn verify_embedded_switcher_artifact() -> Result<EmbeddedSwitcherManifest, S
         return Err(format!(
             "Unexpected embedded switcher manifest metadata (repo={}, protocolVersion={})",
             manifest.source_repo, manifest.protocol_version
+        ));
+    }
+    if !is_valid_git_sha_hex(&manifest.source_head)
+        || !is_valid_git_sha_hex(&manifest.aura_core_head)
+    {
+        return Err(format!(
+            "Invalid or missing 40-char lowercase git commit SHA in packs/lumen/manifest.json (sourceHead='{}', auraCoreHead='{}')",
+            manifest.source_head, manifest.aura_core_head
         ));
     }
 
@@ -325,9 +338,21 @@ fn find_first_matching_file(dir: &Path, matcher: &dyn Fn(&str) -> bool) -> Optio
     None
 }
 
-/// Extracts a Pico-Loader ZIP archive onto `card_path`, routing `picoLoader9.bin` and
-/// `picoLoader7.bin` exclusively through the unified v2 `_lumen/.pico_swap.json` transaction
-/// protocol while preserving existing user files under `/_pico/`.
+fn is_allowlisted_pico_zip_entry(rel: &str) -> bool {
+    matches!(
+        rel,
+        "_pico/picoLoader9.bin"
+            | "_pico/picoLoader7.bin"
+            | "_pico/aplist.bin"
+            | "_pico/patchlist.bin"
+            | "_pico/savelist.bin"
+    )
+}
+
+/// Extracts a Pico-Loader ZIP archive onto `card_path`, allowlisting only Pico-Loader runtime/list
+/// binaries (`P1-15`), validating ARM9/ARM7 images before touching `/_pico/`, and coordinating
+/// `picoLoader9.bin`, `picoLoader7.bin`, and support list binaries inside the `VolumeWriteGuard`
+/// transaction boundary.
 pub fn install_pico_loader_zip_to_card(
     zip_path: &Path,
     card_path: &Path,
@@ -354,35 +379,30 @@ pub fn install_pico_loader_zip_to_card(
             continue;
         }
 
-        let dest_rel = if norm.starts_with("_pico/") {
-            Some(norm.clone())
-        } else if !norm.contains('/')
-            && matches!(
-                norm.as_str(),
-                "picoLoader7.bin" | "picoLoader9.bin" | "aplist.bin" | "patchlist.bin" | "savelist.bin"
-            )
-        {
-            Some(format!("_pico/{norm}"))
+        let candidate_rel = if norm.starts_with("_pico/") {
+            norm.clone()
+        } else if !norm.contains('/') {
+            format!("_pico/{norm}")
         } else {
-            None
-        };
-
-        let Some(dest_rel) = dest_rel else {
             continue;
         };
-        validate_rel_path(&dest_rel).map_err(|e| e.message)?;
+
+        if !is_allowlisted_pico_zip_entry(&candidate_rel) {
+            continue;
+        }
+        validate_rel_path(&candidate_rel).map_err(|e| e.message)?;
 
         let mut buf = Vec::new();
         entry
             .read_to_end(&mut buf)
             .map_err(|e| format!("Failed reading archive entry {}: {e}", entry.name()))?;
 
-        if dest_rel == "_pico/picoLoader9.bin" {
+        if candidate_rel == "_pico/picoLoader9.bin" {
             loader_9 = Some(buf);
-        } else if dest_rel == "_pico/picoLoader7.bin" {
+        } else if candidate_rel == "_pico/picoLoader7.bin" {
             loader_7 = Some(buf);
         } else {
-            support_files.push((dest_rel, buf));
+            support_files.push((candidate_rel, buf));
         }
     }
 
@@ -399,11 +419,53 @@ pub fn install_pico_loader_zip_to_card(
         )
     })?;
 
-    for (rel, bytes) in support_files {
-        atomic_write_bytes(&card_path.join(&rel), &bytes)?;
+    // Validate incoming pair BEFORE touching /_pico/ or support list binaries.
+    parse_pico_loader_images(&bytes_9, &bytes_7).map_err(|e| {
+        format!(
+            "Pico-Loader archive {} failed image header verification: {}",
+            zip_path.display(),
+            e.message
+        )
+    })?;
+
+    let _guard = VolumeWriteGuard::acquire(card_path)?;
+
+    // Coordinate core loader pair swap first; support files are snapshotted & rolled back if any write fails.
+    let mut prev_support: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
+    for (rel, _) in &support_files {
+        let abs = card_path.join(rel);
+        let prev = match fs::symlink_metadata(&abs) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => Some(
+                fs::read(&abs)
+                    .map_err(|e| format!("Failed reading existing {}: {e}", abs.display()))?,
+            ),
+            Ok(_) => {
+                return Err(format!(
+                    "Existing support path {} is not a regular file.",
+                    abs.display()
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("Failed inspecting {}: {e}", abs.display())),
+        };
+        prev_support.push((abs, prev));
     }
 
-    install_pico_loader_binaries_tx(card_path, pack_id, &bytes_9, &bytes_7)
+    install_pico_loader_binaries_tx_inner(card_path, pack_id, &bytes_9, &bytes_7)?;
+
+    for (rel, bytes) in support_files {
+        if let Err(err) = atomic_write_bytes(&card_path.join(&rel), &bytes) {
+            for (abs, prev_opt) in prev_support {
+                if let Some(old) = prev_opt {
+                    let _ = atomic_write_bytes(&abs, &old);
+                } else {
+                    let _ = fs::remove_file(&abs);
+                }
+            }
+            return Err(err);
+        }
+    }
+    Ok(())
 }
 
 async fn ensure_pico_loader_runtime(
@@ -1049,6 +1111,8 @@ mod tests {
         assert_eq!(manifest.artifact, "LUMEN_SWITCHER.nds");
         assert_eq!(manifest.source_repo, "lumen");
         assert_eq!(manifest.protocol_version, 2);
+        assert_eq!(manifest.source_head.len(), 40);
+        assert_eq!(manifest.aura_core_head.len(), 40);
         assert_eq!(EMBEDDED_SWITCHER_NDS.len() as u64, manifest.size_bytes);
         assert_eq!(sha256_hex(EMBEDDED_SWITCHER_NDS), manifest.sha256);
     }
@@ -1099,6 +1163,54 @@ mod tests {
         assert!(backup_rel.starts_with("_lumen/backups/boot_"));
         assert!(backup_rel.ends_with("/_picoboot.nds"));
         assert_eq!(fs::read(card.join(&backup_rel)).unwrap(), old_boot);
+    }
+
+    #[test]
+    fn p1_15_zip_install_rejects_non_allowlisted_pico_files_and_bad_pair_before_writing_support() {
+        let dir = tempdir().unwrap();
+        let card = dir.path().join("card");
+        fs::create_dir_all(card.join("_pico")).unwrap();
+        fs::write(card.join("_pico/settings.json"), b"USER_SETTINGS").unwrap();
+        fs::write(card.join("_pico/aplist.bin"), b"OLD_APLIST").unwrap();
+
+        // 1. Archive with valid loaders + non-allowlisted _pico/settings.json -> only allowlisted files applied
+        let loader9 = vec![0x44u8; 1024];
+        let loader7 = make_loader7_bytes(PLOAD_ARM7_VRAM_BASE + 0x500, 4);
+        let good_zip = dir.path().join("good.zip");
+        {
+            let file = File::create(&good_zip).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+            zip.start_file("_pico/picoLoader9.bin", opts).unwrap();
+            zip.write_all(&loader9).unwrap();
+            zip.start_file("_pico/picoLoader7.bin", opts).unwrap();
+            zip.write_all(&loader7).unwrap();
+            zip.start_file("_pico/settings.json", opts).unwrap();
+            zip.write_all(b"OVERWRITE_ATTEMPT").unwrap();
+            zip.start_file("_pico/evil.bin", opts).unwrap();
+            zip.write_all(b"EVIL").unwrap();
+            zip.finish().unwrap();
+        }
+        install_pico_loader_zip_to_card(&good_zip, &card, "dspico").unwrap();
+        assert_eq!(fs::read(card.join("_pico/settings.json")).unwrap(), b"USER_SETTINGS");
+        assert!(!card.join("_pico/evil.bin").exists());
+
+        // 2. Archive with corrupt/blank ARM9 + new aplist.bin -> fails BEFORE mutating _pico/aplist.bin!
+        let bad_zip = dir.path().join("bad.zip");
+        {
+            let file = File::create(&bad_zip).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+            zip.start_file("picoLoader9.bin", opts).unwrap();
+            zip.write_all(&vec![0xFFu8; 1024]).unwrap();
+            zip.start_file("picoLoader7.bin", opts).unwrap();
+            zip.write_all(&loader7).unwrap();
+            zip.start_file("aplist.bin", opts).unwrap();
+            zip.write_all(b"NEW_APLIST_MUST_NOT_APPLY").unwrap();
+            zip.finish().unwrap();
+        }
+        assert!(install_pico_loader_zip_to_card(&bad_zip, &card, "bad").is_err());
+        assert_eq!(fs::read(card.join("_pico/aplist.bin")).unwrap(), b"OLD_APLIST");
     }
 
     #[derive(Debug, Deserialize)]
