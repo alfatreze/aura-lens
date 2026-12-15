@@ -7,6 +7,7 @@ pub mod health;
 pub mod loaders;
 pub mod memories;
 pub mod playcard;
+pub mod profiles;
 pub mod push;
 pub mod switcher;
 pub mod volumes;

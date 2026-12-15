@@ -650,6 +650,58 @@ export interface PicoLoaderInventory {
   warnings: string[];
 }
 
+export interface RgbColorDoc {
+  r: number;
+  g: number;
+  b: number;
+}
+
+export interface UserProfile {
+  uid8: string;
+  displayName: string;
+  avatarId: number;
+  accentColor: RgbColorDoc;
+  pinCombo: string;
+  themeId: string;
+  backdropFxId: string;
+  languageOverride: number;
+  exitComboKeys: number;
+  isOwner: boolean;
+}
+
+export interface ProfilesManifest {
+  schemaVersion: number;
+  activeUid: string;
+  showBootPicker: boolean;
+  profiles: UserProfile[];
+}
+
+export interface ProfileInventoryItem {
+  profile: UserProfile;
+  playtime_entries: number;
+  nds_save_count: number;
+  ctr_save_count: number;
+}
+
+export interface ProfilesInventory {
+  card_path: string;
+  manifest_exists: boolean;
+  manifest: ProfilesManifest;
+  items: ProfileInventoryItem[];
+  ignored_apple_double_count: number;
+  warnings: string[];
+}
+
+export interface SaveTransferReport {
+  from_uid8: string;
+  to_uid8: string;
+  source_rel_path: string;
+  dest_rel_path: string;
+  bytes_transferred: number;
+  sha256_hex: string;
+  moved: boolean;
+}
+
 export function formatBytes(bytes: number): string {
   if (!bytes || bytes <= 0) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];

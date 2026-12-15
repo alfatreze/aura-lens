@@ -39,6 +39,8 @@ import type {
   PackBundle,
   PicoLoaderInventory,
   PlayCardExportReport,
+  ProfileInventoryItem,
+  ProfilesInventory,
   ProgressEvent,
   PushReport,
   Region,
@@ -46,12 +48,14 @@ import type {
   SaveBackupInventory,
   SaveExportReport,
   SaveRestorePreview,
+  SaveTransferReport,
   ScreenshotGalleryReport,
   ScreenshotPullReport,
   ShellFamily,
   SwitcherConfig,
   SwitcherStatus,
   UpstreamCheckResult,
+  UserProfile,
   VolumeInfo,
 } from './types';
 
@@ -671,4 +675,162 @@ export async function switchPicoLoader(
 ): Promise<PicoLoaderInventory> {
   if (!isTauriRuntime()) return mockPicoLoaderInventory(cardPath, packId);
   return invoke<PicoLoaderInventory>('switch_pico_loader', { cardPath, packId });
+}
+
+const MOCK_PRESET_RGB = [
+  { r: 255, g: 141, b: 184 },
+  { r: 108, g: 184, b: 255 },
+  { r: 110, g: 227, b: 174 },
+  { r: 255, g: 197, b: 107 },
+  { r: 184, g: 146, b: 255 },
+  { r: 255, g: 123, b: 142 },
+];
+
+let mockProfileItems: ProfileInventoryItem[] = [
+  {
+    profile: {
+      uid8: 'owner001',
+      displayName: 'Owner',
+      avatarId: 0,
+      accentColor: MOCK_PRESET_RGB[0],
+      pinCombo: '',
+      themeId: 'sakura',
+      backdropFxId: 'prism-rays',
+      languageOverride: -1,
+      exitComboKeys: 0x0b80,
+      isOwner: true,
+    },
+    playtime_entries: 4,
+    nds_save_count: 6,
+    ctr_save_count: 2,
+  },
+];
+
+function buildMockProfilesInventory(cardPath: string): ProfilesInventory {
+  return {
+    card_path: cardPath,
+    manifest_exists: true,
+    manifest: {
+      schemaVersion: 1,
+      activeUid: mockProfileItems[0]?.profile.uid8 ?? 'owner001',
+      showBootPicker: true,
+      profiles: mockProfileItems.map((i) => i.profile),
+    },
+    items: mockProfileItems.map((i) => ({ ...i })),
+    ignored_apple_double_count: 0,
+    warnings: [],
+  };
+}
+
+export async function inspectProfiles(cardPath: string): Promise<ProfilesInventory> {
+  if (!isTauriRuntime()) return buildMockProfilesInventory(cardPath);
+  return invoke<ProfilesInventory>('inspect_profiles', { cardPath });
+}
+
+export async function createProfile(
+  cardPath: string,
+  displayName: string,
+  avatarId: number,
+  pinCombo: string,
+  themeId: string,
+  backdropFxId: string,
+): Promise<ProfilesInventory> {
+  if (!isTauriRuntime()) {
+    const clean = displayName.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 4).padEnd(4, 'p');
+    const uid8 = `${clean}${String(mockProfileItems.length + 1).padStart(4, '0')}`;
+    const avatar = Math.abs(avatarId) % 12;
+    mockProfileItems = [
+      ...mockProfileItems,
+      {
+        profile: {
+          uid8,
+          displayName: displayName.trim() || 'Player',
+          avatarId: avatar,
+          accentColor: MOCK_PRESET_RGB[avatar % MOCK_PRESET_RGB.length],
+          pinCombo: pinCombo.toUpperCase(),
+          themeId: themeId || 'sakura',
+          backdropFxId: backdropFxId || 'prism-rays',
+          languageOverride: -1,
+          exitComboKeys: 0x0b80,
+          isOwner: false,
+        },
+        playtime_entries: 0,
+        nds_save_count: 0,
+        ctr_save_count: 0,
+      },
+    ];
+    return buildMockProfilesInventory(cardPath);
+  }
+  return invoke<ProfilesInventory>('create_profile', {
+    cardPath,
+    displayName,
+    avatarId,
+    pinCombo,
+    themeId,
+    backdropFxId,
+  });
+}
+
+export async function updateProfile(
+  cardPath: string,
+  profile: UserProfile,
+): Promise<ProfilesInventory> {
+  if (!isTauriRuntime()) {
+    mockProfileItems = mockProfileItems.map((item) =>
+      item.profile.uid8 === profile.uid8
+        ? { ...item, profile: { ...profile, isOwner: item.profile.isOwner } }
+        : item,
+    );
+    return buildMockProfilesInventory(cardPath);
+  }
+  return invoke<ProfilesInventory>('update_profile', { cardPath, profile });
+}
+
+export async function deleteProfile(cardPath: string, uid8: string): Promise<ProfilesInventory> {
+  if (!isTauriRuntime()) {
+    const target = mockProfileItems.find((i) => i.profile.uid8 === uid8);
+    if (target?.profile.isOwner) {
+      throw new Error('Refusing to delete the Owner profile (isOwner == true).');
+    }
+    mockProfileItems = mockProfileItems.filter((i) => i.profile.uid8 !== uid8);
+    return buildMockProfilesInventory(cardPath);
+  }
+  return invoke<ProfilesInventory>('delete_profile', { cardPath, uid8 });
+}
+
+export async function transferProfileDsSave(
+  cardPath: string,
+  romRelPath: string,
+  gameCode: string,
+  fromUid8: string,
+  toUid8: string,
+  moveFile: boolean,
+): Promise<SaveTransferReport> {
+  if (!isTauriRuntime()) {
+    const code = (gameCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '') + 'XXXX').slice(0, 4);
+    const dest =
+      toUid8 === 'owner001'
+        ? romRelPath.replace(/\.[^/.]+$/, '.sav')
+        : `_aura/p/${toUid8}/nds/${code}_4f.sav`;
+    return {
+      from_uid8: fromUid8,
+      to_uid8: toUid8,
+      source_rel_path:
+        fromUid8 === 'owner001'
+          ? romRelPath.replace(/\.[^/.]+$/, '.sav')
+          : `_aura/p/${fromUid8}/nds/${code}_4f.sav`,
+      dest_rel_path: dest,
+      bytes_transferred: 32768,
+      sha256_hex: '4f8d2b1c9e70a3126b44d19f22c8103a8b55d601e4a7f90c231b00aa12345678',
+      moved: moveFile,
+    };
+  }
+  return invoke<SaveTransferReport>('transfer_profile_ds_save', {
+    cardPath,
+    romRelPath,
+    gameCode,
+    fromUid8,
+    toUid8,
+    moveFile,
+  });
 }

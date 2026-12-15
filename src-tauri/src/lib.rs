@@ -2,11 +2,13 @@
 
 use aura_lens_core::{
     BootHotkey, CardInventory, CardReport, CatalogShellSpec, ConsoleCheckInput, ConsoleModel,
-    DeviceTarget, MigrationPhaseId, MigrationPlan, PackBundle, PicoLoaderInventory, Region,
-    ResolvedArtifact, SaveBackupInventory, SaveRestorePreview, ShellFamily, SwitcherConfig,
-    SwitcherStatus, browse_card as core_browse_card, build_migration_plan as core_build_plan,
-    builtin_3ds_pack, builtin_packs, inspect_card_for_target as core_inspect_card_for_target,
-    inspect_pico_loaders as core_inspect_pico_loaders, list_save_backups as core_list_save_backups,
+    DeviceTarget, MigrationPhaseId, MigrationPlan, PackBundle, PicoLoaderInventory,
+    ProfilesInventory, Region, ResolvedArtifact, SaveBackupInventory, SaveRestorePreview,
+    ShellFamily, SwitcherConfig, SwitcherStatus, UserProfile, browse_card as core_browse_card,
+    build_migration_plan as core_build_plan, builtin_3ds_pack, builtin_packs,
+    inspect_card_for_target as core_inspect_card_for_target,
+    inspect_pico_loaders as core_inspect_pico_loaders,
+    inspect_profiles as core_inspect_profiles, list_save_backups as core_list_save_backups,
     preview_save_restore as core_preview_save_restore, validate_editable_config_path,
 };
 use aura_lens_ops::artwork::{ArtCompileReport, ArtCompileRequest, compile_dual_target_art};
@@ -31,6 +33,11 @@ use aura_lens_ops::memories::{
     pull_screenshots_to_mac as ops_pull_screenshots_to_mac,
 };
 use aura_lens_ops::playcard::{PlayCardExportReport, export_library_play_card_png};
+use aura_lens_ops::profiles::{
+    SaveTransferReport, create_profile as ops_create_profile, delete_profile as ops_delete_profile,
+    transfer_ds_save_between_profiles as ops_transfer_ds_save_between_profiles,
+    update_profile as ops_update_profile,
+};
 use aura_lens_ops::push::{self, AuraStageReport, Discovered3ds, PushReport};
 use aura_lens_ops::switcher;
 use aura_lens_ops::volumes::{
@@ -674,6 +681,94 @@ async fn export_library_play_card(
 }
 
 #[tauri::command]
+async fn inspect_profiles(card_path: String) -> Result<ProfilesInventory, String> {
+    let task = tauri::async_runtime::spawn_blocking(move || {
+        core_inspect_profiles(Path::new(&card_path)).map_err(|e| e.message)
+    });
+    match tokio::time::timeout(Duration::from_secs(15), task).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Err(format!("Profiles inspect task panicked: {e}")),
+        Err(_) => Err("Timed out inspecting multi-user profiles on SD card.".into()),
+    }
+}
+
+#[tauri::command]
+async fn create_profile(
+    card_path: String,
+    display_name: String,
+    avatar_id: u8,
+    pin_combo: String,
+    theme_id: String,
+    backdrop_fx_id: String,
+) -> Result<ProfilesInventory, String> {
+    let task = tauri::async_runtime::spawn_blocking(move || {
+        ops_create_profile(
+            Path::new(&card_path),
+            &display_name,
+            avatar_id,
+            &pin_combo,
+            &theme_id,
+            &backdrop_fx_id,
+        )
+    });
+    match tokio::time::timeout(Duration::from_secs(15), task).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Err(format!("Create profile task panicked: {e}")),
+        Err(_) => Err("Timed out creating profile on SD card.".into()),
+    }
+}
+
+#[tauri::command]
+async fn update_profile(card_path: String, profile: UserProfile) -> Result<ProfilesInventory, String> {
+    let task = tauri::async_runtime::spawn_blocking(move || {
+        ops_update_profile(Path::new(&card_path), profile)
+    });
+    match tokio::time::timeout(Duration::from_secs(15), task).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Err(format!("Update profile task panicked: {e}")),
+        Err(_) => Err("Timed out updating profile on SD card.".into()),
+    }
+}
+
+#[tauri::command]
+async fn delete_profile(card_path: String, uid8: String) -> Result<ProfilesInventory, String> {
+    let task = tauri::async_runtime::spawn_blocking(move || {
+        ops_delete_profile(Path::new(&card_path), &uid8)
+    });
+    match tokio::time::timeout(Duration::from_secs(15), task).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Err(format!("Delete profile task panicked: {e}")),
+        Err(_) => Err("Timed out deleting profile on SD card.".into()),
+    }
+}
+
+#[tauri::command]
+async fn transfer_profile_ds_save(
+    card_path: String,
+    rom_rel_path: String,
+    game_code: String,
+    from_uid8: String,
+    to_uid8: String,
+    move_file: bool,
+) -> Result<SaveTransferReport, String> {
+    let task = tauri::async_runtime::spawn_blocking(move || {
+        ops_transfer_ds_save_between_profiles(
+            Path::new(&card_path),
+            &rom_rel_path,
+            &game_code,
+            &from_uid8,
+            &to_uid8,
+            move_file,
+        )
+    });
+    match tokio::time::timeout(Duration::from_secs(20), task).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Err(format!("DS save transfer task panicked: {e}")),
+        Err(_) => Err("Timed out transferring DS save between profiles.".into()),
+    }
+}
+
+#[tauri::command]
 async fn reveal_in_finder(path: String) -> Result<(), String> {
     let task = tauri::async_runtime::spawn_blocking(move || os_reveal_in_finder(&path));
     match tokio::time::timeout(Duration::from_secs(5), task).await {
@@ -728,6 +823,11 @@ pub fn run() {
             list_rosalina_screenshots,
             pull_screenshots_to_mac,
             export_library_play_card,
+            inspect_profiles,
+            create_profile,
+            update_profile,
+            delete_profile,
+            transfer_profile_ds_save,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Aura Lens");

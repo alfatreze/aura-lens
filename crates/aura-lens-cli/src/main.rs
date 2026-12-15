@@ -3,10 +3,11 @@
 use aura_lens_core::{
     BootHotkey, BootWithoutSdResult, ConsoleCheckInput, ConsoleModel, DeviceTarget,
     MigrationPhaseId, Region, ResolvedArtifact, ShellFamily, build_migration_plan, inspect_card,
-    inspect_card_for_target, inspect_pico_loaders, inspect_switcher, list_save_backups,
+    inspect_card_for_target, inspect_pico_loaders, inspect_profiles, inspect_switcher,
+    list_save_backups,
 };
 use aura_lens_ops::{
-    artwork, executor, github, health, loaders, memories, playcard, push, switcher,
+    artwork, executor, github, health, loaders, memories, playcard, profiles, push, switcher,
 };
 use std::collections::BTreeMap;
 use std::env;
@@ -33,6 +34,7 @@ USAGE:
   aura-lens compile-art <card_path> --code <GAMEID> --front <png_or_https_url> [--spine <path>] [--back <path>]
   aura-lens memories <card_path> [--pull <dest_dir>] [--json]
   aura-lens playcard <card_path> --out <card.png>
+  aura-lens profiles <card_path> [--create <name>] [--json]
   aura-lens --help
 "
     );
@@ -721,6 +723,92 @@ fn main() {
                                 .map(|w| format!(" ({w})"))
                                 .unwrap_or_default();
                             println!("  - {} ({}, {:?}) {}{}{}", p.id, p.name, p.family, tag, rec, warn);
+                        }
+                        for w in &inv.warnings {
+                            println!("  warning: {w}");
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    process::exit(1);
+                }
+            }
+        }
+        "profiles" => {
+            let Some(card_arg) = args.get(1) else {
+                print_help();
+                process::exit(2);
+            };
+            let mut create_name: Option<String> = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--create" => {
+                        i += 1;
+                        let Some(val) = args.get(i) else {
+                            eprintln!("Error: --create requires a profile <name>");
+                            process::exit(2);
+                        };
+                        create_name = Some(val.clone());
+                    }
+                    "--json" => {}
+                    other => {
+                        eprintln!("Unknown option '{other}'");
+                        process::exit(2);
+                    }
+                }
+                i += 1;
+            }
+            let res = if let Some(name) = create_name {
+                let next_avatar = inspect_profiles(Path::new(card_arg))
+                    .map(|inv| (inv.items.len() % 12) as u8)
+                    .unwrap_or(1);
+                profiles::create_profile(
+                    Path::new(card_arg),
+                    &name,
+                    next_avatar,
+                    "",
+                    "sakura",
+                    "prism-rays",
+                )
+            } else {
+                inspect_profiles(Path::new(card_arg)).map_err(|e| e.message)
+            };
+            match res {
+                Ok(inv) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&inv).unwrap_or_default());
+                    } else {
+                        println!(
+                            "Profiles on {} (manifest_exists={}, active={}, boot_picker={}, ignored_apple_double={}):",
+                            inv.card_path,
+                            inv.manifest_exists,
+                            inv.manifest.active_uid,
+                            inv.manifest.show_boot_picker,
+                            inv.ignored_apple_double_count
+                        );
+                        for item in &inv.items {
+                            let p = &item.profile;
+                            let role = if p.is_owner { "OWNER" } else { "SECONDARY" };
+                            let pin = if p.pin_combo.is_empty() {
+                                "none"
+                            } else {
+                                p.pin_combo.as_str()
+                            };
+                            println!(
+                                "  - {} [{}] ({}) active={} theme={} fx={} pin={} playtime={} nds_saves={} ctr_saves={}",
+                                p.display_name,
+                                p.uid8,
+                                role,
+                                p.uid8 == inv.manifest.active_uid,
+                                p.theme_id,
+                                p.backdrop_fx_id,
+                                pin,
+                                item.playtime_entries,
+                                item.nds_save_count,
+                                item.ctr_save_count
+                            );
                         }
                         for w in &inv.warnings {
                             println!("  warning: {w}");

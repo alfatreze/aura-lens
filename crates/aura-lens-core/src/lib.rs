@@ -6,6 +6,7 @@ pub mod inspect;
 pub mod loaders;
 pub mod pack;
 pub mod plan;
+pub mod profiles;
 pub mod saves;
 pub mod schema;
 pub mod switcher;
@@ -32,6 +33,16 @@ pub use pack::{
 pub use plan::{
     BootWithoutSdResult, ConsoleCheckInput, MigrationPhaseId, MigrationPlan, PlanOp,
     ResolvedArtifact, build_migration_plan, soundhax_filename,
+};
+pub use profiles::{
+    AURA_DEFAULT_QUICK_RETURN, ACTIVE_SAVE_OWNER_REL, LAUNCH_STATE_REL, MAX_AVATAR_ID,
+    MAX_PROFILES, PROFILE_QUARANTINE_REL, PROFILE_SWAP_JOURNAL_REL, PROFILES_MANIFEST_REL,
+    PROFILES_ROOT_REL, PROFILES_SCHEMA_VERSION, ProfileInventoryItem, ProfilesInventory,
+    ProfilesManifest, UserProfile, clamp_user_profile, crc8_path, default_owner_profile,
+    default_profiles_manifest, generate_uid8, inspect_profiles, is_valid_kid_lock_pin,
+    parse_profiles_manifest, profile_avatar_preset_color, resolve_effective_ds_sav_path,
+    resolve_effective_ds_sav_rel_path, sanitize_gamecode4, sanitize_uid8, strip_drive_prefix,
+    validate_and_normalize_manifest, validate_kid_lock_pin,
 };
 pub use saves::{
     SaveArchiveKind, SaveBackupInventory, SavePreviewFile, SaveRestorePreview, SaveSnapshotInfo,

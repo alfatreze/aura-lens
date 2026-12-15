@@ -30,6 +30,7 @@
   import BrowseCardView from './lib/views/BrowseCardView.svelte';
   import GuidedFlowView from './lib/views/GuidedFlowView.svelte';
   import OverviewAndPlansView from './lib/views/OverviewAndPlansView.svelte';
+  import ProfilesView from './lib/views/ProfilesView.svelte';
   import Push3dsView from './lib/views/Push3dsView.svelte';
   import SwitcherView from './lib/views/SwitcherView.svelte';
   import {
@@ -56,7 +57,7 @@
   let report = $state<CardReport | null>(null);
   let inspectError = $state<string | null>(null);
 
-  let activeTab = $state<'overview' | 'switcher' | 'browse' | 'push3ds'>('overview');
+  let activeTab = $state<'overview' | 'switcher' | 'profiles' | 'browse' | 'push3ds'>('overview');
   let auraStageBusy = $state(false);
   let auraStageNotice = $state<string | null>(null);
   let auraStageError = $state<string | null>(null);
@@ -544,6 +545,15 @@
         </button>
         <button
           type="button"
+          class={`nav-item ${activeTab === 'profiles' ? 'active' : ''}`}
+          aria-current={activeTab === 'profiles' ? 'page' : undefined}
+          onclick={() => (activeTab = 'profiles')}
+        >
+          <Icon name="users" size={15} />
+          <span>Profiles</span>
+        </button>
+        <button
+          type="button"
           class={`nav-item ${activeTab === 'browse' ? 'active' : ''}`}
           aria-current={activeTab === 'browse' ? 'page' : undefined}
           onclick={handleOpenBrowse}
@@ -635,9 +645,11 @@
               ? 'Browse & Configure'
               : activeTab === 'switcher'
                 ? 'Lumen Switcher'
-                : activeTab === 'push3ds'
-                  ? 'Push to 3DS'
-                  : 'Card Overview'}
+                : activeTab === 'profiles'
+                  ? 'Profiles'
+                  : activeTab === 'push3ds'
+                    ? 'Push to 3DS'
+                    : 'Card Overview'}
           </h1>
           {#if selectedPath}
             <span class="path-pill mono" title={selectedPath}>{selectedPath}</span>
@@ -709,6 +721,11 @@
       <SwitcherView
         cardPath={selectedPath!}
         target={report.target}
+        onChanged={() => selectedPath && selectCard(selectedPath, targetOverride)}
+      />
+    {:else if !selectedPlan && activeTab === 'profiles'}
+      <ProfilesView
+        cardPath={selectedPath!}
         onChanged={() => selectedPath && selectCard(selectedPath, targetOverride)}
       />
     {:else if !selectedPlan && activeTab === 'browse'}

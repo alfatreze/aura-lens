@@ -30,7 +30,8 @@
     | 'check-circle'
     | 'clock'
     | 'save'
-    | 'trash';
+    | 'trash'
+    | 'users';
 
   interface Props {
     name: IconName;
@@ -102,6 +103,8 @@
       '<path d="M48 40h128l32 32v136a12 12 0 0 1-12 12H48a12 12 0 0 1-12-12V52a12 12 0 0 1 12-12Zm32 0v48h80V40m-80 180v-72h96v72" fill="none" stroke="currentColor" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>',
     trash:
       '<path d="M48 64h160M96 64V40h64v24m-96 0 12 144a12 12 0 0 0 12 12h80a12 12 0 0 0 12-12l12-144" fill="none" stroke="currentColor" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>',
+    users:
+      '<circle cx="96" cy="88" r="36" fill="none" stroke="currentColor" stroke-width="18"/><path d="M28 204c0-34 30-56 68-56s68 22 68 56" fill="none" stroke="currentColor" stroke-width="18" stroke-linecap="round"/><circle cx="176" cy="96" r="26" fill="none" stroke="currentColor" stroke-width="18"/><path d="M180 150c28 4 48 22 48 50" fill="none" stroke="currentColor" stroke-width="18" stroke-linecap="round"/>',
   };
 </script>
 
