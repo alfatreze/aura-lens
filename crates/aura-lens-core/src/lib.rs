@@ -3,6 +3,7 @@
 pub mod browse;
 pub mod error;
 pub mod inspect;
+pub mod loaders;
 pub mod pack;
 pub mod plan;
 pub mod saves;
@@ -18,6 +19,11 @@ pub use error::{CoreError, ErrorCode};
 pub use inspect::{
     AppCategory, CardReport, CfwKind, ConsoleModel, DeviceTarget, HomebrewApp, Id0Entry,
     LegacyClutterItem, NandRole, RecommendedTrack, Region, inspect_card, inspect_card_for_target,
+};
+pub use loaders::{
+    LUMEN_LOADERS_DIR_REL, PICO_ACTIVE_DIR_REL, PICO_BACKUP_DIR_REL, PICO_SWAP_JOURNAL_REL,
+    PLE1_MAGIC, PicoLoaderBinaryInfo, PicoLoaderFamily, PicoLoaderInventory, PicoLoaderPackStatus,
+    inspect_pico_loaders, parse_pico_loader_7_header, sanitize_loader_pack_id,
 };
 pub use pack::{
     PackBundle, builtin_3ds_pack, builtin_dspico_pack, builtin_m3ds_pack, builtin_packs,

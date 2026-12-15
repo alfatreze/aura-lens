@@ -613,6 +613,43 @@ export interface PlayCardExportReport {
   sha256_hex: string;
 }
 
+export type PicoLoaderFamily =
+  | 'rasalopa'
+  | 'upstream'
+  | 'dsi_in_game_menu'
+  | 'djaysan'
+  | 'slipperstree'
+  | 'unknown';
+
+export interface PicoLoaderBinaryInfo {
+  api_version: number;
+  entry_point_hex: string;
+  has_ple1: boolean;
+  ple1_safe_entry: boolean;
+  size_9: number;
+  size_7: number;
+}
+
+export interface PicoLoaderPackStatus {
+  id: string;
+  name: string;
+  family: PicoLoaderFamily;
+  recommended: boolean;
+  experimental_warning: string | null;
+  active: boolean;
+  installed: boolean;
+  bin_info: PicoLoaderBinaryInfo | null;
+}
+
+export interface PicoLoaderInventory {
+  card_path: string;
+  has_active_pico: boolean;
+  active_pack_id: string | null;
+  active_bin_info: PicoLoaderBinaryInfo | null;
+  packs: PicoLoaderPackStatus[];
+  warnings: string[];
+}
+
 export function formatBytes(bytes: number): string {
   if (!bytes || bytes <= 0) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];

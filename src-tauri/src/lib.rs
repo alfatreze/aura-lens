@@ -2,12 +2,12 @@
 
 use aura_lens_core::{
     BootHotkey, CardInventory, CardReport, CatalogShellSpec, ConsoleCheckInput, ConsoleModel,
-    DeviceTarget, MigrationPhaseId, MigrationPlan, PackBundle, Region, ResolvedArtifact,
-    SaveBackupInventory, SaveRestorePreview, ShellFamily, SwitcherConfig, SwitcherStatus,
-    browse_card as core_browse_card, build_migration_plan as core_build_plan, builtin_3ds_pack,
-    builtin_packs, inspect_card_for_target as core_inspect_card_for_target,
-    list_save_backups as core_list_save_backups, preview_save_restore as core_preview_save_restore,
-    validate_editable_config_path,
+    DeviceTarget, MigrationPhaseId, MigrationPlan, PackBundle, PicoLoaderInventory, Region,
+    ResolvedArtifact, SaveBackupInventory, SaveRestorePreview, ShellFamily, SwitcherConfig,
+    SwitcherStatus, browse_card as core_browse_card, build_migration_plan as core_build_plan,
+    builtin_3ds_pack, builtin_packs, inspect_card_for_target as core_inspect_card_for_target,
+    inspect_pico_loaders as core_inspect_pico_loaders, list_save_backups as core_list_save_backups,
+    preview_save_restore as core_preview_save_restore, validate_editable_config_path,
 };
 use aura_lens_ops::artwork::{ArtCompileReport, ArtCompileRequest, compile_dual_target_art};
 use aura_lens_ops::executor::{
@@ -24,6 +24,7 @@ use aura_lens_ops::health::{
     export_save_snapshot as ops_export_save_snapshot,
     inspect_card_health as ops_inspect_card_health, sweep_apple_double as ops_sweep_apple_double,
 };
+use aura_lens_ops::loaders::switch_active_pico_loader as ops_switch_active_pico_loader;
 use aura_lens_ops::memories::{
     ScreenshotGalleryReport, ScreenshotPullReport,
     list_rosalina_screenshots as ops_list_rosalina_screenshots,
@@ -411,6 +412,33 @@ async fn remove_shell(
 }
 
 #[tauri::command]
+async fn inspect_pico_loaders(card_path: String) -> Result<PicoLoaderInventory, String> {
+    let task = tauri::async_runtime::spawn_blocking(move || {
+        core_inspect_pico_loaders(Path::new(&card_path)).map_err(|e| e.message)
+    });
+    match tokio::time::timeout(Duration::from_secs(15), task).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Err(format!("Pico-Loader inspect task panicked: {e}")),
+        Err(_) => Err("Timed out inspecting Pico-Loader packs on SD card.".into()),
+    }
+}
+
+#[tauri::command]
+async fn switch_pico_loader(
+    card_path: String,
+    pack_id: String,
+) -> Result<PicoLoaderInventory, String> {
+    let task = tauri::async_runtime::spawn_blocking(move || {
+        ops_switch_active_pico_loader(Path::new(&card_path), &pack_id)
+    });
+    match tokio::time::timeout(Duration::from_secs(20), task).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Err(format!("Pico-Loader switch task panicked: {e}")),
+        Err(_) => Err("Timed out switching active Pico-Loader on SD card.".into()),
+    }
+}
+
+#[tauri::command]
 async fn push_file_to_3ds(
     app: AppHandle,
     host_port: String,
@@ -683,6 +711,8 @@ pub fn run() {
             add_local_shell,
             save_switcher_config,
             remove_shell,
+            inspect_pico_loaders,
+            switch_pico_loader,
             push_file_to_3ds,
             validate_effect_pack,
             push_effect_pack_to_3ds,

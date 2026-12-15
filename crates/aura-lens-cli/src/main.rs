@@ -3,9 +3,11 @@
 use aura_lens_core::{
     BootHotkey, BootWithoutSdResult, ConsoleCheckInput, ConsoleModel, DeviceTarget,
     MigrationPhaseId, Region, ResolvedArtifact, ShellFamily, build_migration_plan, inspect_card,
-    inspect_card_for_target, inspect_switcher, list_save_backups,
+    inspect_card_for_target, inspect_pico_loaders, inspect_switcher, list_save_backups,
 };
-use aura_lens_ops::{artwork, executor, github, health, memories, playcard, push, switcher};
+use aura_lens_ops::{
+    artwork, executor, github, health, loaders, memories, playcard, push, switcher,
+};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -21,6 +23,7 @@ USAGE:
   aura-lens inspect <card_path> [--json]
   aura-lens plan <card_path> --phase <phase1|phase2|phase3|update-luma> [--boots-to-home-menu] [--firmware <ver>] [--cleanup] [--json]
   aura-lens setup-switcher <card_path> <dspico|m3ds>
+  aura-lens loaders <card_path> [--switch <id>] [--json]
   aura-lens flash-uf2 <uf2_volume>
   aura-lens discover
   aura-lens push <3ds_ip[:5000]> <file_path> --code <6-digits>
@@ -647,6 +650,83 @@ fn main() {
                     "Exported {}x{} Play Card (theme={}, games={}) -> {}",
                     rep.width, rep.height, rep.theme_id, rep.games_featured, rep.output_png_path
                 ),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    process::exit(1);
+                }
+            }
+        }
+        "loaders" => {
+            let Some(card_arg) = args.get(1) else {
+                print_help();
+                process::exit(2);
+            };
+            let mut switch_id: Option<String> = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--switch" => {
+                        i += 1;
+                        let Some(val) = args.get(i) else {
+                            eprintln!("Error: --switch requires a loader pack <id>");
+                            process::exit(2);
+                        };
+                        switch_id = Some(val.clone());
+                    }
+                    "--json" => {}
+                    other => {
+                        eprintln!("Unknown option '{other}'");
+                        process::exit(2);
+                    }
+                }
+                i += 1;
+            }
+            let res = if let Some(pack_id) = switch_id {
+                loaders::switch_active_pico_loader(Path::new(card_arg), &pack_id)
+            } else {
+                inspect_pico_loaders(Path::new(card_arg)).map_err(|e| e.message)
+            };
+            match res {
+                Ok(inv) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&inv).unwrap_or_default());
+                    } else {
+                        println!(
+                            "Pico-Loaders on {}: active_pico={}, active_pack={:?}",
+                            inv.card_path, inv.has_active_pico, inv.active_pack_id
+                        );
+                        if let Some(ref info) = inv.active_bin_info {
+                            println!(
+                                "  Active Binary: apiVersion={}, entryPoint={}, PLE1={} (safe={}), sizes=({} B / {} B)",
+                                info.api_version,
+                                info.entry_point_hex,
+                                info.has_ple1,
+                                info.ple1_safe_entry,
+                                info.size_9,
+                                info.size_7
+                            );
+                        }
+                        for p in &inv.packs {
+                            let tag = if p.active {
+                                "[ACTIVE]"
+                            } else if p.installed {
+                                "[INSTALLED]"
+                            } else {
+                                "[NOT INSTALLED]"
+                            };
+                            let rec = if p.recommended { " [RECOMMENDED]" } else { "" };
+                            let warn = p
+                                .experimental_warning
+                                .as_deref()
+                                .map(|w| format!(" ({w})"))
+                                .unwrap_or_default();
+                            println!("  - {} ({}, {:?}) {}{}{}", p.id, p.name, p.family, tag, rec, warn);
+                        }
+                        for w in &inv.warnings {
+                            println!("  warning: {w}");
+                        }
+                    }
+                }
                 Err(e) => {
                     eprintln!("Error: {e}");
                     process::exit(1);

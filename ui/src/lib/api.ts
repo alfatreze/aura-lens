@@ -37,6 +37,7 @@ import type {
   MigrationPhaseId,
   MigrationPlan,
   PackBundle,
+  PicoLoaderInventory,
   PlayCardExportReport,
   ProgressEvent,
   PushReport,
@@ -607,4 +608,67 @@ export async function exportLibraryPlayCard(
     };
   }
   return invoke<PlayCardExportReport>('export_library_play_card', { cardPath, outputPngPath });
+}
+
+function mockPicoLoaderInventory(cardPath: string, activePackId: string): PicoLoaderInventory {
+  const defaultBin = {
+    api_version: 4,
+    entry_point_hex: '0x0380048C',
+    has_ple1: true,
+    ple1_safe_entry: true,
+    size_9: 65536,
+    size_7: 24576,
+  };
+  return {
+    card_path: cardPath,
+    has_active_pico: true,
+    active_pack_id: activePackId,
+    active_bin_info: defaultBin,
+    packs: [
+      {
+        id: 'rasalopa',
+        name: 'Rasalopa (Lumen Recommended)',
+        family: 'rasalopa',
+        recommended: true,
+        experimental_warning: null,
+        active: activePackId === 'rasalopa',
+        installed: true,
+        bin_info: defaultBin,
+      },
+      {
+        id: 'upstream',
+        name: 'Official DSpico Upstream',
+        family: 'upstream',
+        recommended: false,
+        experimental_warning: null,
+        active: activePackId === 'upstream',
+        installed: true,
+        bin_info: { ...defaultBin, has_ple1: false, ple1_safe_entry: false },
+      },
+      {
+        id: 'dsigm',
+        name: 'DSi In-Game Menu (dsigm)',
+        family: 'dsi_in_game_menu',
+        recommended: false,
+        experimental_warning: 'Experimental · Single-Profile · DLDI Only',
+        active: activePackId === 'dsigm',
+        installed: true,
+        bin_info: defaultBin,
+      },
+    ],
+    warnings: [],
+  };
+}
+
+export async function inspectPicoLoaders(cardPath: string): Promise<PicoLoaderInventory> {
+  if (!isTauriRuntime()) return mockPicoLoaderInventory(cardPath, 'rasalopa');
+  return invoke<PicoLoaderInventory>('inspect_pico_loaders', { cardPath });
+}
+
+export async function switchPicoLoader(
+  cardPath: string,
+  packId: string,
+): Promise<PicoLoaderInventory> {
+  if (!isTauriRuntime()) return mockPicoLoaderInventory(cardPath, packId);
+  return invoke<PicoLoaderInventory>('switch_pico_loader', { cardPath, packId });
 }
