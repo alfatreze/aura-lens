@@ -498,6 +498,7 @@ export interface AuraStageReport {
   card_path: string;
   staged_3dsx_rel: string | null;
   staged_cia_rel: string | null;
+  staged_twl_bridge_rel?: string | null;
   sha256_verified: boolean;
 }
 

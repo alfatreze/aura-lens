@@ -762,8 +762,8 @@
             auraStageError = null;
             try {
               const res = await stageAura3dsToSd(selectedPath);
-              const parts = [res.staged_3dsx_rel, res.staged_cia_rel].filter(Boolean);
-              auraStageNotice = `Staged ${parts.join(' and ')} (SHA-256 verified) — launch via Homebrew Launcher or install CIA on 3DS.`;
+              const parts = [res.staged_3dsx_rel, res.staged_cia_rel, res.staged_twl_bridge_rel].filter(Boolean);
+              auraStageNotice = `Staged ${parts.join(', ')} (SHA-256 verified) — launch via Homebrew Launcher or install CIA on 3DS.`;
               await selectCard(selectedPath, targetOverride);
             } catch (err) {
               auraStageError = err instanceof Error ? err.message : String(err);

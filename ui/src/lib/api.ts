@@ -429,6 +429,7 @@ export async function stageAura3dsToSd(cardPath: string): Promise<AuraStageRepor
       card_path: cardPath,
       staged_3dsx_rel: '3ds/Aura/Aura.3dsx',
       staged_cia_rel: 'cias/Aura.cia',
+      staged_twl_bridge_rel: '_aura/AURA_TWL_BRIDGE.nds',
       sha256_verified: true,
     };
   }

@@ -86,6 +86,8 @@ pub struct AuraStageReport {
     pub card_path: String,
     pub staged_3dsx_rel: Option<String>,
     pub staged_cia_rel: Option<String>,
+    #[serde(default)]
+    pub staged_twl_bridge_rel: Option<String>,
     pub sha256_verified: bool,
 }
 
@@ -706,6 +708,45 @@ pub fn detect_local_aura_3ds_build() -> Option<(Option<String>, Option<String>)>
     None
 }
 
+pub fn detect_local_aura_twl_bridge_build() -> Option<String> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = env::current_dir() {
+        roots.push(cwd.clone());
+        if let Some(p) = cwd.parent() {
+            roots.push(p.to_path_buf());
+        }
+        if let Some(gp) = cwd.parent().and_then(|x| x.parent()) {
+            roots.push(gp.to_path_buf());
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        for anc in exe.ancestors().take(6) {
+            roots.push(anc.to_path_buf());
+        }
+    }
+    roots.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    if let Some(ws) = Path::new(env!("CARGO_MANIFEST_DIR")).parent().and_then(|p| p.parent()) {
+        roots.push(ws.to_path_buf());
+        if let Some(eco) = ws.parent() {
+            roots.push(eco.to_path_buf());
+        }
+    }
+
+    for root in roots {
+        let candidates = [
+            root.join("twl-bridge/AURA_TWL_BRIDGE.nds"),
+            root.join("aura/twl-bridge/AURA_TWL_BRIDGE.nds"),
+            root.join("ds-ecosystem/aura/twl-bridge/AURA_TWL_BRIDGE.nds"),
+        ];
+        for cand in candidates {
+            if cand.is_file() {
+                return Some(cand.display().to_string());
+            }
+        }
+    }
+    None
+}
+
 fn copy_verified_atomic(src: &Path, dest: &Path) -> Result<(), String> {
     let bytes = fs::read(src)
         .map_err(|e| format!("Failed reading {}: {e}", src.display()))?;
@@ -735,7 +776,51 @@ fn copy_verified_atomic(src: &Path, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Atomically stages Aura.3dsx (`/3ds/Aura/Aura.3dsx`) and Aura.cia (`/cias/Aura.cia`) to a 3DS SD card.
+pub fn stage_aura_3ds_bundle_from_paths(
+    card_path: &Path,
+    dsx_opt: Option<&Path>,
+    cia_opt: Option<&Path>,
+    twl_bridge_opt: Option<&Path>,
+) -> Result<AuraStageReport, String> {
+    if !card_path.is_dir() {
+        return Err(format!("SD card folder not found: {}", card_path.display()));
+    }
+    if dsx_opt.is_none() && cia_opt.is_none() && twl_bridge_opt.is_none() {
+        return Err("No Aura 3DS binaries (.3dsx, .cia, or AURA_TWL_BRIDGE.nds) were found to stage.".into());
+    }
+
+    let _guard = VolumeWriteGuard::acquire(card_path)?;
+    let mut staged_3dsx_rel = None;
+    let mut staged_cia_rel = None;
+    let mut staged_twl_bridge_rel = None;
+
+    if let Some(dsx) = dsx_opt {
+        let rel = "3ds/Aura/Aura.3dsx";
+        copy_verified_atomic(dsx, &card_path.join(rel))?;
+        staged_3dsx_rel = Some(rel.to_string());
+    }
+    if let Some(cia) = cia_opt {
+        let rel = "cias/Aura.cia";
+        copy_verified_atomic(cia, &card_path.join(rel))?;
+        staged_cia_rel = Some(rel.to_string());
+    }
+    if let Some(bridge) = twl_bridge_opt {
+        let rel = "_aura/AURA_TWL_BRIDGE.nds";
+        copy_verified_atomic(bridge, &card_path.join(rel))?;
+        staged_twl_bridge_rel = Some(rel.to_string());
+    }
+
+    Ok(AuraStageReport {
+        card_path: card_path.display().to_string(),
+        staged_3dsx_rel,
+        staged_cia_rel,
+        staged_twl_bridge_rel,
+        sha256_verified: true,
+    })
+}
+
+/// Atomically stages Aura.3dsx (`/3ds/Aura/Aura.3dsx`), Aura.cia (`/cias/Aura.cia`),
+/// and AURA_TWL_BRIDGE.nds (`/_aura/AURA_TWL_BRIDGE.nds`) to a 3DS SD card.
 pub fn stage_aura_3ds_to_sd(card_path: &Path) -> Result<AuraStageReport, String> {
     if !card_path.is_dir() {
         return Err(format!("SD card folder not found: {}", card_path.display()));
@@ -743,28 +828,13 @@ pub fn stage_aura_3ds_to_sd(card_path: &Path) -> Result<AuraStageReport, String>
     let (dsx_opt, cia_opt) = detect_local_aura_3ds_build().ok_or_else(|| {
         "Local Aura 3DS build (Aura.3dsx / Aura.cia) was not found in the workspace.".to_string()
     })?;
-
-    let _guard = VolumeWriteGuard::acquire(card_path)?;
-    let mut staged_3dsx_rel = None;
-    let mut staged_cia_rel = None;
-
-    if let Some(dsx) = dsx_opt {
-        let rel = "3ds/Aura/Aura.3dsx";
-        copy_verified_atomic(Path::new(&dsx), &card_path.join(rel))?;
-        staged_3dsx_rel = Some(rel.to_string());
-    }
-    if let Some(cia) = cia_opt {
-        let rel = "cias/Aura.cia";
-        copy_verified_atomic(Path::new(&cia), &card_path.join(rel))?;
-        staged_cia_rel = Some(rel.to_string());
-    }
-
-    Ok(AuraStageReport {
-        card_path: card_path.display().to_string(),
-        staged_3dsx_rel,
-        staged_cia_rel,
-        sha256_verified: true,
-    })
+    let bridge_opt = detect_local_aura_twl_bridge_build();
+    stage_aura_3ds_bundle_from_paths(
+        card_path,
+        dsx_opt.as_deref().map(Path::new),
+        cia_opt.as_deref().map(Path::new),
+        bridge_opt.as_deref().map(Path::new),
+    )
 }
 
 #[cfg(test)]
@@ -1187,6 +1257,37 @@ mod tests {
                 (PushKind::EffectSprite as u8, "twinkle__b.png".into()),
                 (PushKind::EffectJson as u8, "twinkle.json".into()),
             ]
+        );
+    }
+
+    #[test]
+    fn stages_aura_3dsx_cia_and_twl_bridge_atomically() {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("src");
+        let sd = dir.path().join("sd");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&sd).unwrap();
+
+        let dsx = src.join("Aura.3dsx");
+        let cia = src.join("Aura.cia");
+        let bridge = src.join("AURA_TWL_BRIDGE.nds");
+        fs::write(&dsx, b"3DSX_BYTES").unwrap();
+        fs::write(&cia, b"CIA_BYTES").unwrap();
+        fs::write(&bridge, b"TWL_BRIDGE_BYTES").unwrap();
+
+        let rep = stage_aura_3ds_bundle_from_paths(&sd, Some(&dsx), Some(&cia), Some(&bridge)).unwrap();
+        assert_eq!(rep.staged_3dsx_rel.as_deref(), Some("3ds/Aura/Aura.3dsx"));
+        assert_eq!(rep.staged_cia_rel.as_deref(), Some("cias/Aura.cia"));
+        assert_eq!(
+            rep.staged_twl_bridge_rel.as_deref(),
+            Some("_aura/AURA_TWL_BRIDGE.nds")
+        );
+        assert!(rep.sha256_verified);
+        assert_eq!(fs::read(sd.join("3ds/Aura/Aura.3dsx")).unwrap(), b"3DSX_BYTES");
+        assert_eq!(fs::read(sd.join("cias/Aura.cia")).unwrap(), b"CIA_BYTES");
+        assert_eq!(
+            fs::read(sd.join("_aura/AURA_TWL_BRIDGE.nds")).unwrap(),
+            b"TWL_BRIDGE_BYTES"
         );
     }
 }
