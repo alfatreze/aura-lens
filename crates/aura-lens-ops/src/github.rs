@@ -5,7 +5,8 @@ use aura_lens_core::{
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::Path;
 
 const ALLOWED_GITHUB_HOSTS: &[&str] = &[
@@ -91,6 +92,62 @@ pub(crate) async fn fetch_latest_release(client: &Client, repo: &str) -> Result<
         .map_err(|e| format!("Invalid JSON from {repo}: {e}"))
 }
 
+fn cache_sha_sidecar_path(dest_file: &Path) -> std::path::PathBuf {
+    std::path::PathBuf::from(format!("{}.sha256", dest_file.display()))
+}
+
+/// Verifies a cached artifact file on disk against optional expected byte size, expected SHA-256,
+/// and any companion `.sha256` sidecar. Never trusts a size-only match when a hash is available.
+pub fn verify_cached_artifact_file(
+    dest_file: &Path,
+    expected_size: Option<u64>,
+    expected_sha256: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    if !dest_file.is_file() {
+        return Err(format!("Cached artifact missing: {}", dest_file.display()));
+    }
+    let existing = fs::read(dest_file)
+        .map_err(|e| format!("Failed reading cached {}: {e}", dest_file.display()))?;
+    if existing.is_empty() {
+        return Err(format!("Cached artifact {} is empty.", dest_file.display()));
+    }
+    if let Some(sz) = expected_size
+        && existing.len() as u64 != sz
+    {
+        return Err(format!(
+            "Cached artifact {} size mismatch (expected {sz} bytes, got {}).",
+            dest_file.display(),
+            existing.len()
+        ));
+    }
+
+    let actual_sha = sha256_hex(&existing);
+    if let Some(exp_sha) = expected_sha256 {
+        let exp_lower = exp_sha.trim().to_ascii_lowercase();
+        if actual_sha != exp_lower {
+            return Err(format!(
+                "Cached artifact {} failed SHA-256 verification (expected {exp_lower}, got {actual_sha}).",
+                dest_file.display()
+            ));
+        }
+    }
+
+    let sidecar = cache_sha_sidecar_path(dest_file);
+    if sidecar.is_file() {
+        let recorded = fs::read_to_string(&sidecar)
+            .map_err(|e| format!("Failed reading cache SHA sidecar {}: {e}", sidecar.display()))?;
+        let recorded_lower = recorded.trim().to_ascii_lowercase();
+        if recorded_lower.len() != 64 || actual_sha != recorded_lower {
+            return Err(format!(
+                "Cached artifact {} failed companion SHA-256 sidecar verification.",
+                dest_file.display()
+            ));
+        }
+    }
+
+    Ok(existing)
+}
+
 pub(crate) async fn download_and_cache(
     client: &Client,
     cache_dir: &Path,
@@ -98,6 +155,30 @@ pub(crate) async fn download_and_cache(
     version_tag: &str,
     filename: &str,
     download_url: &str,
+) -> Result<ResolvedArtifact, String> {
+    download_and_cache_verified(
+        client,
+        cache_dir,
+        id,
+        version_tag,
+        filename,
+        download_url,
+        None,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn download_and_cache_verified(
+    client: &Client,
+    cache_dir: &Path,
+    id: &str,
+    version_tag: &str,
+    filename: &str,
+    download_url: &str,
+    expected_size: Option<u64>,
+    expected_sha256: Option<&str>,
 ) -> Result<ResolvedArtifact, String> {
     let url = validate_github_url(download_url)?;
     let safe_tag: String = version_tag
@@ -115,16 +196,9 @@ pub(crate) async fn download_and_cache(
         .map_err(|e| format!("Failed creating cache dir {}: {e}", dest_dir.display()))?;
     let dest_file = dest_dir.join(filename);
 
-    let bytes = if dest_file.is_file() {
-        let existing = fs::read(&dest_file)
-            .map_err(|e| format!("Failed reading cached {}: {e}", dest_file.display()))?;
-        if !existing.is_empty() {
-            existing
-        } else {
-            fetch_bytes(client, url, &dest_file).await?
-        }
-    } else {
-        fetch_bytes(client, url, &dest_file).await?
+    let bytes = match verify_cached_artifact_file(&dest_file, expected_size, expected_sha256) {
+        Ok(existing) => existing,
+        Err(_) => fetch_bytes_verified(client, url, &dest_file, expected_size, expected_sha256).await?,
     };
 
     Ok(ResolvedArtifact {
@@ -137,10 +211,12 @@ pub(crate) async fn download_and_cache(
     })
 }
 
-async fn fetch_bytes(
+async fn fetch_bytes_verified(
     client: &Client,
     url: reqwest::Url,
     dest_file: &Path,
+    expected_size: Option<u64>,
+    expected_sha256: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     let resp = client
         .get(url.clone())
@@ -158,9 +234,44 @@ async fn fetch_bytes(
     if bytes.is_empty() {
         return Err(format!("Downloaded empty artifact from {url}"));
     }
+    if let Some(sz) = expected_size
+        && bytes.len() as u64 != sz
+    {
+        return Err(format!(
+            "Downloaded artifact from {url} has unexpected size (expected {sz} bytes, got {})",
+            bytes.len()
+        ));
+    }
+    let actual_sha = sha256_hex(&bytes);
+    if let Some(exp_sha) = expected_sha256 {
+        let exp_lower = exp_sha.trim().to_ascii_lowercase();
+        if actual_sha != exp_lower {
+            return Err(format!(
+                "Downloaded artifact from {url} failed SHA-256 verification (expected {exp_lower}, got {actual_sha})"
+            ));
+        }
+    }
+
     let tmp = dest_file.with_extension("download.tmp");
-    fs::write(&tmp, &bytes).map_err(|e| format!("Failed writing cache file: {e}"))?;
+    {
+        let mut f = File::create(&tmp)
+            .map_err(|e| format!("Failed creating cache temp file {}: {e}", tmp.display()))?;
+        f.write_all(&bytes)
+            .map_err(|e| format!("Failed writing cache file {}: {e}", tmp.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("Failed syncing cache file {}: {e}", tmp.display()))?;
+    }
+    let read_back = fs::read(&tmp)
+        .map_err(|e| format!("Failed verifying cache file {}: {e}", tmp.display()))?;
+    if sha256_hex(&read_back) != actual_sha {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!(
+            "Cache readback SHA-256 mismatch for {}",
+            dest_file.display()
+        ));
+    }
     fs::rename(&tmp, dest_file).map_err(|e| format!("Failed finalizing cache file: {e}"))?;
+    let _ = fs::write(cache_sha_sidecar_path(dest_file), format!("{actual_sha}\n"));
     Ok(bytes)
 }
 
@@ -432,13 +543,15 @@ pub(crate) async fn fetch_pico_loader_asset(
         .iter()
         .find(|a| a.name == asset_name)
         .ok_or_else(|| format!("Could not find {asset_name} in LNH-team/pico-loader"))?;
-    download_and_cache(
+    download_and_cache_verified(
         client,
         cache_dir,
         artifact_id,
         &rel.tag_name,
         &asset.name,
         &asset.browser_download_url,
+        (asset.size > 0).then_some(asset.size),
+        None,
     )
     .await
 }
@@ -455,13 +568,15 @@ pub(crate) async fn fetch_sanrax_ysmenu_asset(
         .iter()
         .find(|a| a.name == asset_name)
         .ok_or_else(|| format!("Could not find {asset_name} in Sanrax/YSMenu-Custom-Packages"))?;
-    download_and_cache(
+    download_and_cache_verified(
         client,
         cache_dir,
         artifact_id,
         &rel.tag_name,
         &asset.name,
         &asset.browser_download_url,
+        (asset.size > 0).then_some(asset.size),
+        None,
     )
     .await
 }
@@ -478,13 +593,15 @@ pub(crate) async fn fetch_akmenu_next_asset_by_id(
         .iter()
         .find(|a| a.name == asset_name)
         .ok_or_else(|| format!("Could not find {asset_name} in coderkei/akmenu-next"))?;
-    download_and_cache(
+    download_and_cache_verified(
         client,
         cache_dir,
         artifact_id,
         &rel.tag_name,
         &asset.name,
         &asset.browser_download_url,
+        (asset.size > 0).then_some(asset.size),
+        None,
     )
     .await
 }
@@ -1239,6 +1356,45 @@ mod tests {
         assert!(
             validate_github_url("https://mirrors.flashcarts.net/pico-builds/pico_package_M3DS.zip")
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn verify_cached_artifact_file_rejects_stale_same_size_cache_on_sha256_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let cached = dir.path().join("Pico_Loader_DSPICO.zip");
+        let expected_bytes = b"FRESH_VALID_ZIP_BYTES_1234";
+        let expected_sha = sha256_hex(expected_bytes);
+
+        // Stale payload with IDENTICAL byte length must STILL be rejected when expected_sha256 differs.
+        let stale_same_size = b"STALE_WRONG_ZIP_BYTES_1234";
+        assert_eq!(stale_same_size.len(), expected_bytes.len());
+        fs::write(&cached, stale_same_size).unwrap();
+
+        let err = verify_cached_artifact_file(
+            &cached,
+            Some(expected_bytes.len() as u64),
+            Some(&expected_sha),
+        )
+        .unwrap_err();
+        assert!(err.contains("SHA-256"));
+
+        // Matching payload + sidecar passes cleanly, and tampered file against sidecar fails even without explicit hash.
+        fs::write(&cached, expected_bytes).unwrap();
+        fs::write(cache_sha_sidecar_path(&cached), format!("{expected_sha}\n")).unwrap();
+        assert_eq!(
+            verify_cached_artifact_file(
+                &cached,
+                Some(expected_bytes.len() as u64),
+                Some(&expected_sha),
+            )
+            .unwrap(),
+            expected_bytes
+        );
+
+        fs::write(&cached, stale_same_size).unwrap();
+        assert!(
+            verify_cached_artifact_file(&cached, Some(expected_bytes.len() as u64), None).is_err()
         );
     }
 }

@@ -3,12 +3,14 @@ use crate::github::{
     build_client, cached_artifact_path, download_and_cache, fetch_akmenu_next_asset_by_id,
     fetch_latest_release, fetch_pico_loader_asset, fetch_sanrax_ysmenu_asset,
 };
+use crate::loaders::install_pico_loader_binaries_tx;
 use aura_lens_core::{
     BootHotkey, CatalogShellSpec, DeviceTarget, ShellEntry, ShellFamily, SwitcherConfig,
     SwitcherStatus, boot_entry_rel_path, builtin_shell_catalog, contains_switcher_marker,
     inspect_switcher as core_inspect_switcher, is_ysmenu_brick_risk, sanitize_shell_id,
-    validate_rel_path, validate_switcher_config,
+    sha256_hex, validate_rel_path, validate_switcher_config,
 };
+use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -17,6 +19,105 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use zip::ZipArchive;
 
 const EMBEDDED_SWITCHER_NDS: &[u8] = include_bytes!("../../../packs/lumen/LUMEN_SWITCHER.nds");
+const EMBEDDED_SWITCHER_MANIFEST_JSON: &str =
+    include_str!("../../../packs/lumen/manifest.json");
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmbeddedSwitcherManifest {
+    pub schema_version: u32,
+    pub artifact: String,
+    pub source_repo: String,
+    pub source_head: String,
+    pub protocol_version: u32,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+/// Verifies the embedded `LUMEN_SWITCHER.nds` binary against `packs/lumen/manifest.json`
+/// (`sha256`, exact byte size, and protocol version).
+pub fn verify_embedded_switcher_artifact() -> Result<EmbeddedSwitcherManifest, String> {
+    let manifest: EmbeddedSwitcherManifest = serde_json::from_str(EMBEDDED_SWITCHER_MANIFEST_JSON)
+        .map_err(|e| format!("Invalid packs/lumen/manifest.json: {e}"))?;
+
+    if manifest.artifact != "LUMEN_SWITCHER.nds" {
+        return Err(format!(
+            "Unexpected embedded switcher artifact '{}'",
+            manifest.artifact
+        ));
+    }
+    if manifest.source_repo != "lumen" || manifest.protocol_version != 2 {
+        return Err(format!(
+            "Unexpected embedded switcher manifest metadata (repo={}, protocolVersion={})",
+            manifest.source_repo, manifest.protocol_version
+        ));
+    }
+
+    let actual_size = EMBEDDED_SWITCHER_NDS.len() as u64;
+    if actual_size != manifest.size_bytes {
+        return Err(format!(
+            "Embedded LUMEN_SWITCHER.nds size mismatch: manifest expects {} bytes, got {actual_size}",
+            manifest.size_bytes
+        ));
+    }
+
+    let actual_sha = sha256_hex(EMBEDDED_SWITCHER_NDS);
+    let expected_sha = manifest.sha256.trim().to_ascii_lowercase();
+    if actual_sha != expected_sha {
+        return Err(format!(
+            "Embedded LUMEN_SWITCHER.nds SHA-256 mismatch: manifest expects {expected_sha}, got {actual_sha}"
+        ));
+    }
+
+    Ok(manifest)
+}
+
+fn is_root_boot_binary(rel: &str) -> bool {
+    rel.eq_ignore_ascii_case("_picoboot.nds") || rel.eq_ignore_ascii_case("boot.nds")
+}
+
+/// Versions an existing root boot file (`_picoboot.nds` or `boot.nds`) into
+/// `_lumen/backups/boot_<ts>/` before replacing it with different bytes.
+pub(crate) fn version_existing_boot_file(
+    card_path: &Path,
+    boot_rel: &str,
+    incoming_bytes: &[u8],
+) -> Result<Option<String>, String> {
+    if !is_root_boot_binary(boot_rel) {
+        return Ok(None);
+    }
+    let boot_abs = card_path.join(boot_rel);
+    if !boot_abs.is_file() {
+        return Ok(None);
+    }
+    let existing = fs::read(&boot_abs)
+        .map_err(|e| format!("Failed reading existing boot file {}: {e}", boot_abs.display()))?;
+    if existing.is_empty() {
+        return Ok(None);
+    }
+    let existing_sha = sha256_hex(&existing);
+    if existing_sha == sha256_hex(incoming_bytes) {
+        return Ok(None);
+    }
+
+    let ts = unix_now();
+    let mut backup_rel = format!("_lumen/backups/boot_{ts}/{boot_rel}");
+    let mut suffix = 0u32;
+    while card_path.join(&backup_rel).exists() {
+        suffix += 1;
+        backup_rel = format!("_lumen/backups/boot_{ts}_{suffix}/{boot_rel}");
+    }
+    let backup_abs = card_path.join(&backup_rel);
+    atomic_write_bytes(&backup_abs, &existing)?;
+    let read_back = fs::read(&backup_abs)
+        .map_err(|e| format!("Failed verifying boot backup {}: {e}", backup_abs.display()))?;
+    if sha256_hex(&read_back) != existing_sha {
+        return Err(format!(
+            "SHA-256 verification failed after backing up /{boot_rel} to /{backup_rel}."
+        ));
+    }
+    Ok(Some(backup_rel))
+}
 
 fn unix_now() -> u64 {
     SystemTime::now()
@@ -126,6 +227,9 @@ where
         entry
             .read_to_end(&mut buf)
             .map_err(|e| format!("Failed reading archive entry {}: {e}", entry.name()))?;
+        if is_root_boot_binary(&dest_rel) {
+            version_existing_boot_file(card_path, &dest_rel, &buf)?;
+        }
         write_asset_bytes(&card_path.join(&dest_rel), &buf)?;
     }
     Ok(())
@@ -221,6 +325,87 @@ fn find_first_matching_file(dir: &Path, matcher: &dyn Fn(&str) -> bool) -> Optio
     None
 }
 
+/// Extracts a Pico-Loader ZIP archive onto `card_path`, routing `picoLoader9.bin` and
+/// `picoLoader7.bin` exclusively through the unified v2 `_lumen/.pico_swap.json` transaction
+/// protocol while preserving existing user files under `/_pico/`.
+pub fn install_pico_loader_zip_to_card(
+    zip_path: &Path,
+    card_path: &Path,
+    pack_id: &str,
+) -> Result<(), String> {
+    let file = File::open(zip_path)
+        .map_err(|e| format!("Failed opening archive {}: {e}", zip_path.display()))?;
+    let mut archive = ZipArchive::new(file)
+        .map_err(|e| format!("Failed reading ZIP {}: {e}", zip_path.display()))?;
+
+    let mut loader_9: Option<Vec<u8>> = None;
+    let mut loader_7: Option<Vec<u8>> = None;
+    let mut support_files: Vec<(String, Vec<u8>)> = Vec::new();
+
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("Failed reading ZIP entry #{i}: {e}"))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let norm = entry.name().replace('\\', "/");
+        if norm.starts_with('/') || norm.split('/').any(|s| s == ".." || s == ".") {
+            continue;
+        }
+
+        let dest_rel = if norm.starts_with("_pico/") {
+            Some(norm.clone())
+        } else if !norm.contains('/')
+            && matches!(
+                norm.as_str(),
+                "picoLoader7.bin" | "picoLoader9.bin" | "aplist.bin" | "patchlist.bin" | "savelist.bin"
+            )
+        {
+            Some(format!("_pico/{norm}"))
+        } else {
+            None
+        };
+
+        let Some(dest_rel) = dest_rel else {
+            continue;
+        };
+        validate_rel_path(&dest_rel).map_err(|e| e.message)?;
+
+        let mut buf = Vec::new();
+        entry
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("Failed reading archive entry {}: {e}", entry.name()))?;
+
+        if dest_rel == "_pico/picoLoader9.bin" {
+            loader_9 = Some(buf);
+        } else if dest_rel == "_pico/picoLoader7.bin" {
+            loader_7 = Some(buf);
+        } else {
+            support_files.push((dest_rel, buf));
+        }
+    }
+
+    let bytes_9 = loader_9.ok_or_else(|| {
+        format!(
+            "Pico-Loader archive {} is missing picoLoader9.bin.",
+            zip_path.display()
+        )
+    })?;
+    let bytes_7 = loader_7.ok_or_else(|| {
+        format!(
+            "Pico-Loader archive {} is missing picoLoader7.bin.",
+            zip_path.display()
+        )
+    })?;
+
+    for (rel, bytes) in support_files {
+        atomic_write_bytes(&card_path.join(&rel), &bytes)?;
+    }
+
+    install_pico_loader_binaries_tx(card_path, pack_id, &bytes_9, &bytes_7)
+}
+
 async fn ensure_pico_loader_runtime(
     cache_dir: &Path,
     card_path: &Path,
@@ -253,21 +438,7 @@ async fn ensure_pico_loader_runtime(
     let client = build_client()?;
     let art = fetch_pico_loader_asset(&client, cache_dir, id, asset_name).await?;
     let zip_path = cached_artifact_path(cache_dir, &art.id, &art.version_tag, &art.filename);
-
-    extract_zip_filtered(&zip_path, card_path, |name| {
-        if name.starts_with("_pico/") {
-            Some(name.to_string())
-        } else if !name.contains('/')
-            && matches!(
-                name,
-                "picoLoader7.bin" | "picoLoader9.bin" | "aplist.bin" | "patchlist.bin" | "savelist.bin"
-            )
-        {
-            Some(format!("_pico/{name}"))
-        } else {
-            None
-        }
-    })
+    install_pico_loader_zip_to_card(&zip_path, card_path, id)
 }
 
 async fn ensure_m3_pico_boot_shims(
@@ -356,6 +527,7 @@ pub async fn install_switcher_bootloader(
     if !card_path.is_dir() {
         return Err(format!("SD card folder not found: {}", card_path.display()));
     }
+    verify_embedded_switcher_artifact()?;
     if ensure_pico_loader {
         ensure_pico_loader_runtime(cache_dir, card_path, target).await?;
         if target == DeviceTarget::M3dsReal {
@@ -368,7 +540,7 @@ pub async fn install_switcher_bootloader(
     let boot_abs = card_path.join(boot_rel);
     let mut cfg = load_or_default_config(card_path)?;
 
-    // Preserve any existing non-switcher launcher non-destructively!
+    // Preserve any existing non-switcher launcher non-destructively AND version any existing boot file!
     if boot_abs.is_file()
         && let Ok(existing_bytes) = fs::read(&boot_abs)
         && !contains_switcher_marker(&existing_bytes)
@@ -399,6 +571,7 @@ pub async fn install_switcher_bootloader(
         }
     }
 
+    version_existing_boot_file(card_path, boot_rel, EMBEDDED_SWITCHER_NDS)?;
     atomic_write_bytes(&boot_abs, EMBEDDED_SWITCHER_NDS)?;
     save_config_disk(card_path, &mut cfg)?;
     core_inspect_switcher(card_path, target).map_err(|e| e.message)
@@ -852,4 +1025,79 @@ pub fn remove_shell(
 
     save_config_disk(card_path, &mut cfg)?;
     core_inspect_switcher(card_path, target).map_err(|e| e.message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aura_lens_core::{PLE1_MAGIC, PLOAD_ARM7_VRAM_BASE};
+    use tempfile::tempdir;
+    use zip::write::SimpleFileOptions;
+
+    fn make_loader7_bytes(entry_point: u32, api_version: u16) -> Vec<u8> {
+        let mut buf = vec![0x44u8; 2048];
+        buf[0x00..0x04].copy_from_slice(&entry_point.to_le_bytes());
+        buf[0x0A..0x0C].copy_from_slice(&api_version.to_le_bytes());
+        buf[0x480..0x484].copy_from_slice(&PLE1_MAGIC.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn embedded_lumen_switcher_matches_manifest_sha256_and_size() {
+        let manifest = verify_embedded_switcher_artifact()
+            .expect("embedded LUMEN_SWITCHER.nds must match packs/lumen/manifest.json");
+        assert_eq!(manifest.artifact, "LUMEN_SWITCHER.nds");
+        assert_eq!(manifest.source_repo, "lumen");
+        assert_eq!(manifest.protocol_version, 2);
+        assert_eq!(EMBEDDED_SWITCHER_NDS.len() as u64, manifest.size_bytes);
+        assert_eq!(sha256_hex(EMBEDDED_SWITCHER_NDS), manifest.sha256);
+    }
+
+    #[test]
+    fn pico_loader_zip_extraction_routes_through_v2_tx_and_versions_existing_boot_file() {
+        let dir = tempdir().unwrap();
+        let card = dir.path().join("card");
+        fs::create_dir_all(card.join("_pico/sub")).unwrap();
+        fs::write(card.join("_pico/settings.json"), b"{\"keep\":true}").unwrap();
+        fs::write(card.join("_pico/legit.bak"), b"keep-bak").unwrap();
+        fs::write(card.join("_pico/sub/extra.part"), b"keep-part").unwrap();
+
+        let old_boot = vec![0x7Au8; 1024];
+        fs::write(card.join("_picoboot.nds"), &old_boot).unwrap();
+
+        let loader9 = vec![0x33u8; 1024];
+        let loader7 = make_loader7_bytes(PLOAD_ARM7_VRAM_BASE + 0x500, 4);
+        let zip_path = dir.path().join("Pico_Loader_DSPICO.zip");
+        {
+            let file = File::create(&zip_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+            zip.start_file("picoLoader9.bin", opts).unwrap();
+            zip.write_all(&loader9).unwrap();
+            zip.start_file("picoLoader7.bin", opts).unwrap();
+            zip.write_all(&loader7).unwrap();
+            zip.start_file("aplist.bin", opts).unwrap();
+            zip.write_all(b"APLIST").unwrap();
+            zip.finish().unwrap();
+        }
+
+        install_pico_loader_zip_to_card(&zip_path, &card, "pico_loader_dspico").unwrap();
+        assert_eq!(fs::read(card.join("_pico/picoLoader9.bin")).unwrap(), loader9);
+        assert_eq!(fs::read(card.join("_pico/picoLoader7.bin")).unwrap(), loader7);
+        assert_eq!(fs::read(card.join("_pico/aplist.bin")).unwrap(), b"APLIST");
+        assert_eq!(fs::read(card.join("_pico/settings.json")).unwrap(), b"{\"keep\":true}");
+        assert_eq!(fs::read(card.join("_pico/legit.bak")).unwrap(), b"keep-bak");
+        assert_eq!(fs::read(card.join("_pico/sub/extra.part")).unwrap(), b"keep-part");
+        assert!(!card.join("_lumen/.pico_swap.json").exists());
+        assert!(!card.join("_lumen/.pico_tx").exists());
+
+        // Versioning existing _picoboot.nds before replacement
+        let new_boot = vec![0x8Bu8; 1024];
+        let backup_rel = version_existing_boot_file(&card, "_picoboot.nds", &new_boot)
+            .unwrap()
+            .expect("expected boot backup path");
+        assert!(backup_rel.starts_with("_lumen/backups/boot_"));
+        assert!(backup_rel.ends_with("/_picoboot.nds"));
+        assert_eq!(fs::read(card.join(&backup_rel)).unwrap(), old_boot);
+    }
 }

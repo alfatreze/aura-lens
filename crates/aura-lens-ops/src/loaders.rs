@@ -1,169 +1,617 @@
+use crate::atomic_fs;
 use crate::executor::VolumeWriteGuard;
 use aura_lens_core::{
-    LUMEN_LOADERS_DIR_REL, PICO_ACTIVE_DIR_REL, PICO_BACKUP_DIR_REL, PICO_SWAP_JOURNAL_REL,
-    PicoLoaderInventory, inspect_pico_loaders, parse_pico_loader_7_header, sanitize_loader_pack_id,
-    sha256_hex,
+    LUMEN_LOADERS_DIR_REL, PICO_ACTIVE_DIR_REL, PICO_SWAP_JOURNAL_REL, PICO_TX_DIR_REL,
+    PICO_TX_NEW_DIR_REL, PICO_TX_PREV_DIR_REL, PicoLoaderInventory, inspect_pico_loaders,
+    parse_pico_loader_7_header, sanitize_loader_pack_id, sha256_hex,
 };
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct PicoSwapJournal {
-    schema_version: u32,
-    target_pack_id: String,
-    sha256_9: String,
-    sha256_7: String,
-    started_at: u64,
+static TX_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PicoSwapJournalV2 {
+    pub schema_version: u32,
+    pub tx_id: String,
+    pub writer: String,
+    pub phase: String,
+    pub target_pack_id: String,
+    pub had_prev9: bool,
+    pub had_prev7: bool,
+    pub prev_sha9: String,
+    pub prev_sha7: String,
+    pub new_sha9: String,
+    pub new_sha7: String,
 }
 
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+fn is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn atomic_write_synced(dest: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed creating parent directory {}: {e}", parent.display()))?;
+fn is_safe_tx_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn normalize_tx_pack_id(raw: &str) -> Result<String, String> {
+    let clean = sanitize_loader_pack_id(raw).map_err(|e| e.message)?;
+    let mut normalized: String = clean
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(32)
+        .collect();
+    if normalized.is_empty() {
+        normalized = "custom".into();
     }
-    let tmp_name = format!(
-        ".{}.swap.tmp",
-        dest.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("loader")
-    );
-    let tmp = dest.with_file_name(tmp_name);
-    let mut f = File::create(&tmp)
-        .map_err(|e| format!("Failed creating temp file {}: {e}", tmp.display()))?;
-    f.write_all(bytes)
-        .map_err(|e| format!("Failed writing temp file {}: {e}", tmp.display()))?;
-    f.sync_all()
-        .map_err(|e| format!("Failed syncing temp file {}: {e}", tmp.display()))?;
-    drop(f);
-    fs::rename(&tmp, dest)
-        .map_err(|e| format!("Failed finalizing file {}: {e}", dest.display()))?;
-    Ok(())
+    Ok(normalized)
 }
 
-fn write_verified_bin(dest: &Path, bytes: &[u8], expected_sha256: &str) -> Result<(), String> {
-    let mut f = File::create(dest)
-        .map_err(|e| format!("Failed creating {}: {e}", dest.display()))?;
-    f.write_all(bytes)
-        .map_err(|e| format!("Failed writing {}: {e}", dest.display()))?;
-    f.sync_all()
-        .map_err(|e| format!("Failed syncing {}: {e}", dest.display()))?;
-    drop(f);
+fn is_valid_swap_phase(phase: &str) -> bool {
+    matches!(
+        phase,
+        "STAGING" | "BACKING_UP" | "COMMITTING" | "VERIFYING"
+    )
+}
 
-    let read_back = fs::read(dest)
-        .map_err(|e| format!("Failed verifying {}: {e}", dest.display()))?;
-    if sha256_hex(&read_back) != expected_sha256 {
+fn is_valid_json_object(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(bytes).is_ok_and(|v| v.is_object())
+}
+
+fn is_non_empty_binary(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+}
+
+pub fn parse_pico_swap_journal_v2(raw: &str) -> Result<PicoSwapJournalV2, String> {
+    let mut j: PicoSwapJournalV2 = serde_json::from_str(raw)
+        .map_err(|e| format!("Invalid _lumen/.pico_swap.json format: {e}"))?;
+
+    if j.schema_version != 2 {
         return Err(format!(
-            "SHA-256 verification mismatch after writing {}",
-            dest.display()
+            "Unsupported .pico_swap.json schemaVersion {} (expected 2)",
+            j.schema_version
         ));
     }
+    if !is_safe_tx_token(&j.tx_id) {
+        return Err("Invalid txId in .pico_swap.json".into());
+    }
+    if j.writer != "lumen" && j.writer != "aura-lens" {
+        return Err(format!("Unsupported .pico_swap.json writer '{}'", j.writer));
+    }
+    if !is_valid_swap_phase(&j.phase) {
+        return Err(format!("Unknown .pico_swap.json phase '{}'", j.phase));
+    }
+    if !is_safe_tx_token(&j.target_pack_id) {
+        return Err("Invalid targetPackId in .pico_swap.json".into());
+    }
+
+    if j.had_prev9 {
+        if !is_hex64(&j.prev_sha9) {
+            return Err("Invalid prevSha9 in .pico_swap.json".into());
+        }
+        j.prev_sha9 = j.prev_sha9.to_ascii_lowercase();
+    } else if !j.prev_sha9.is_empty() {
+        return Err("Unexpected prevSha9 when hadPrev9 is false".into());
+    }
+
+    if j.had_prev7 {
+        if !is_hex64(&j.prev_sha7) {
+            return Err("Invalid prevSha7 in .pico_swap.json".into());
+        }
+        j.prev_sha7 = j.prev_sha7.to_ascii_lowercase();
+    } else if !j.prev_sha7.is_empty() {
+        return Err("Unexpected prevSha7 when hadPrev7 is false".into());
+    }
+
+    if !is_hex64(&j.new_sha9) || !is_hex64(&j.new_sha7) {
+        return Err("Invalid newSha9/newSha7 in .pico_swap.json".into());
+    }
+    j.new_sha9 = j.new_sha9.to_ascii_lowercase();
+    j.new_sha7 = j.new_sha7.to_ascii_lowercase();
+
+    Ok(j)
+}
+
+fn is_valid_journal_v2_bytes(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes)
+        .ok()
+        .is_some_and(|s| parse_pico_swap_journal_v2(s).is_ok())
+}
+
+struct TxPaths {
+    lumen_dir: std::path::PathBuf,
+    tx_root: std::path::PathBuf,
+    new_dir: std::path::PathBuf,
+    prev_dir: std::path::PathBuf,
+    journal_path: std::path::PathBuf,
+    pico_dir: std::path::PathBuf,
+    dst9: std::path::PathBuf,
+    dst7: std::path::PathBuf,
+    prev9: std::path::PathBuf,
+    prev7: std::path::PathBuf,
+    new9: std::path::PathBuf,
+    new7: std::path::PathBuf,
+}
+
+impl TxPaths {
+    fn for_card(card_path: &Path) -> Self {
+        let pico_dir = card_path.join(PICO_ACTIVE_DIR_REL);
+        let prev_dir = card_path.join(PICO_TX_PREV_DIR_REL);
+        let new_dir = card_path.join(PICO_TX_NEW_DIR_REL);
+        Self {
+            lumen_dir: card_path.join("_lumen"),
+            tx_root: card_path.join(PICO_TX_DIR_REL),
+            journal_path: card_path.join(PICO_SWAP_JOURNAL_REL),
+            dst9: pico_dir.join("picoLoader9.bin"),
+            dst7: pico_dir.join("picoLoader7.bin"),
+            prev9: prev_dir.join("picoLoader9.bin"),
+            prev7: prev_dir.join("picoLoader7.bin"),
+            new9: new_dir.join("picoLoader9.bin"),
+            new7: new_dir.join("picoLoader7.bin"),
+            pico_dir,
+            prev_dir,
+            new_dir,
+        }
+    }
+}
+
+fn is_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+}
+
+fn file_matches_sha256(path: &Path, expected_hex: &str) -> bool {
+    if !is_hex64(expected_hex) || !is_regular_file(path) {
+        return false;
+    }
+    fs::read(path)
+        .map(|b| sha256_hex(&b) == expected_hex.to_ascii_lowercase())
+        .unwrap_or(false)
+}
+
+fn validate_loader_pair_files(path9: &Path, path7: &Path) -> Result<(), String> {
+    let bytes_9 =
+        fs::read(path9).map_err(|e| format!("Failed reading {}: {e}", path9.display()))?;
+    let bytes_7 =
+        fs::read(path7).map_err(|e| format!("Failed reading {}: {e}", path7.display()))?;
+    parse_pico_loader_7_header(&bytes_7, bytes_9.len() as u64, bytes_7.len() as u64)
+        .map(|_| ())
+        .map_err(|e| format!("Invalid Pico-Loader image pair: {}", e.message))
+}
+
+fn verify_active_pair_with_sha_and_image(
+    path9: &Path,
+    path7: &Path,
+    sha9: &str,
+    sha7: &str,
+) -> Result<(), String> {
+    if !file_matches_sha256(path9, sha9) {
+        return Err(format!("{} SHA-256 mismatch", path9.display()));
+    }
+    if !file_matches_sha256(path7, sha7) {
+        return Err(format!("{} SHA-256 mismatch", path7.display()));
+    }
+    validate_loader_pair_files(path9, path7)
+}
+
+fn remove_protocol_file_and_temps(base_path: &Path) {
+    let _ = fs::remove_file(base_path);
+    let _ = fs::remove_file(atomic_fs::part_path_for(base_path));
+    let _ = fs::remove_file(atomic_fs::bak_path_for(base_path));
+}
+
+fn write_journal_v2(journal_path: &Path, j: &PicoSwapJournalV2) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(j)
+        .map_err(|e| format!("Failed serializing .pico_swap.json: {e}"))?;
+    atomic_fs::write_validated_atomic(journal_path, &bytes, is_valid_journal_v2_bytes)
+}
+
+fn write_verified_loader_bin(
+    dest: &Path,
+    bytes: &[u8],
+    expected_sha: &str,
+) -> Result<(), String> {
+    let expected = expected_sha.to_ascii_lowercase();
+    atomic_fs::write_validated_atomic(dest, bytes, |b| sha256_hex(b) == expected)
+}
+
+fn make_tx_id(new_sha9: &str) -> String {
+    let seq = TX_SEQ.fetch_add(1, Ordering::Relaxed);
+    let prefix = if new_sha9.len() >= 8 {
+        &new_sha9[..8]
+    } else {
+        "tx"
+    };
+    format!("al_{prefix}_{seq}")
+}
+
+fn prev_backup_ready(j: &PicoSwapJournalV2, p: &TxPaths) -> bool {
+    if j.had_prev9 && !file_matches_sha256(&p.prev9, &j.prev_sha9) {
+        return false;
+    }
+    if j.had_prev7 && !file_matches_sha256(&p.prev7, &j.prev_sha7) {
+        return false;
+    }
+    if j.had_prev9 && j.had_prev7 && validate_loader_pair_files(&p.prev9, &p.prev7).is_err() {
+        return false;
+    }
+    true
+}
+
+fn restore_active_from_prev(j: &PicoSwapJournalV2, p: &TxPaths) -> Result<(), String> {
+    if !prev_backup_ready(j, p) {
+        return Err("Swap backup missing or corrupt in _lumen/.pico_tx/prev".into());
+    }
+    fs::create_dir_all(&p.pico_dir)
+        .map_err(|e| format!("Failed ensuring {}: {e}", p.pico_dir.display()))?;
+
+    if j.had_prev9 {
+        if !file_matches_sha256(&p.dst9, &j.prev_sha9) {
+            let b9 = fs::read(&p.prev9)
+                .map_err(|e| format!("Failed reading backup {}: {e}", p.prev9.display()))?;
+            write_verified_loader_bin(&p.dst9, &b9, &j.prev_sha9)?;
+        }
+    } else {
+        remove_protocol_file_and_temps(&p.dst9);
+    }
+
+    if j.had_prev7 {
+        if !file_matches_sha256(&p.dst7, &j.prev_sha7) {
+            let b7 = fs::read(&p.prev7)
+                .map_err(|e| format!("Failed reading backup {}: {e}", p.prev7.display()))?;
+            write_verified_loader_bin(&p.dst7, &b7, &j.prev_sha7)?;
+        }
+    } else {
+        remove_protocol_file_and_temps(&p.dst7);
+    }
+
+    if j.had_prev9 && j.had_prev7 {
+        verify_active_pair_with_sha_and_image(&p.dst9, &p.dst7, &j.prev_sha9, &j.prev_sha7)?;
+    } else {
+        if j.had_prev9 && !file_matches_sha256(&p.dst9, &j.prev_sha9) {
+            return Err("Restored picoLoader9.bin SHA-256 mismatch".into());
+        }
+        if j.had_prev7 && !file_matches_sha256(&p.dst7, &j.prev_sha7) {
+            return Err("Restored picoLoader7.bin SHA-256 mismatch".into());
+        }
+        if !j.had_prev9 && is_regular_file(&p.dst9) {
+            return Err("Unexpected picoLoader9.bin present after rollback".into());
+        }
+        if !j.had_prev7 && is_regular_file(&p.dst7) {
+            return Err("Unexpected picoLoader7.bin present after rollback".into());
+        }
+    }
+
     Ok(())
 }
 
-fn is_ignored_name(name: &str) -> bool {
-    name.starts_with("._") || name == ".DS_Store"
+fn forward_complete_from_new(j: &PicoSwapJournalV2, p: &TxPaths) -> Result<(), String> {
+    verify_active_pair_with_sha_and_image(&p.new9, &p.new7, &j.new_sha9, &j.new_sha7)?;
+    fs::create_dir_all(&p.pico_dir)
+        .map_err(|e| format!("Failed ensuring {}: {e}", p.pico_dir.display()))?;
+
+    if !file_matches_sha256(&p.dst9, &j.new_sha9) {
+        let b9 = fs::read(&p.new9)
+            .map_err(|e| format!("Failed reading staged {}: {e}", p.new9.display()))?;
+        write_verified_loader_bin(&p.dst9, &b9, &j.new_sha9)?;
+    }
+    if !file_matches_sha256(&p.dst7, &j.new_sha7) {
+        let b7 = fs::read(&p.new7)
+            .map_err(|e| format!("Failed reading staged {}: {e}", p.new7.display()))?;
+        write_verified_loader_bin(&p.dst7, &b7, &j.new_sha7)?;
+    }
+
+    verify_active_pair_with_sha_and_image(&p.dst9, &p.dst7, &j.new_sha9, &j.new_sha7)
 }
 
-fn preserve_non_loader_tree(src_dir: &Path, dst_dir: &Path, is_root: bool) -> Result<(), String> {
-    let entries = fs::read_dir(src_dir)
-        .map_err(|e| format!("Failed reading backup directory {}: {e}", src_dir.display()))?;
+fn cleanup_transaction_state(p: &TxPaths) -> Result<(), String> {
+    if p.tx_root.exists() {
+        fs::remove_dir_all(&p.tx_root).map_err(|e| {
+            format!(
+                "Failed removing transaction directory {}: {e}",
+                p.tx_root.display()
+            )
+        })?;
+    }
+    if p.journal_path.exists() {
+        fs::remove_file(&p.journal_path).map_err(|e| {
+            format!(
+                "Failed removing swap journal {}: {e}",
+                p.journal_path.display()
+            )
+        })?;
+    }
+    Ok(())
+}
 
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("Failed reading backup entry: {e}"))?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if is_ignored_name(&name) {
-            continue;
-        }
-        if is_root && (name == "picoLoader9.bin" || name == "picoLoader7.bin") {
-            continue;
-        }
+/// Recovers any interrupted unified v2 Pico-Loader transaction (`_lumen/.pico_swap.json` +
+/// `_lumen/.pico_tx/{new,prev}`), supporting cross-writer recovery (`writer == "lumen"` or
+/// `"aura-lens"`). Preserves malformed/unknown journals untouched and returns `Err(...)`.
+/// Never moves/deletes `_pico/` or touches unrelated files/subdirs (including `*.bak`/`*.part`)
+/// inside `_pico/`.
+pub fn recover_pico_swap_v2(card_path: &Path) -> Result<bool, String> {
+    let p = TxPaths::for_card(card_path);
+    let journal_part = atomic_fs::part_path_for(&p.journal_path);
+    let journal_bak = atomic_fs::bak_path_for(&p.journal_path);
 
-        let src_path = entry.path();
-        let meta = fs::symlink_metadata(&src_path)
-            .map_err(|e| format!("Failed inspecting {}: {e}", src_path.display()))?;
-        if meta.file_type().is_symlink() {
-            continue;
+    if p.journal_path.exists() || journal_part.exists() || journal_bak.exists() {
+        // Only recover atomic fragments if a candidate is a valid JSON object; if corrupt/malformed,
+        // preserve everything untouched and block cleanly.
+        let any_valid_obj = [(&p.journal_path), &journal_bak, &journal_part]
+            .iter()
+            .any(|cand| {
+                is_regular_file(cand)
+                    && fs::read(cand).is_ok_and(|b| !b.is_empty() && is_valid_json_object(&b))
+            });
+        if !any_valid_obj {
+            return Err(
+                "Blocked: malformed _lumen/.pico_swap.json found (preserved untouched for inspection)."
+                    .into(),
+            );
         }
+        atomic_fs::recover_atomic_file(&p.journal_path, is_valid_json_object)?;
+    }
 
-        let dst_path = dst_dir.join(&name);
-        if meta.is_dir() {
-            fs::create_dir_all(&dst_path)
-                .map_err(|e| format!("Failed creating {}: {e}", dst_path.display()))?;
-            preserve_non_loader_tree(&src_path, &dst_path, false)?;
-        } else if meta.is_file() && !dst_path.exists() {
-            fs::copy(&src_path, &dst_path).map_err(|e| {
+    if !p.journal_path.exists() {
+        if p.tx_root.exists() {
+            fs::remove_dir_all(&p.tx_root).map_err(|e| {
                 format!(
-                    "Failed preserving {} -> {}: {e}",
-                    src_path.display(),
-                    dst_path.display()
+                    "Failed cleaning stale transaction folder {}: {e}",
+                    p.tx_root.display()
                 )
             })?;
         }
+        return Ok(false);
     }
-    Ok(())
+
+    // Parse v2 journal strictly. NEVER delete malformed or unknown schema/phase journals!
+    let raw_journal = fs::read_to_string(&p.journal_path).map_err(|e| {
+        format!(
+            "Blocked reading swap journal {}: {e}",
+            p.journal_path.display()
+        )
+    })?;
+    let j = parse_pico_swap_journal_v2(&raw_journal).map_err(|e| {
+        format!("Blocked by unknown or invalid _lumen/.pico_swap.json (preserved untouched): {e}")
+    })?;
+
+    // Recover .bak/.part ONLY for the 6 protocol-owned loader paths (never sweep /_pico!).
+    for proto_path in [&p.dst9, &p.dst7, &p.prev9, &p.prev7, &p.new9, &p.new7] {
+        atomic_fs::recover_atomic_file(proto_path, is_non_empty_binary)?;
+    }
+
+    match j.phase.as_str() {
+        "STAGING" | "BACKING_UP" => {
+            let mut active_intact = true;
+            if j.had_prev9 && !file_matches_sha256(&p.dst9, &j.prev_sha9) {
+                active_intact = false;
+            }
+            if j.had_prev7 && !file_matches_sha256(&p.dst7, &j.prev_sha7) {
+                active_intact = false;
+            }
+            if !j.had_prev9 && is_regular_file(&p.dst9) {
+                active_intact = false;
+            }
+            if !j.had_prev7 && is_regular_file(&p.dst7) {
+                active_intact = false;
+            }
+            if active_intact
+                && j.had_prev9
+                && j.had_prev7
+                && validate_loader_pair_files(&p.dst9, &p.dst7).is_err()
+            {
+                active_intact = false;
+            }
+
+            if !active_intact {
+                restore_active_from_prev(&j, &p)?;
+            }
+            cleanup_transaction_state(&p)?;
+            Ok(true)
+        }
+        "COMMITTING" => {
+            if restore_active_from_prev(&j, &p).is_ok() {
+                cleanup_transaction_state(&p)?;
+                return Ok(true);
+            }
+            if forward_complete_from_new(&j, &p).is_ok() {
+                cleanup_transaction_state(&p)?;
+                return Ok(true);
+            }
+            if verify_active_pair_with_sha_and_image(&p.dst9, &p.dst7, &j.new_sha9, &j.new_sha7)
+                .is_ok()
+            {
+                cleanup_transaction_state(&p)?;
+                return Ok(true);
+            }
+            Err("Swap recovery at COMMITTING failed: neither prev backup nor new staged pair could be verified.".into())
+        }
+        "VERIFYING" => {
+            if verify_active_pair_with_sha_and_image(&p.dst9, &p.dst7, &j.new_sha9, &j.new_sha7)
+                .is_ok()
+            {
+                cleanup_transaction_state(&p)?;
+                return Ok(true);
+            }
+            if forward_complete_from_new(&j, &p).is_ok() {
+                cleanup_transaction_state(&p)?;
+                return Ok(true);
+            }
+            if restore_active_from_prev(&j, &p).is_ok() {
+                cleanup_transaction_state(&p)?;
+                return Ok(true);
+            }
+            Err("Swap recovery at VERIFYING failed: neither active/new pair nor prev backup could be verified.".into())
+        }
+        other => Err(format!("Unsupported .pico_swap.json phase '{other}'")),
+    }
 }
 
-fn recover_interrupted_swap(pico_dir: &Path, pico_bak: &Path) -> Result<(), String> {
-    if !pico_bak.exists() {
-        return Ok(());
+/// Core unified v2 transaction runner (caller MUST already hold `VolumeWriteGuard`).
+pub(crate) fn install_pico_loader_binaries_tx_inner(
+    card_path: &Path,
+    pack_id: &str,
+    bytes_9: &[u8],
+    bytes_7: &[u8],
+) -> Result<(), String> {
+    if !card_path.is_dir() {
+        return Err(format!("SD card folder not found: {}", card_path.display()));
     }
 
-    if !pico_dir.exists() {
-        fs::rename(pico_bak, pico_dir).map_err(|e| {
-            format!(
-                "Failed recovering interrupted swap ({} -> {}): {e}",
-                pico_bak.display(),
-                pico_dir.display()
-            )
-        })?;
-        return Ok(());
-    }
+    let clean_pack_id = normalize_tx_pack_id(pack_id)?;
 
-    let has_complete_active =
-        pico_dir.join("picoLoader9.bin").is_file() && pico_dir.join("picoLoader7.bin").is_file();
-    if !has_complete_active {
-        fs::remove_dir_all(pico_dir).map_err(|e| {
+    // 1. Recover any pending transaction first; block cleanly if journal is unknown/corrupt.
+    recover_pico_swap_v2(card_path)?;
+
+    // 2. Validate incoming pair BEFORE touching /_pico or /_lumen/.pico_tx!
+    parse_pico_loader_7_header(bytes_7, bytes_9.len() as u64, bytes_7.len() as u64).map_err(
+        |e| {
             format!(
-                "Failed removing incomplete {} during swap recovery: {e}",
-                pico_dir.display()
+                "Loader pack '{clean_pack_id}' has invalid Pico-Loader binary bounds/header: {}",
+                e.message
             )
-        })?;
-        fs::rename(pico_bak, pico_dir).map_err(|e| {
-            format!(
-                "Failed restoring {} -> {} during swap recovery: {e}",
-                pico_bak.display(),
-                pico_dir.display()
-            )
-        })?;
+        },
+    )?;
+
+    let new_sha9 = sha256_hex(bytes_9);
+    let new_sha7 = sha256_hex(bytes_7);
+    let p = TxPaths::for_card(card_path);
+
+    let had_prev9 = is_regular_file(&p.dst9);
+    let had_prev7 = is_regular_file(&p.dst7);
+    let prev_bytes_9 = if had_prev9 {
+        Some(
+            fs::read(&p.dst9)
+                .map_err(|e| format!("Failed reading active {}: {e}", p.dst9.display()))?,
+        )
     } else {
-        preserve_non_loader_tree(pico_bak, pico_dir, true)?;
-        fs::remove_dir_all(pico_bak).map_err(|e| {
-            format!(
-                "Failed cleaning up stale backup {}: {e}",
-                pico_bak.display()
-            )
-        })?;
+        None
+    };
+    let prev_bytes_7 = if had_prev7 {
+        Some(
+            fs::read(&p.dst7)
+                .map_err(|e| format!("Failed reading active {}: {e}", p.dst7.display()))?,
+        )
+    } else {
+        None
+    };
+    let prev_sha9 = prev_bytes_9.as_deref().map(sha256_hex).unwrap_or_default();
+    let prev_sha7 = prev_bytes_7.as_deref().map(sha256_hex).unwrap_or_default();
+
+    fs::create_dir_all(&p.lumen_dir)
+        .map_err(|e| format!("Failed creating {}: {e}", p.lumen_dir.display()))?;
+    if p.tx_root.exists() {
+        fs::remove_dir_all(&p.tx_root)
+            .map_err(|e| format!("Failed clearing {}: {e}", p.tx_root.display()))?;
+    }
+    fs::create_dir_all(&p.new_dir)
+        .map_err(|e| format!("Failed creating {}: {e}", p.new_dir.display()))?;
+    fs::create_dir_all(&p.prev_dir)
+        .map_err(|e| format!("Failed creating {}: {e}", p.prev_dir.display()))?;
+    fs::create_dir_all(&p.pico_dir)
+        .map_err(|e| format!("Failed creating {}: {e}", p.pico_dir.display()))?;
+
+    let mut journal = PicoSwapJournalV2 {
+        schema_version: 2,
+        tx_id: make_tx_id(&new_sha9),
+        writer: "aura-lens".into(),
+        phase: "STAGING".into(),
+        target_pack_id: clean_pack_id,
+        had_prev9,
+        had_prev7,
+        prev_sha9,
+        prev_sha7,
+        new_sha9: new_sha9.clone(),
+        new_sha7: new_sha7.clone(),
+    };
+
+    // Phase 1: STAGING
+    write_journal_v2(&p.journal_path, &journal)?;
+    if let Err(err) = (|| -> Result<(), String> {
+        write_verified_loader_bin(&p.new9, bytes_9, &new_sha9)?;
+        write_verified_loader_bin(&p.new7, bytes_7, &new_sha7)?;
+        verify_active_pair_with_sha_and_image(&p.new9, &p.new7, &new_sha9, &new_sha7)
+    })() {
+        let _ = recover_pico_swap_v2(card_path);
+        return Err(err);
     }
 
-    Ok(())
+    // Phase 2: BACKING_UP
+    journal.phase = "BACKING_UP".into();
+    if let Err(err) = (|| -> Result<(), String> {
+        write_journal_v2(&p.journal_path, &journal)?;
+        if let Some(ref b9) = prev_bytes_9 {
+            write_verified_loader_bin(&p.prev9, b9, &journal.prev_sha9)?;
+        }
+        if let Some(ref b7) = prev_bytes_7 {
+            write_verified_loader_bin(&p.prev7, b7, &journal.prev_sha7)?;
+        }
+        Ok(())
+    })() {
+        let _ = recover_pico_swap_v2(card_path);
+        return Err(err);
+    }
+
+    // Phase 3: COMMITTING (ONLY replace /_pico/picoLoader9.bin and /_pico/picoLoader7.bin!)
+    journal.phase = "COMMITTING".into();
+    if let Err(err) = (|| -> Result<(), String> {
+        write_journal_v2(&p.journal_path, &journal)?;
+        write_verified_loader_bin(&p.dst9, bytes_9, &new_sha9)?;
+        write_verified_loader_bin(&p.dst7, bytes_7, &new_sha7)?;
+        Ok(())
+    })() {
+        let _ = recover_pico_swap_v2(card_path);
+        return Err(err);
+    }
+
+    // Phase 4: VERIFYING
+    journal.phase = "VERIFYING".into();
+    if let Err(err) = write_journal_v2(&p.journal_path, &journal) {
+        let _ = recover_pico_swap_v2(card_path);
+        return Err(err);
+    }
+
+    if let Err(err) = verify_active_pair_with_sha_and_image(&p.dst9, &p.dst7, &new_sha9, &new_sha7)
+    {
+        if restore_active_from_prev(&journal, &p).is_ok() {
+            let _ = cleanup_transaction_state(&p);
+        }
+        return Err(err);
+    }
+
+    cleanup_transaction_state(&p)
 }
 
-/// Atomically switches the active `/_pico` loader binaries to `/_lumen/loaders/<pack_id>/`.
+/// Installs/replaces `/_pico/picoLoader9.bin` and `/_pico/picoLoader7.bin` using the unified v2
+/// `_lumen/.pico_swap.json` transaction protocol, guarded by `VolumeWriteGuard`.
+pub fn install_pico_loader_binaries_tx(
+    card_path: &Path,
+    pack_id: &str,
+    bytes_9: &[u8],
+    bytes_7: &[u8],
+) -> Result<(), String> {
+    if !card_path.is_dir() {
+        return Err(format!("SD card folder not found: {}", card_path.display()));
+    }
+    let _guard = VolumeWriteGuard::acquire(card_path)?;
+    install_pico_loader_binaries_tx_inner(card_path, pack_id, bytes_9, bytes_7)
+}
+
+/// Atomically switches the active `/_pico` loader binaries to `/_lumen/loaders/<pack_id>/`
+/// via the unified v2 `_lumen/.pico_swap.json` transaction protocol (`P0-09`).
 ///
-/// Guarded by `VolumeWriteGuard`, writes `/_lumen/.pico_swap.json`, moves `/_pico` to `/_pico.bak`,
-/// copies verified `picoLoader9.bin` and `picoLoader7.bin` into `/_pico` (while preserving user
-/// files such as `settings.json`, `biosnds7.rom`, `usrcheat.dat`, and `covers/`), and removes
-/// `/_pico.bak` and `/_lumen/.pico_swap.json` once verified.
+/// NEVER renames/moves/deletes `/_pico/` itself and NEVER sweeps arbitrary `*.bak`/`*.part` files
+/// inside `/_pico/`, leaving `settings.json`, nested directories, and user files untouched.
 pub fn switch_active_pico_loader(
     card_path: &Path,
     pack_id: &str,
@@ -184,134 +632,55 @@ pub fn switch_active_pico_loader(
         ));
     }
 
-    let bytes_9 = fs::read(&src_9)
-        .map_err(|e| format!("Failed reading {}: {e}", src_9.display()))?;
-    let bytes_7 = fs::read(&src_7)
-        .map_err(|e| format!("Failed reading {}: {e}", src_7.display()))?;
-    if bytes_9.is_empty() || bytes_7.is_empty() {
-        return Err(format!(
-            "Loader pack '{clean_id}' contains an empty loader binary."
-        ));
-    }
+    let bytes_9 =
+        fs::read(&src_9).map_err(|e| format!("Failed reading {}: {e}", src_9.display()))?;
+    let bytes_7 =
+        fs::read(&src_7).map_err(|e| format!("Failed reading {}: {e}", src_7.display()))?;
 
-    parse_pico_loader_7_header(&bytes_7, bytes_9.len() as u64, bytes_7.len() as u64)
-        .map_err(|e| format!("Loader pack '{clean_id}' has invalid picoLoader7.bin: {}", e.message))?;
-
-    let sha256_9 = sha256_hex(&bytes_9);
-    let sha256_7 = sha256_hex(&bytes_7);
-
-    let pico_dir = card_path.join(PICO_ACTIVE_DIR_REL);
-    let pico_bak = card_path.join(PICO_BACKUP_DIR_REL);
-    let swap_journal_path = card_path.join(PICO_SWAP_JOURNAL_REL);
-
-    recover_interrupted_swap(&pico_dir, &pico_bak)?;
-
-    let journal = PicoSwapJournal {
-        schema_version: 1,
-        target_pack_id: clean_id.clone(),
-        sha256_9: sha256_9.clone(),
-        sha256_7: sha256_7.clone(),
-        started_at: unix_now(),
-    };
-    let journal_bytes = serde_json::to_vec_pretty(&journal)
-        .map_err(|e| format!("Failed serializing .pico_swap.json: {e}"))?;
-    atomic_write_synced(&swap_journal_path, &journal_bytes)?;
-
-    let had_existing_pico = pico_dir.exists();
-    if had_existing_pico {
-        fs::rename(&pico_dir, &pico_bak).map_err(|e| {
-            format!(
-                "Failed backing up {} -> {}: {e}",
-                pico_dir.display(),
-                pico_bak.display()
-            )
-        })?;
-    }
-
-    let swap_result: Result<(), String> = (|| {
-        fs::create_dir_all(&pico_dir)
-            .map_err(|e| format!("Failed creating {}: {e}", pico_dir.display()))?;
-        write_verified_bin(&pico_dir.join("picoLoader9.bin"), &bytes_9, &sha256_9)?;
-        write_verified_bin(&pico_dir.join("picoLoader7.bin"), &bytes_7, &sha256_7)?;
-        if had_existing_pico && pico_bak.exists() {
-            preserve_non_loader_tree(&pico_bak, &pico_dir, true)?;
-        }
-        Ok(())
-    })();
-
-    if let Err(err) = swap_result {
-        if had_existing_pico && pico_bak.exists() {
-            let _ = fs::remove_dir_all(&pico_dir);
-            let _ = fs::rename(&pico_bak, &pico_dir);
-        }
-        return Err(err);
-    }
-
-    if pico_bak.exists() {
-        fs::remove_dir_all(&pico_bak).map_err(|e| {
-            format!(
-                "Swapped /_pico successfully, but failed removing backup {}: {e}",
-                pico_bak.display()
-            )
-        })?;
-    }
-    if swap_journal_path.is_file() {
-        fs::remove_file(&swap_journal_path).map_err(|e| {
-            format!(
-                "Swapped /_pico successfully, but failed removing swap journal {}: {e}",
-                swap_journal_path.display()
-            )
-        })?;
-    }
-
+    install_pico_loader_binaries_tx_inner(card_path, &clean_id, &bytes_9, &bytes_7)?;
     inspect_pico_loaders(card_path).map_err(|e| e.message)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aura_lens_core::PLE1_MAGIC;
+    use aura_lens_core::{PLE1_MAGIC, PLOAD_ARM7_VRAM_BASE};
     use tempfile::TempDir;
 
-    fn build_loader7_bin(entry_point: u32, api_version: u16) -> Vec<u8> {
-        let mut buf = vec![0u8; 0x500];
+    fn build_loader9_bin(len: usize, fill: u8) -> Vec<u8> {
+        vec![fill; len]
+    }
+
+    fn build_loader7_bin(
+        len: usize,
+        api_version: u16,
+        entry_point: u32,
+        with_ple1: bool,
+        fill: u8,
+    ) -> Vec<u8> {
+        let mut buf = vec![fill; len];
         buf[0x00..0x04].copy_from_slice(&entry_point.to_le_bytes());
         buf[0x0A..0x0C].copy_from_slice(&api_version.to_le_bytes());
-        buf[0x480..0x484].copy_from_slice(&PLE1_MAGIC.to_le_bytes());
+        if with_ple1 && len >= 0x48C {
+            buf[0x480..0x484].copy_from_slice(&PLE1_MAGIC.to_le_bytes());
+        }
         buf
     }
 
-    #[test]
-    fn switch_active_pico_loader_swaps_bins_preserves_user_files_and_cleans_up_journal() {
-        let dir = TempDir::new().unwrap();
-        let root = dir.path();
-
-        let rasalopa_9 = b"RASALOPA-9";
-        let rasalopa_7 = build_loader7_bin(0x0380_0500, 4);
-        let dsigm_9 = b"DSIGM-9";
-        let dsigm_7 = build_loader7_bin(0x0380_048C, 5);
-
-        fs::create_dir_all(root.join("_lumen/loaders/rasalopa")).unwrap();
-        fs::write(root.join("_lumen/loaders/rasalopa/picoLoader9.bin"), rasalopa_9).unwrap();
-        fs::write(root.join("_lumen/loaders/rasalopa/picoLoader7.bin"), &rasalopa_7).unwrap();
-
-        fs::create_dir_all(root.join("_lumen/loaders/dsigm")).unwrap();
-        fs::write(root.join("_lumen/loaders/dsigm/picoLoader9.bin"), dsigm_9).unwrap();
-        fs::write(root.join("_lumen/loaders/dsigm/picoLoader7.bin"), &dsigm_7).unwrap();
-
+    fn seed_unrelated_pico_tree(root: &Path) {
         fs::create_dir_all(root.join("_pico/covers/nds")).unwrap();
-        fs::write(root.join("_pico/picoLoader9.bin"), rasalopa_9).unwrap();
-        fs::write(root.join("_pico/picoLoader7.bin"), &rasalopa_7).unwrap();
+        fs::create_dir_all(root.join("_pico/sub")).unwrap();
+        fs::create_dir_all(root.join("_pico/cheats")).unwrap();
         fs::write(root.join("_pico/settings.json"), b"{\"theme\":\"sakura\"}").unwrap();
         fs::write(root.join("_pico/covers/nds/ABCD.bmp"), b"BMPDATA").unwrap();
+        fs::write(root.join("_pico/sub/file.dat"), b"keep-sub-file").unwrap();
+        fs::write(root.join("_pico/sub/custom.part"), b"keep-sub-part").unwrap();
+        fs::write(root.join("_pico/legit.bak"), b"keep-legit-bak").unwrap();
+        fs::write(root.join("_pico/legit.part"), b"keep-legit-part").unwrap();
+        fs::write(root.join("_pico/cheats/game.dat"), b"keep-cheat").unwrap();
+    }
 
-        let inv = switch_active_pico_loader(root, "dsigm").unwrap();
-        assert_eq!(inv.active_pack_id.as_deref(), Some("dsigm"));
-        assert!(inv.has_active_pico);
-        assert_eq!(inv.active_bin_info.as_ref().unwrap().api_version, 5);
-
-        assert_eq!(fs::read(root.join("_pico/picoLoader9.bin")).unwrap(), dsigm_9);
-        assert_eq!(fs::read(root.join("_pico/picoLoader7.bin")).unwrap(), dsigm_7);
+    fn assert_unrelated_pico_tree_intact(root: &Path) {
         assert_eq!(
             fs::read(root.join("_pico/settings.json")).unwrap(),
             b"{\"theme\":\"sakura\"}"
@@ -320,60 +689,229 @@ mod tests {
             fs::read(root.join("_pico/covers/nds/ABCD.bmp")).unwrap(),
             b"BMPDATA"
         );
-        assert!(!root.join("_pico.bak").exists());
-        assert!(!root.join("_lumen/.pico_swap.json").exists());
+        assert_eq!(
+            fs::read(root.join("_pico/sub/file.dat")).unwrap(),
+            b"keep-sub-file"
+        );
+        assert_eq!(
+            fs::read(root.join("_pico/sub/custom.part")).unwrap(),
+            b"keep-sub-part"
+        );
+        assert_eq!(
+            fs::read(root.join("_pico/legit.bak")).unwrap(),
+            b"keep-legit-bak"
+        );
+        assert_eq!(
+            fs::read(root.join("_pico/legit.part")).unwrap(),
+            b"keep-legit-part"
+        );
+        assert_eq!(
+            fs::read(root.join("_pico/cheats/game.dat")).unwrap(),
+            b"keep-cheat"
+        );
     }
 
     #[test]
-    fn switch_active_pico_loader_recovers_from_interrupted_swap() {
+    fn switch_active_pico_loader_swaps_bins_preserves_user_files_and_cleans_up_journal() {
         let dir = TempDir::new().unwrap();
         let root = dir.path();
 
-        let rasalopa_9 = b"RASALOPA-9";
-        let rasalopa_7 = build_loader7_bin(0x0380_0500, 4);
+        let rasalopa_9 = build_loader9_bin(2048, 0x51);
+        let rasalopa_7 = build_loader7_bin(2048, 4, PLOAD_ARM7_VRAM_BASE + 0x500, true, 0x52);
+        let dsigm_9 = build_loader9_bin(2049, 0x61);
+        let dsigm_7 = build_loader7_bin(2048, 5, PLOAD_ARM7_VRAM_BASE + 0x48C, true, 0x62);
 
         fs::create_dir_all(root.join("_lumen/loaders/rasalopa")).unwrap();
-        fs::write(root.join("_lumen/loaders/rasalopa/picoLoader9.bin"), rasalopa_9).unwrap();
+        fs::write(root.join("_lumen/loaders/rasalopa/picoLoader9.bin"), &rasalopa_9).unwrap();
         fs::write(root.join("_lumen/loaders/rasalopa/picoLoader7.bin"), &rasalopa_7).unwrap();
 
-        // Simulate prior crash after `_pico -> _pico.bak` rename.
-        fs::create_dir_all(root.join("_pico.bak")).unwrap();
-        fs::write(root.join("_pico.bak/picoLoader9.bin"), b"OLD9").unwrap();
-        fs::write(
-            root.join("_pico.bak/picoLoader7.bin"),
-            build_loader7_bin(0x0380_0490, 4),
-        )
-        .unwrap();
-        fs::write(root.join("_pico.bak/settings.json"), b"{\"preserved\":true}").unwrap();
-        fs::write(root.join("_lumen/.pico_swap.json"), b"{\"target_pack_id\":\"old\"}").unwrap();
+        fs::create_dir_all(root.join("_lumen/loaders/dsigm")).unwrap();
+        fs::write(root.join("_lumen/loaders/dsigm/picoLoader9.bin"), &dsigm_9).unwrap();
+        fs::write(root.join("_lumen/loaders/dsigm/picoLoader7.bin"), &dsigm_7).unwrap();
 
-        let inv = switch_active_pico_loader(root, "rasalopa").unwrap();
-        assert_eq!(inv.active_pack_id.as_deref(), Some("rasalopa"));
-        assert!(inv.warnings.is_empty());
-        assert_eq!(fs::read(root.join("_pico/picoLoader9.bin")).unwrap(), rasalopa_9);
-        assert_eq!(
-            fs::read(root.join("_pico/settings.json")).unwrap(),
-            b"{\"preserved\":true}"
-        );
-        assert!(!root.join("_pico.bak").exists());
+        seed_unrelated_pico_tree(root);
+        fs::write(root.join("_pico/picoLoader9.bin"), &rasalopa_9).unwrap();
+        fs::write(root.join("_pico/picoLoader7.bin"), &rasalopa_7).unwrap();
+
+        let inv = switch_active_pico_loader(root, "dsigm").unwrap();
+        assert_eq!(inv.active_pack_id.as_deref(), Some("dsigm"));
+        assert!(inv.has_active_pico);
+        assert_eq!(inv.active_bin_info.as_ref().unwrap().api_version, 5);
+
+        assert_eq!(fs::read(root.join("_pico/picoLoader9.bin")).unwrap(), dsigm_9);
+        assert_eq!(fs::read(root.join("_pico/picoLoader7.bin")).unwrap(), dsigm_7);
+        assert_unrelated_pico_tree_intact(root);
+        assert!(!root.join("_lumen/.pico_tx").exists());
         assert!(!root.join("_lumen/.pico_swap.json").exists());
     }
 
     #[test]
-    fn switch_active_pico_loader_rejects_missing_or_unsafe_pack_id() {
+    fn v2_cross_writer_swap_recovery_and_unknown_journal_rejection() {
         let dir = TempDir::new().unwrap();
         let root = dir.path();
 
-        let orig_9 = b"ORIG9";
-        let orig_7 = build_loader7_bin(0x0380_0500, 4);
+        let orig9 = build_loader9_bin(2048, 0x51);
+        let orig7 = build_loader7_bin(2048, 4, PLOAD_ARM7_VRAM_BASE + 0x490, true, 0x52);
+        let next9 = build_loader9_bin(2049, 0x71);
+        let next7 = build_loader7_bin(2048, 3, PLOAD_ARM7_VRAM_BASE + 0x490, false, 0x72);
+        let orig_sha9 = sha256_hex(&orig9);
+        let orig_sha7 = sha256_hex(&orig7);
+        let next_sha9 = sha256_hex(&next9);
+        let next_sha7 = sha256_hex(&next7);
+
+        seed_unrelated_pico_tree(root);
+
+        let make_journal = |writer: &str, phase: &str| {
+            let j = PicoSwapJournalV2 {
+                schema_version: 2,
+                tx_id: "tx_cross_01".into(),
+                writer: writer.into(),
+                phase: phase.into(),
+                target_pack_id: "upstream".into(),
+                had_prev9: true,
+                had_prev7: true,
+                prev_sha9: orig_sha9.clone(),
+                prev_sha7: orig_sha7.clone(),
+                new_sha9: next_sha9.clone(),
+                new_sha7: next_sha7.clone(),
+            };
+            serde_json::to_vec_pretty(&j).unwrap()
+        };
+
+        // 1. Lumen interrupted at STAGING -> aura-lens cleans tx & keeps orig
+        fs::create_dir_all(root.join("_lumen/.pico_tx/new")).unwrap();
+        fs::create_dir_all(root.join("_lumen/.pico_tx/prev")).unwrap();
+        fs::write(root.join("_pico/picoLoader9.bin"), &orig9).unwrap();
+        fs::write(root.join("_pico/picoLoader7.bin"), &orig7).unwrap();
+        fs::write(
+            root.join("_lumen/.pico_tx/new/picoLoader9.bin.part"),
+            b"partial",
+        )
+        .unwrap();
+        fs::write(
+            root.join("_lumen/.pico_swap.json"),
+            make_journal("lumen", "STAGING"),
+        )
+        .unwrap();
+        assert!(recover_pico_swap_v2(root).unwrap());
+        assert_eq!(fs::read(root.join("_pico/picoLoader9.bin")).unwrap(), orig9);
+        assert_eq!(fs::read(root.join("_pico/picoLoader7.bin")).unwrap(), orig7);
+        assert!(!root.join("_lumen/.pico_tx").exists());
+        assert!(!root.join("_lumen/.pico_swap.json").exists());
+        assert_unrelated_pico_tree_intact(root);
+
+        // 2. Lumen interrupted at BACKING_UP -> aura-lens cleans tx & keeps orig
+        fs::create_dir_all(root.join("_lumen/.pico_tx/new")).unwrap();
+        fs::create_dir_all(root.join("_lumen/.pico_tx/prev")).unwrap();
+        fs::write(root.join("_lumen/.pico_tx/new/picoLoader9.bin"), &next9).unwrap();
+        fs::write(root.join("_lumen/.pico_tx/new/picoLoader7.bin"), &next7).unwrap();
+        fs::write(root.join("_lumen/.pico_tx/prev/picoLoader9.bin.part"), b"half").unwrap();
+        fs::write(
+            root.join("_lumen/.pico_swap.json"),
+            make_journal("lumen", "BACKING_UP"),
+        )
+        .unwrap();
+        assert!(recover_pico_swap_v2(root).unwrap());
+        assert_eq!(fs::read(root.join("_pico/picoLoader9.bin")).unwrap(), orig9);
+        assert_eq!(fs::read(root.join("_pico/picoLoader7.bin")).unwrap(), orig7);
+        assert!(!root.join("_lumen/.pico_tx").exists());
+        assert!(!root.join("_lumen/.pico_swap.json").exists());
+        assert_unrelated_pico_tree_intact(root);
+
+        // 3. Lumen interrupted at COMMITTING with protocol .part/.bak on picoLoader7.bin -> rolls back to prev, keeps user .bak/.part!
+        fs::create_dir_all(root.join("_lumen/.pico_tx/new")).unwrap();
+        fs::create_dir_all(root.join("_lumen/.pico_tx/prev")).unwrap();
+        fs::write(root.join("_lumen/.pico_tx/prev/picoLoader9.bin"), &orig9).unwrap();
+        fs::write(root.join("_lumen/.pico_tx/prev/picoLoader7.bin"), &orig7).unwrap();
+        fs::write(root.join("_lumen/.pico_tx/new/picoLoader9.bin"), &next9).unwrap();
+        fs::write(root.join("_lumen/.pico_tx/new/picoLoader7.bin"), &next7).unwrap();
+        fs::write(root.join("_pico/picoLoader9.bin"), &next9).unwrap();
+        fs::remove_file(root.join("_pico/picoLoader7.bin")).unwrap();
+        fs::write(root.join("_pico/picoLoader7.bin.part"), b"half").unwrap();
+        fs::write(root.join("_pico/picoLoader7.bin.bak"), &orig7).unwrap();
+        fs::write(
+            root.join("_lumen/.pico_swap.json"),
+            make_journal("lumen", "COMMITTING"),
+        )
+        .unwrap();
+        assert!(recover_pico_swap_v2(root).unwrap());
+        assert_eq!(fs::read(root.join("_pico/picoLoader9.bin")).unwrap(), orig9);
+        assert_eq!(fs::read(root.join("_pico/picoLoader7.bin")).unwrap(), orig7);
+        assert!(!root.join("_pico/picoLoader7.bin.part").exists());
+        assert!(!root.join("_pico/picoLoader7.bin.bak").exists());
+        assert!(!root.join("_lumen/.pico_tx").exists());
+        assert!(!root.join("_lumen/.pico_swap.json").exists());
+        assert_unrelated_pico_tree_intact(root);
+
+        // 4. aura-lens interrupted at VERIFYING -> finalizes forward to next (does NOT roll back)
+        fs::create_dir_all(root.join("_lumen/.pico_tx/new")).unwrap();
+        fs::create_dir_all(root.join("_lumen/.pico_tx/prev")).unwrap();
+        fs::write(root.join("_lumen/.pico_tx/prev/picoLoader9.bin"), &orig9).unwrap();
+        fs::write(root.join("_lumen/.pico_tx/prev/picoLoader7.bin"), &orig7).unwrap();
+        fs::write(root.join("_lumen/.pico_tx/new/picoLoader9.bin"), &next9).unwrap();
+        fs::write(root.join("_lumen/.pico_tx/new/picoLoader7.bin"), &next7).unwrap();
+        fs::write(root.join("_pico/picoLoader9.bin"), &next9).unwrap();
+        fs::write(root.join("_pico/picoLoader7.bin"), &next7).unwrap();
+        fs::write(
+            root.join("_lumen/.pico_swap.json"),
+            make_journal("aura-lens", "VERIFYING"),
+        )
+        .unwrap();
+        assert!(recover_pico_swap_v2(root).unwrap());
+        assert_eq!(fs::read(root.join("_pico/picoLoader9.bin")).unwrap(), next9);
+        assert_eq!(fs::read(root.join("_pico/picoLoader7.bin")).unwrap(), next7);
+        assert!(!root.join("_lumen/.pico_tx").exists());
+        assert!(!root.join("_lumen/.pico_swap.json").exists());
+        assert_unrelated_pico_tree_intact(root);
+
+        // 5. Unknown/malformed journal returns Err and preserves journal, tx, and _pico untouched
+        fs::create_dir_all(root.join("_lumen/.pico_tx/prev")).unwrap();
+        fs::write(root.join("_lumen/.pico_tx/prev/picoLoader9.bin"), &orig9).unwrap();
+        let unknown_journal =
+            b"{\n  \"schemaVersion\": 99,\n  \"writer\": \"future-tool\",\n  \"phase\": \"COMMITTING\"\n}\n";
+        fs::write(root.join("_lumen/.pico_swap.json"), unknown_journal).unwrap();
+        assert!(recover_pico_swap_v2(root).is_err());
+        assert_eq!(
+            fs::read(root.join("_lumen/.pico_swap.json")).unwrap(),
+            unknown_journal
+        );
+        assert!(root.join("_lumen/.pico_tx/prev/picoLoader9.bin").is_file());
+        assert_eq!(fs::read(root.join("_pico/picoLoader9.bin")).unwrap(), next9);
+        assert_unrelated_pico_tree_intact(root);
+
+        // Subsequent install/switch attempt must also fail cleanly without clobbering unknown journal
+        fs::create_dir_all(root.join("_lumen/loaders/rasalopa")).unwrap();
+        fs::write(root.join("_lumen/loaders/rasalopa/picoLoader9.bin"), &orig9).unwrap();
+        fs::write(root.join("_lumen/loaders/rasalopa/picoLoader7.bin"), &orig7).unwrap();
+        assert!(switch_active_pico_loader(root, "rasalopa").is_err());
+        assert_eq!(
+            fs::read(root.join("_lumen/.pico_swap.json")).unwrap(),
+            unknown_journal
+        );
+        assert_unrelated_pico_tree_intact(root);
+    }
+
+    #[test]
+    fn switch_active_pico_loader_rejects_missing_unsafe_or_invalid_pack() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+
+        let orig_9 = build_loader9_bin(1024, 0x11);
+        let orig_7 = build_loader7_bin(2048, 4, PLOAD_ARM7_VRAM_BASE + 0x500, true, 0x22);
         fs::create_dir_all(root.join("_pico")).unwrap();
-        fs::write(root.join("_pico/picoLoader9.bin"), orig_9).unwrap();
+        fs::write(root.join("_pico/picoLoader9.bin"), &orig_9).unwrap();
         fs::write(root.join("_pico/picoLoader7.bin"), &orig_7).unwrap();
+
+        // Invalid loader bounds in pack must be rejected before touching /_pico or .pico_tx
+        fs::create_dir_all(root.join("_lumen/loaders/badpack")).unwrap();
+        fs::write(root.join("_lumen/loaders/badpack/picoLoader9.bin"), b"SHORT9").unwrap();
+        fs::write(root.join("_lumen/loaders/badpack/picoLoader7.bin"), &orig_7).unwrap();
 
         assert!(switch_active_pico_loader(root, "nonexistent").is_err());
         assert!(switch_active_pico_loader(root, "../evil").is_err());
+        assert!(switch_active_pico_loader(root, "badpack").is_err());
         assert_eq!(fs::read(root.join("_pico/picoLoader9.bin")).unwrap(), orig_9);
-        assert!(!root.join("_pico.bak").exists());
+        assert!(!root.join("_lumen/.pico_tx").exists());
         assert!(!root.join("_lumen/.pico_swap.json").exists());
     }
 }

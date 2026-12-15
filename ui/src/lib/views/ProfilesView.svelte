@@ -271,14 +271,23 @@
   }
 
   async function handleTransferSave() {
-    const cleanRom = txRomRelPath.trim().replace(/^\/+/, '');
-    const cleanCode = txGameCode.trim().toUpperCase();
-    if (!cleanRom || cleanRom.endsWith('/')) {
-      errorMsg = 'Enter the relative ROM path on the SD card (e.g. roms/nds/Mario Kart DS.nds).';
+    const cleanRom = txRomRelPath
+      .trim()
+      .replace(/^(?:sdmc:|sd:|fat:)/i, '')
+      .replace(/\\+/g, '/')
+      .replace(/\/+/g, '/')
+      .replace(/^\/+/, '')
+      .replace(/\/+$/, '');
+    const cleanCode = txGameCode
+      .trim()
+      .replace(/^(?:NTR|TWL|CTR|KTR)-/i, '')
+      .toUpperCase();
+    if (!cleanRom || cleanRom.split('/').some((seg) => !seg || seg === '.' || seg === '..')) {
+      errorMsg = 'Enter a valid relative ROM path on the SD card (e.g. roms/nds/Mario Kart DS.nds).';
       return;
     }
     if (!/^[A-Z0-9]{4}$/.test(cleanCode)) {
-      errorMsg = 'Enter the 4-character DS game code (e.g. AMCE).';
+      errorMsg = 'Enter the 4-character DS game code (e.g. AMCE or NTR-AMCE).';
       return;
     }
     if (!txFromUid8 || !txToUid8 || txFromUid8 === txToUid8) {
@@ -300,7 +309,10 @@
         txMoveFile,
       );
       transferReport = rep;
-      successMsg = `${rep.moved ? 'Moved' : 'Copied'} DS save (${formatBytes(rep.bytes_transferred)}) to /${rep.dest_rel_path} (SHA-256 verified).`;
+      const archiveNote = rep.previous_dest_archived
+        ? ` Previous destination archived at /${rep.previous_dest_archived}.`
+        : '';
+      successMsg = `${rep.moved ? 'Moved' : 'Copied'} DS save (${formatBytes(rep.bytes_transferred)}) to /${rep.dest_rel_path} (SHA-256 verified).${archiveNote}`;
       await reloadProfiles();
       onChanged?.();
     } catch (e) {
@@ -641,7 +653,7 @@
         <div>
           <h3>Transfer DS Save (.sav) Between Profiles</h3>
           <p class="muted" style="margin: 2px 0 0; font-size: 12.5px;">
-            Resolves Owner (<span class="mono">&lt;rom&gt;.sav</span>) and Secondary (<span class="mono">/_aura/p/&lt;uid8&gt;/nds/&lt;CODE&gt;_&lt;crc8&gt;.sav</span>) paths deterministically, verifies SHA-256 on disk, and writes pure-ASCII destinations atomically.
+            Resolves Owner (<span class="mono">&lt;rom&gt;.sav</span>) and Secondary (<span class="mono">/_aura/p/&lt;uid8&gt;/nds/&lt;CODE&gt;_&lt;fnv32&gt;.sav</span>) paths deterministically, verifies SHA-256 on disk, and atomically archives any differing existing destination to <span class="mono">.prev_&lt;ts&gt;.sav</span> before replacing.
           </p>
         </div>
       </div>
@@ -661,9 +673,9 @@
           <input
             id="tx-code"
             type="text"
-            maxlength="4"
+            maxlength="8"
             bind:value={txGameCode}
-            placeholder="AMCE"
+            placeholder="AMCE or NTR-AMCE"
           />
         </div>
         <div class="field">
@@ -691,7 +703,7 @@
       <div class="transfer-footer">
         <label class="checkbox-row">
           <input type="checkbox" bind:checked={txMoveFile} />
-          <span>Move file (remove source <span class="mono">.sav</span> only after SHA-256 verification succeeds)</span>
+          <span>Move file (remove source <span class="mono">.sav</span> only after SHA-256 verification succeeds; existing differing destination is archived to <span class="mono">.prev_&lt;ts&gt;.sav</span>)</span>
         </label>
         <Button
           variant="primary"
@@ -712,6 +724,11 @@
             <span class="mono">/{transferReport.source_rel_path}</span> →
             <span class="mono">/{transferReport.dest_rel_path}</span>
           </div>
+          {#if transferReport.previous_dest_archived}
+            <div class="mono" style="font-size: 12px; margin-top: 4px;">
+              Archived previous destination: /{transferReport.previous_dest_archived}
+            </div>
+          {/if}
           <div class="muted mono" style="font-size: 11.5px; margin-top: 4px;">
             {formatBytes(transferReport.bytes_transferred)} · SHA-256: {transferReport.sha256_hex}
           </div>

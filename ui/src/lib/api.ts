@@ -826,22 +826,36 @@ export async function transferProfileDsSave(
   moveFile: boolean,
 ): Promise<SaveTransferReport> {
   if (!isTauriRuntime()) {
-    const code = (gameCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '') + 'XXXX').slice(0, 4);
+    const code = (
+      gameCode
+        .trim()
+        .replace(/^(?:NTR|TWL|CTR|KTR)-/i, '')
+        .toUpperCase()
+        .replace(/[^A-Z0-9]/g, '') + 'XXXX'
+    ).slice(0, 4);
+    const cleanRom = romRelPath
+      .trim()
+      .replace(/^(?:sdmc:|sd:|fat:)/i, '')
+      .replace(/\\+/g, '/')
+      .replace(/\/+/g, '/')
+      .replace(/^\/+/, '')
+      .replace(/\/+$/, '');
     const dest =
       toUid8 === 'owner001'
-        ? romRelPath.replace(/\.[^/.]+$/, '.sav')
-        : `_aura/p/${toUid8}/nds/${code}_4f.sav`;
+        ? cleanRom.replace(/\.[^/.]+$/, '.sav')
+        : `_aura/p/${toUid8}/nds/${code}_e96525d0.sav`;
     return {
       from_uid8: fromUid8,
       to_uid8: toUid8,
       source_rel_path:
         fromUid8 === 'owner001'
-          ? romRelPath.replace(/\.[^/.]+$/, '.sav')
-          : `_aura/p/${fromUid8}/nds/${code}_4f.sav`,
+          ? cleanRom.replace(/\.[^/.]+$/, '.sav')
+          : `_aura/p/${fromUid8}/nds/${code}_e96525d0.sav`,
       dest_rel_path: dest,
       bytes_transferred: 32768,
       sha256_hex: '4f8d2b1c9e70a3126b44d19f22c8103a8b55d601e4a7f90c231b00aa12345678',
       moved: moveFile,
+      previous_dest_archived: null,
     };
   }
   return invoke<SaveTransferReport>('transfer_profile_ds_save', {

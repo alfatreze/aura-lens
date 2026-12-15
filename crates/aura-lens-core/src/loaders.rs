@@ -11,12 +11,30 @@ pub const PICO_ACTIVE_DIR_REL: &str = "_pico";
 pub const LUMEN_LOADERS_DIR_REL: &str = "_lumen/loaders";
 /// Relative path to the crash-recovery swap journal written while switching loaders.
 pub const PICO_SWAP_JOURNAL_REL: &str = "_lumen/.pico_swap.json";
-/// Relative directory used as the atomic backup target during `/_pico` swaps.
+/// Relative root directory for unified v2 Pico-Loader swap transactions.
+pub const PICO_TX_DIR_REL: &str = "_lumen/.pico_tx";
+/// Relative staging directory for incoming loader binaries during a v2 swap.
+pub const PICO_TX_NEW_DIR_REL: &str = "_lumen/.pico_tx/new";
+/// Relative backup directory for previous loader binaries during a v2 swap.
+pub const PICO_TX_PREV_DIR_REL: &str = "_lumen/.pico_tx/prev";
+/// Legacy v1 backup directory kept only for warning detection.
 pub const PICO_BACKUP_DIR_REL: &str = "_pico.bak";
+
+/// Minimum valid `picoLoader9.bin` byte size (`PLOAD_MIN_ARM9_SIZE`).
+pub const PLOAD_MIN_ARM9_SIZE: u64 = 512;
+/// Maximum valid `picoLoader9.bin` byte size (`PLOAD_MAX_ARM9_SIZE`).
+pub const PLOAD_MAX_ARM9_SIZE: u64 = 256 * 1024;
+/// Maximum valid `picoLoader7.bin` byte size (`PLOAD_MAX_ARM7_SIZE`).
+pub const PLOAD_MAX_ARM7_SIZE: u64 = 256 * 1024;
+/// ARM7 VRAM base address (`PLOAD_ARM7_VRAM_BASE`).
+pub const PLOAD_ARM7_VRAM_BASE: u32 = 0x0600_0000;
+/// Maximum supported Pico-Loader API version (`PLOAD_MAX_SUPPORTED_API`).
+pub const PLOAD_MAX_SUPPORTED_API: u16 = 16;
 
 /// Little-endian `"PLE1"` extension magic (`0x31454C50`) located at offset `0x480` in `picoLoader7.bin`.
 pub const PLE1_MAGIC: u32 = 0x3145_4C50;
 pub const PLE1_MAGIC_OFFSET: usize = 0x480;
+pub const PLE1_HEADER_SIZE: usize = 0x48C;
 pub const PLE1_SAFE_ENTRY_MIN_OFFSET: u32 = 0x48C;
 
 /// Known Pico-Loader distribution families supported by Lumen Switcher.
@@ -159,22 +177,48 @@ pub fn sanitize_loader_pack_id(raw: &str) -> Result<String, CoreError> {
     Ok(trimmed.to_string())
 }
 
-/// Parses the little-endian header of `picoLoader7.bin` in safe Rust.
+/// Returns the minimum `picoLoader7.bin` header size in bytes for `api_version`,
+/// matching `pload_min_header_bytes_for_api` in `aura-core/include/aura/pico_loader_header.h`.
+pub fn min_header_bytes_for_api(api_version: u16) -> usize {
+    if api_version <= 1 {
+        0x310
+    } else if api_version == 2 {
+        0x410
+    } else if api_version == 3 {
+        0x414
+    } else {
+        0x480
+    }
+}
+
+/// Parses and validates `picoLoader9.bin` / `picoLoader7.bin` bounds and header fields in safe Rust,
+/// matching `pload_validate_images` in `aura-core/include/aura/pico_loader_header.h`.
 ///
 /// Header offsets:
-/// - `0x00..0x04`: ARM7 `entryPoint` (`u32` LE)
-/// - `0x0A..0x0C`: Pico-Loader `apiVersion` (`u16` LE)
-/// - `0x480..0x484`: optional `PLE1` magic (`0x31454C50` LE); safe entry requires `(entryPoint & 0xFFFFF) >= 0x48C`.
+/// - `0x00..0x04`: ARM7 `entryPoint` (`u32` LE, halfword-aligned, in `[0x06000000 + min_hdr, 0x06000000 + size_7 - 2]`)
+/// - `0x0A..0x0C`: Pico-Loader `apiVersion` (`u16` LE, in `1..=16`)
+/// - `0x480..0x484`: optional `PLE1` magic (`0x31454C50` LE), checked only when `size_7 >= 0x48C` and `api_version >= 4`;
+///   safe entry requires `entryPoint >= 0x0600048C && entryPoint < 0x06000000 + size_7`.
 pub fn parse_pico_loader_7_header(
     data_7: &[u8],
     size_9: u64,
     size_7: u64,
 ) -> Result<PicoLoaderBinaryInfo, CoreError> {
-    if data_7.len() < 0x0C {
+    if !(PLOAD_MIN_ARM9_SIZE..=PLOAD_MAX_ARM9_SIZE).contains(&size_9) {
         return Err(CoreError::new(
             ErrorCode::Serialization,
             format!(
-                "picoLoader7.bin is too small ({} bytes; expected at least 12 bytes)",
+                "Invalid picoLoader9.bin size ({size_9} bytes; expected {PLOAD_MIN_ARM9_SIZE}..={PLOAD_MAX_ARM9_SIZE})"
+            ),
+        ));
+    }
+
+    let min_v1_hdr = min_header_bytes_for_api(1) as u64;
+    if size_7 < min_v1_hdr || size_7 > PLOAD_MAX_ARM7_SIZE || data_7.len() as u64 != size_7 {
+        return Err(CoreError::new(
+            ErrorCode::Serialization,
+            format!(
+                "Invalid picoLoader7.bin size ({size_7} bytes, buffer {} bytes; expected {min_v1_hdr}..={PLOAD_MAX_ARM7_SIZE})",
                 data_7.len()
             ),
         ));
@@ -189,13 +233,55 @@ pub fn parse_pico_loader_7_header(
         CoreError::new(ErrorCode::Serialization, "Missing picoLoader7.bin apiVersion")
     })?;
     let api_version = u16::from_le_bytes(api_bytes);
+    if !(1..=PLOAD_MAX_SUPPORTED_API).contains(&api_version) {
+        return Err(CoreError::new(
+            ErrorCode::Serialization,
+            format!(
+                "Unsupported picoLoader7.bin apiVersion {api_version} (expected 1..={PLOAD_MAX_SUPPORTED_API})"
+            ),
+        ));
+    }
 
-    let has_ple1 = data_7
-        .get(PLE1_MAGIC_OFFSET..PLE1_MAGIC_OFFSET + 4)
-        .and_then(|slice| <[u8; 4]>::try_from(slice).ok())
-        .is_some_and(|b| u32::from_le_bytes(b) == PLE1_MAGIC);
+    let min_hdr = min_header_bytes_for_api(api_version);
+    if data_7.len() < min_hdr {
+        return Err(CoreError::new(
+            ErrorCode::Serialization,
+            format!(
+                "Truncated picoLoader7.bin header ({} bytes < {min_hdr} required for apiVersion {api_version})",
+                data_7.len()
+            ),
+        ));
+    }
 
-    let ple1_safe_entry = has_ple1 && (entry_point & 0x000F_FFFF) >= PLE1_SAFE_ENTRY_MIN_OFFSET;
+    if (entry_point & 1) != 0 {
+        return Err(CoreError::new(
+            ErrorCode::Serialization,
+            format!("Unaligned picoLoader7.bin entryPoint 0x{entry_point:08X}"),
+        ));
+    }
+
+    let size_7_u32 = size_7 as u32;
+    let min_ep = PLOAD_ARM7_VRAM_BASE + (min_hdr as u32);
+    let max_ep = PLOAD_ARM7_VRAM_BASE + size_7_u32 - 2;
+    if entry_point < min_ep || entry_point > max_ep {
+        return Err(CoreError::new(
+            ErrorCode::Serialization,
+            format!(
+                "picoLoader7.bin entryPoint 0x{entry_point:08X} outside mapped binary [0x{min_ep:08X}..=0x{max_ep:08X}]"
+            ),
+        ));
+    }
+
+    let has_ple1 = size_7 >= PLE1_HEADER_SIZE as u64
+        && api_version >= 4
+        && data_7
+            .get(PLE1_MAGIC_OFFSET..PLE1_MAGIC_OFFSET + 4)
+            .and_then(|slice| <[u8; 4]>::try_from(slice).ok())
+            .is_some_and(|b| u32::from_le_bytes(b) == PLE1_MAGIC);
+
+    let ple1_min_ep = PLOAD_ARM7_VRAM_BASE + PLE1_SAFE_ENTRY_MIN_OFFSET;
+    let ple1_max_ep = PLOAD_ARM7_VRAM_BASE + size_7_u32;
+    let ple1_safe_entry = has_ple1 && entry_point >= ple1_min_ep && entry_point < ple1_max_ep;
 
     Ok(PicoLoaderBinaryInfo {
         api_version,
@@ -307,10 +393,12 @@ pub fn inspect_pico_loaders(card_path: &Path) -> Result<PicoLoaderInventory, Cor
     }
 
     let mut warnings = Vec::new();
-    if card_path.join(PICO_BACKUP_DIR_REL).exists() || card_path.join(PICO_SWAP_JOURNAL_REL).is_file()
+    if card_path.join(PICO_BACKUP_DIR_REL).exists()
+        || card_path.join(PICO_SWAP_JOURNAL_REL).is_file()
+        || card_path.join(PICO_TX_DIR_REL).exists()
     {
         warnings.push(
-            "Interrupted Pico-Loader swap detected (_pico.bak or _lumen/.pico_swap.json present). Re-run loader switch to recover cleanly."
+            "Interrupted Pico-Loader swap detected (_lumen/.pico_swap.json or .pico_tx present). Re-run loader switch to recover cleanly."
                 .into(),
         );
     }
@@ -433,7 +521,11 @@ mod tests {
     use tempfile::TempDir;
 
     fn build_loader7_bin(entry_point: u32, api_version: u16, with_ple1: bool) -> Vec<u8> {
-        let len = if with_ple1 { 0x500 } else { 0x100 };
+        let len = if with_ple1 || api_version >= 4 {
+            0x800
+        } else {
+            0x500
+        };
         let mut buf = vec![0u8; len];
         buf[0x00..0x04].copy_from_slice(&entry_point.to_le_bytes());
         buf[0x0A..0x0C].copy_from_slice(&api_version.to_le_bytes());
@@ -443,38 +535,80 @@ mod tests {
         buf
     }
 
+    fn build_loader9_bin(fill: u8) -> Vec<u8> {
+        vec![fill; 1024]
+    }
+
     #[test]
     fn parses_pico_loader_7_header_with_safe_ple1_entry() {
-        let bin7 = build_loader7_bin(0x0380_048C, 4, true);
+        let bin7 = build_loader7_bin(0x0600_048C, 4, true);
         let info = parse_pico_loader_7_header(&bin7, 65536, bin7.len() as u64).unwrap();
         assert_eq!(info.api_version, 4);
-        assert_eq!(info.entry_point_hex, "0x0380048C");
+        assert_eq!(info.entry_point_hex, "0x0600048C");
         assert!(info.has_ple1);
         assert!(info.ple1_safe_entry);
         assert_eq!(info.size_9, 65536);
-        assert_eq!(info.size_7, 0x500);
+        assert_eq!(info.size_7, 0x800);
     }
 
     #[test]
     fn detects_unsafe_ple1_entry_point() {
-        let bin7 = build_loader7_bin(0x0380_0480, 5, true);
+        let bin7 = build_loader7_bin(0x0600_0480, 5, true);
         let info = parse_pico_loader_7_header(&bin7, 32768, bin7.len() as u64).unwrap();
         assert_eq!(info.api_version, 5);
-        assert_eq!(info.entry_point_hex, "0x03800480");
+        assert_eq!(info.entry_point_hex, "0x06000480");
         assert!(info.has_ple1);
         assert!(!info.ple1_safe_entry);
     }
 
     #[test]
-    fn handles_legacy_header_without_ple1_and_short_buffer() {
-        let legacy = build_loader7_bin(0x0380_1000, 3, false);
+    fn handles_legacy_header_without_ple1_and_boundary_rejections() {
+        let legacy = build_loader7_bin(0x0600_0420, 3, false);
         let info = parse_pico_loader_7_header(&legacy, 1024, legacy.len() as u64).unwrap();
         assert_eq!(info.api_version, 3);
         assert!(!info.has_ple1);
         assert!(!info.ple1_safe_entry);
 
-        let err = parse_pico_loader_7_header(&[0u8; 8], 1024, 8).unwrap_err();
-        assert_eq!(err.code, ErrorCode::Serialization);
+        // apiVersion < 4 must NOT enable PLE1 even if magic bytes appear at 0x480
+        let mut legacy_with_magic = build_loader7_bin(0x0600_0490, 3, true);
+        legacy_with_magic[0x0A..0x0C].copy_from_slice(&3u16.to_le_bytes());
+        let info_legacy_magic = parse_pico_loader_7_header(
+            &legacy_with_magic,
+            1024,
+            legacy_with_magic.len() as u64,
+        )
+        .unwrap();
+        assert!(!info_legacy_magic.has_ple1);
+        assert!(!info_legacy_magic.ple1_safe_entry);
+
+        // Short / out-of-bounds ARM9 and ARM7 sizes
+        assert!(parse_pico_loader_7_header(&legacy, 511, legacy.len() as u64).is_err());
+        assert!(parse_pico_loader_7_header(&legacy, 262_145, legacy.len() as u64).is_err());
+        assert!(parse_pico_loader_7_header(&[0u8; 8], 1024, 8).is_err());
+        let oversized7 = vec![0u8; 262_145];
+        assert!(parse_pico_loader_7_header(&oversized7, 1024, oversized7.len() as u64).is_err());
+
+        // Odd entryPoint
+        let odd_ep = build_loader7_bin(0x0600_0491, 4, true);
+        assert!(parse_pico_loader_7_header(&odd_ep, 1024, odd_ep.len() as u64).is_err());
+
+        // EntryPoint below min_hdr or past end of mapped binary (0x06000000 + size7 - 2)
+        let low_ep = build_loader7_bin(0x0600_0400, 4, true);
+        assert!(parse_pico_loader_7_header(&low_ep, 1024, low_ep.len() as u64).is_err());
+        let oob_ep = build_loader7_bin(0x0600_0800, 4, true);
+        assert!(parse_pico_loader_7_header(&oob_ep, 1024, oob_ep.len() as u64).is_err());
+
+        // Unsupported apiVersion (0 or > 16)
+        let api0 = build_loader7_bin(0x0600_0490, 0, false);
+        assert!(parse_pico_loader_7_header(&api0, 1024, api0.len() as u64).is_err());
+        let api17 = build_loader7_bin(0x0600_0490, 17, false);
+        assert!(parse_pico_loader_7_header(&api17, 1024, api17.len() as u64).is_err());
+
+        // Truncated picoLoader7 for apiVersion 4 (< 0x480)
+        let mut trunc_v4 = vec![0u8; 0x400];
+        trunc_v4[0x00..0x04].copy_from_slice(&0x0600_0380u32.to_le_bytes());
+        trunc_v4[0x0A..0x0C].copy_from_slice(&4u16.to_le_bytes());
+        assert!(parse_pico_loader_7_header(&trunc_v4, 1024, trunc_v4.len() as u64).is_err());
     }
 
     #[test]
@@ -482,13 +616,13 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let root = dir.path();
 
-        let rasalopa_9 = b"RASALOPA-9-BIN";
-        let rasalopa_7 = build_loader7_bin(0x0380_0500, 4, true);
-        let dsigm_9 = b"DSIGM-9-BIN";
-        let dsigm_7 = build_loader7_bin(0x0380_048C, 4, true);
+        let rasalopa_9 = build_loader9_bin(0x11);
+        let rasalopa_7 = build_loader7_bin(0x0600_0500, 4, true);
+        let dsigm_9 = build_loader9_bin(0x22);
+        let dsigm_7 = build_loader7_bin(0x0600_048C, 4, true);
 
         fs::create_dir_all(root.join("_lumen/loaders/rasalopa")).unwrap();
-        fs::write(root.join("_lumen/loaders/rasalopa/picoLoader9.bin"), rasalopa_9).unwrap();
+        fs::write(root.join("_lumen/loaders/rasalopa/picoLoader9.bin"), &rasalopa_9).unwrap();
         fs::write(root.join("_lumen/loaders/rasalopa/picoLoader7.bin"), &rasalopa_7).unwrap();
         fs::write(
             root.join("_lumen/loaders/rasalopa/._picoLoader7.bin"),
@@ -497,7 +631,7 @@ mod tests {
         .unwrap();
 
         fs::create_dir_all(root.join("_lumen/loaders/dsigm")).unwrap();
-        fs::write(root.join("_lumen/loaders/dsigm/picoLoader9.bin"), dsigm_9).unwrap();
+        fs::write(root.join("_lumen/loaders/dsigm/picoLoader9.bin"), &dsigm_9).unwrap();
         fs::write(root.join("_lumen/loaders/dsigm/picoLoader7.bin"), &dsigm_7).unwrap();
 
         // AppleDouble ghost folder should be filtered out.
@@ -508,18 +642,18 @@ mod tests {
         fs::create_dir_all(root.join("_lumen/loaders/community_custom")).unwrap();
         fs::write(
             root.join("_lumen/loaders/community_custom/picoLoader9.bin"),
-            b"CUSTOM9",
+            build_loader9_bin(0x33),
         )
         .unwrap();
         fs::write(
             root.join("_lumen/loaders/community_custom/picoLoader7.bin"),
-            build_loader7_bin(0x0380_0600, 4, true),
+            build_loader7_bin(0x0600_0600, 4, true),
         )
         .unwrap();
 
         // Active /_pico matches dsigm.
         fs::create_dir_all(root.join("_pico")).unwrap();
-        fs::write(root.join("_pico/picoLoader9.bin"), dsigm_9).unwrap();
+        fs::write(root.join("_pico/picoLoader9.bin"), &dsigm_9).unwrap();
         fs::write(root.join("_pico/picoLoader7.bin"), &dsigm_7).unwrap();
 
         let inv = inspect_pico_loaders(root).unwrap();

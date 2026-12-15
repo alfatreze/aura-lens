@@ -11,6 +11,7 @@ use aura_lens_core::{
     parse_quarantine_save_dir_name, profile_avatar_preset_color,
     resolve_effective_ds_sav_rel_path, sanitize_uid8, sha256_hex, validate_and_normalize_manifest,
     validate_kid_lock_pin, validate_rel_path, validate_save_snapshot_manifest,
+    canonicalize_rom_path,
 };
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -27,6 +28,7 @@ pub struct SaveTransferReport {
     pub bytes_transferred: u64,
     pub sha256_hex: String,
     pub moved: bool,
+    pub previous_dest_archived: Option<String>,
 }
 
 fn unix_now() -> u64 {
@@ -407,9 +409,10 @@ pub fn delete_profile(card_path: &Path, uid8: &str) -> Result<ProfilesInventory,
     inspect_profiles(card_path).map_err(|e| e.message)
 }
 
-/// Copies or moves a DS `.sav` file between two profiles using deterministic CRC-8 path
-/// resolution, verifying SHA-256 on disk, writing via `.part`/`.bak` replacement, and
-/// requiring strictly pure-ASCII destination paths.
+/// Copies or moves a DS `.sav` file between two profiles using deterministic FNV-32 path
+/// resolution, atomically archiving any differing existing destination save to `<dst>.prev_<ts>.sav`
+/// before replacement, verifying SHA-256 on disk before deleting source on move, and requiring
+/// strictly pure-ASCII destination paths.
 pub fn transfer_ds_save_between_profiles(
     card_path: &Path,
     rom_rel_path: &str,
@@ -421,7 +424,9 @@ pub fn transfer_ds_save_between_profiles(
     if !card_path.is_dir() {
         return Err(format!("SD card folder not found: {}", card_path.display()));
     }
-    validate_rel_path(rom_rel_path).map_err(|e| e.message)?;
+    let canon_rom = canonicalize_rom_path(rom_rel_path).map_err(|e| e.message)?;
+    let clean_rom_rel = canon_rom.trim_start_matches('/');
+    validate_rel_path(clean_rom_rel).map_err(|e| e.message)?;
 
     let from_clean = sanitize_uid8(from_uid8);
     let to_clean = sanitize_uid8(to_uid8);
@@ -447,14 +452,14 @@ pub fn transfer_ds_save_between_profiles(
         from_profile.is_owner,
         &from_profile.uid8,
         game_code,
-        rom_rel_path,
+        clean_rom_rel,
     )
     .map_err(|e| e.message)?;
     let dst_rel = resolve_effective_ds_sav_rel_path(
         to_profile.is_owner,
         &to_profile.uid8,
         game_code,
-        rom_rel_path,
+        clean_rom_rel,
     )
     .map_err(|e| e.message)?;
 
@@ -479,6 +484,41 @@ pub fn transfer_ds_save_between_profiles(
     let expected_sha = sha256_hex(&src_bytes);
 
     let dst_abs = card_path.join(&dst_rel);
+    recover_atomic_file(&dst_abs, is_non_empty_save)?;
+
+    let mut previous_dest_archived = None;
+    if dst_abs.is_file() {
+        let existing_bytes = fs::read(&dst_abs)
+            .map_err(|e| format!("Failed reading existing destination save {}: {e}", dst_abs.display()))?;
+        if !existing_bytes.is_empty() {
+            let existing_sha = sha256_hex(&existing_bytes);
+            if existing_sha != expected_sha {
+                let ts = unix_now();
+                let stem = dst_rel.strip_suffix(".sav").unwrap_or(&dst_rel);
+                let mut archive_rel = format!("{stem}.prev_{ts}.sav");
+                let mut suffix = 0u32;
+                while card_path.join(&archive_rel).exists() {
+                    suffix += 1;
+                    archive_rel = format!("{stem}.prev_{ts}_{suffix}.sav");
+                }
+                let archive_abs = card_path.join(&archive_rel);
+                atomic_write_with_bak(&archive_abs, &existing_bytes, is_non_empty_save)?;
+                let archive_readback = fs::read(&archive_abs).map_err(|e| {
+                    format!(
+                        "Failed verifying archived destination save {}: {e}",
+                        archive_abs.display()
+                    )
+                })?;
+                if sha256_hex(&archive_readback) != existing_sha {
+                    return Err(format!(
+                        "SHA-256 verification failed after archiving existing destination save to /{archive_rel}."
+                    ));
+                }
+                previous_dest_archived = Some(archive_rel);
+            }
+        }
+    }
+
     atomic_write_with_bak(&dst_abs, &src_bytes, is_non_empty_save)?;
 
     let read_back = fs::read(&dst_abs)
@@ -507,6 +547,7 @@ pub fn transfer_ds_save_between_profiles(
         bytes_transferred: src_bytes.len() as u64,
         sha256_hex: actual_sha,
         moved: move_file,
+        previous_dest_archived,
     })
 }
 
@@ -1110,7 +1151,7 @@ pub fn resolve_quarantined_save(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aura_lens_core::crc8_path;
+    use aura_lens_core::fnv32_path;
     use tempfile::TempDir;
 
     #[test]
@@ -1206,22 +1247,23 @@ mod tests {
         )
         .unwrap();
         assert!(!copy_rep.moved);
+        assert!(copy_rep.previous_dest_archived.is_none());
         assert_eq!(copy_rep.sha256_hex, expected_sha);
         assert_eq!(copy_rep.bytes_transferred, 8192);
         assert!(copy_rep.dest_rel_path.is_ascii());
-        let expected_crc = crc8_path(unicode_rom);
+        let expected_fnv = fnv32_path(unicode_rom);
         assert_eq!(
             copy_rep.dest_rel_path,
-            format!("_aura/p/{kid_uid}/nds/ADAE_{expected_crc:02x}.sav")
+            format!("_aura/p/{kid_uid}/nds/ADAE_{expected_fnv:08x}.sav")
         );
         // Both source and dest exist after copy
         assert!(owner_sav_path.is_file());
         assert!(root.join(&copy_rep.dest_rel_path).is_file());
 
-        // Move Secondary -> Owner using an ASCII ROM path
-        let ascii_rom = "roms/nds/Mario Kart DS.nds";
-        let mario_crc = crc8_path(ascii_rom);
-        let kid_mario_sav = root.join(format!("_aura/p/{kid_uid}/nds/AMCE_{mario_crc:02x}.sav"));
+        // Move Secondary -> Owner using an ASCII ROM path (and NTR- prefix + drive prefix canonicalization)
+        let ascii_rom = "sdmc:\\roms\\nds\\Mario Kart DS.nds";
+        let mario_fnv = fnv32_path(ascii_rom);
+        let kid_mario_sav = root.join(format!("_aura/p/{kid_uid}/nds/AMCE_{mario_fnv:08x}.sav"));
         fs::create_dir_all(kid_mario_sav.parent().unwrap()).unwrap();
         let mario_payload = vec![0xA5u8; 4096];
         fs::write(&kid_mario_sav, &mario_payload).unwrap();
@@ -1229,13 +1271,14 @@ mod tests {
         let move_rep = transfer_ds_save_between_profiles(
             root,
             ascii_rom,
-            "AMCE",
+            "NTR-AMCE",
             &kid_uid,
             "owner001",
             true,
         )
         .unwrap();
         assert!(move_rep.moved);
+        assert!(move_rep.previous_dest_archived.is_none());
         assert_eq!(move_rep.dest_rel_path, "roms/nds/Mario Kart DS.sav");
         assert_eq!(move_rep.sha256_hex, sha256_hex(&mario_payload));
         assert!(!kid_mario_sav.exists());
@@ -1254,6 +1297,90 @@ mod tests {
             false,
         );
         assert!(non_ascii_owner_dst.is_err());
+    }
+
+    #[test]
+    fn transfer_ds_save_archives_existing_differing_dest_before_replacing() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+
+        let inv = create_profile(root, "Alice", 1, "ABXY", "sakura", "prism-rays").unwrap();
+        let alice_uid = inv
+            .items
+            .iter()
+            .find(|i| !i.profile.is_owner)
+            .unwrap()
+            .profile
+            .uid8
+            .clone();
+
+        let rom_rel = "roms/nds/Mario Kart DS.nds";
+        let owner_sav = root.join("roms/nds/Mario Kart DS.sav");
+        fs::create_dir_all(owner_sav.parent().unwrap()).unwrap();
+        let owner_payload = vec![0x11u8; 4096];
+        fs::write(&owner_sav, &owner_payload).unwrap();
+
+        let alice_sav_rel =
+            resolve_effective_ds_sav_rel_path(false, &alice_uid, "AMCE", rom_rel).unwrap();
+        let alice_sav_abs = root.join(&alice_sav_rel);
+        fs::create_dir_all(alice_sav_abs.parent().unwrap()).unwrap();
+        let newer_alice_payload = vec![0x99u8; 4096];
+        fs::write(&alice_sav_abs, &newer_alice_payload).unwrap();
+
+        // 1. Copy Owner -> Alice where Alice already has a different save: must archive Alice's save first.
+        let copy_rep = transfer_ds_save_between_profiles(
+            root,
+            "sdmc:/roms//nds/Mario Kart DS.nds",
+            "NTR-AMCE",
+            "owner001",
+            &alice_uid,
+            false,
+        )
+        .unwrap();
+        assert!(!copy_rep.moved);
+        let archived_rel = copy_rep
+            .previous_dest_archived
+            .as_deref()
+            .expect("expected previous destination to be archived");
+        assert!(archived_rel.contains(".prev_"));
+        assert!(archived_rel.ends_with(".sav"));
+        assert_eq!(fs::read(root.join(archived_rel)).unwrap(), newer_alice_payload);
+        assert_eq!(fs::read(&alice_sav_abs).unwrap(), owner_payload);
+        assert_eq!(fs::read(&owner_sav).unwrap(), owner_payload);
+
+        // 2. Repeating transfer with identical bytes does not create another archive.
+        let identical_rep = transfer_ds_save_between_profiles(
+            root,
+            rom_rel,
+            "AMCE",
+            "owner001",
+            &alice_uid,
+            false,
+        )
+        .unwrap();
+        assert!(identical_rep.previous_dest_archived.is_none());
+
+        // 3. Move Alice -> Owner when Owner has different bytes archives Owner's file and removes Alice's source.
+        let updated_alice_payload = vec![0x42u8; 4096];
+        fs::write(&alice_sav_abs, &updated_alice_payload).unwrap();
+        let move_rep = transfer_ds_save_between_profiles(
+            root,
+            rom_rel,
+            "AMCE",
+            &alice_uid,
+            "owner001",
+            true,
+        )
+        .unwrap();
+        assert!(move_rep.moved);
+        let owner_archived = move_rep
+            .previous_dest_archived
+            .as_deref()
+            .expect("expected owner's previous save to be archived");
+        assert!(owner_archived.starts_with("roms/nds/Mario Kart DS.prev_"));
+        assert_eq!(fs::read(root.join(owner_archived)).unwrap(), owner_payload);
+        assert_eq!(fs::read(&owner_sav).unwrap(), updated_alice_payload);
+        assert!(!alice_sav_abs.exists());
     }
 
     #[test]

@@ -1,4 +1,5 @@
-use crate::github::cached_artifact_path;
+use crate::github::{cached_artifact_path, verify_cached_artifact_file};
+use crate::loaders::install_pico_loader_binaries_tx_inner;
 use aura_lens_core::{
     MigrationPlan, PlanOp, ResolvedArtifact, sha256_hex, validate_editable_config_path,
     validate_rel_path, validate_safe_delete_path,
@@ -6,7 +7,7 @@ use aura_lens_core::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -699,6 +700,133 @@ fn sweep_appledouble(dir: &Path) {
     }
 }
 
+fn read_and_verify_cached_artifact(
+    cache_dir: &Path,
+    art: &ResolvedArtifact,
+) -> Result<Vec<u8>, String> {
+    let cached = cached_artifact_path(cache_dir, &art.id, &art.version_tag, &art.filename);
+    verify_cached_artifact_file(
+        &cached,
+        (art.size_bytes > 0).then_some(art.size_bytes),
+        (!art.sha256.is_empty()).then_some(art.sha256.as_str()),
+    )
+}
+
+fn is_root_boot_binary(rel: &str) -> bool {
+    rel.eq_ignore_ascii_case("_picoboot.nds") || rel.eq_ignore_ascii_case("boot.nds")
+}
+
+fn version_existing_boot_file_if_needed(
+    card_path: &Path,
+    dest_rel: &str,
+    incoming_bytes: &[u8],
+    boot_backup_dir: &mut Option<PathBuf>,
+) -> Result<(), String> {
+    if !is_root_boot_binary(dest_rel) {
+        return Ok(());
+    }
+    let dest_abs = card_path.join(dest_rel);
+    if !dest_abs.is_file() {
+        return Ok(());
+    }
+    let existing = fs::read(&dest_abs)
+        .map_err(|e| format!("Failed reading existing boot file {}: {e}", dest_abs.display()))?;
+    if existing.is_empty() {
+        return Ok(());
+    }
+    let existing_sha = sha256_hex(&existing);
+    if existing_sha == sha256_hex(incoming_bytes) {
+        return Ok(());
+    }
+
+    let backup_dir = match boot_backup_dir {
+        Some(dir) => dir.clone(),
+        None => {
+            let ts = unix_timestamp();
+            let base = card_path.join("_lumen/backups");
+            let mut cand = base.join(format!("boot_{ts}"));
+            let mut suffix = 0u32;
+            while cand.exists() {
+                suffix += 1;
+                cand = base.join(format!("boot_{ts}_{suffix}"));
+            }
+            fs::create_dir_all(&cand)
+                .map_err(|e| format!("Failed creating boot backup dir {}: {e}", cand.display()))?;
+            *boot_backup_dir = Some(cand.clone());
+            cand
+        }
+    };
+
+    let backup_dest = backup_dir.join(dest_rel);
+    write_verified_file(&backup_dest, &existing, &existing_sha)?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct PendingPicoPair {
+    pack_id: Option<String>,
+    bytes_9: Option<Vec<u8>>,
+    bytes_7: Option<Vec<u8>>,
+}
+
+impl PendingPicoPair {
+    fn maybe_stage_and_commit(
+        &mut self,
+        card_path: &Path,
+        dest_rel: &str,
+        pack_id: &str,
+        bytes: Vec<u8>,
+    ) -> Result<bool, String> {
+        if dest_rel == "_pico/picoLoader9.bin" {
+            self.pack_id = Some(pack_id.to_string());
+            self.bytes_9 = Some(bytes);
+        } else if dest_rel == "_pico/picoLoader7.bin" {
+            self.pack_id = Some(pack_id.to_string());
+            self.bytes_7 = Some(bytes);
+        } else {
+            return Ok(false);
+        }
+
+        if self.bytes_9.is_some() && self.bytes_7.is_some() {
+            let b9 = self.bytes_9.take().unwrap();
+            let b7 = self.bytes_7.take().unwrap();
+            let id = self.pack_id.take().unwrap_or_else(|| "pico_loader".into());
+            install_pico_loader_binaries_tx_inner(card_path, &id, &b9, &b7)?;
+        }
+        Ok(true)
+    }
+
+    fn flush_remaining(&mut self, card_path: &Path) -> Result<(), String> {
+        match (self.bytes_9.take(), self.bytes_7.take()) {
+            (None, None) => Ok(()),
+            (Some(b9), Some(b7)) => {
+                let id = self.pack_id.take().unwrap_or_else(|| "pico_loader".into());
+                install_pico_loader_binaries_tx_inner(card_path, &id, &b9, &b7)
+            }
+            (Some(b9), None) => {
+                let p7 = card_path.join("_pico/picoLoader7.bin");
+                if !p7.is_file() {
+                    return Err("Incomplete Pico-Loader update: picoLoader9.bin staged without picoLoader7.bin.".into());
+                }
+                let b7 = fs::read(&p7)
+                    .map_err(|e| format!("Failed reading existing {}: {e}", p7.display()))?;
+                let id = self.pack_id.take().unwrap_or_else(|| "pico_loader".into());
+                install_pico_loader_binaries_tx_inner(card_path, &id, &b9, &b7)
+            }
+            (None, Some(b7)) => {
+                let p9 = card_path.join("_pico/picoLoader9.bin");
+                if !p9.is_file() {
+                    return Err("Incomplete Pico-Loader update: picoLoader7.bin staged without picoLoader9.bin.".into());
+                }
+                let b9 = fs::read(&p9)
+                    .map_err(|e| format!("Failed reading existing {}: {e}", p9.display()))?;
+                let id = self.pack_id.take().unwrap_or_else(|| "pico_loader".into());
+                install_pico_loader_binaries_tx_inner(card_path, &id, &b9, &b7)
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ExecuteConfirmation {
     pub confirm_writes: bool,
@@ -778,6 +906,8 @@ where
     let mut warnings = Vec::new();
     let mut touched_dirs = HashSet::new();
     touched_dirs.insert(card_path.to_path_buf());
+    let mut pending_pico = PendingPicoPair::default();
+    let mut boot_backup_dir: Option<PathBuf> = None;
 
     let total = plan.operations.len() as u64;
 
@@ -806,10 +936,7 @@ where
                 let art = artifacts
                     .get(artifact_id)
                     .ok_or_else(|| format!("Missing artifact metadata for '{artifact_id}'"))?;
-                let cached =
-                    cached_artifact_path(cache_dir, &art.id, &art.version_tag, &art.filename);
-                let bytes = fs::read(&cached)
-                    .map_err(|e| format!("Missing cached file {}: {e}", cached.display()))?;
+                let bytes = read_and_verify_cached_artifact(cache_dir, art)?;
                 let src_sha = sha256_hex(&bytes);
                 if &src_sha != expected_sha256 {
                     return Err(format!(
@@ -851,10 +978,29 @@ where
                         verified_sha256: Some(src_sha),
                         detail,
                     });
+                } else if pending_pico.maybe_stage_and_commit(
+                    card_path,
+                    dest_rel,
+                    &art.id,
+                    bytes.clone(),
+                )? {
+                    records.push(ExecutedOpRecord {
+                        label: description.clone(),
+                        status: OpStatus::Verified,
+                        dest_rel: dest_rel.clone(),
+                        verified_sha256: Some(src_sha),
+                        detail: format!("Staged via v2 Pico-Loader tx ({} bytes)", bytes.len()),
+                    });
                 } else {
                     if let Some(p) = dest.parent() {
                         touched_dirs.insert(p.to_path_buf());
                     }
+                    version_existing_boot_file_if_needed(
+                        card_path,
+                        dest_rel,
+                        &bytes,
+                        &mut boot_backup_dir,
+                    )?;
                     let verified = write_verified_file(&dest, &bytes, &src_sha)?;
                     records.push(ExecutedOpRecord {
                         label: description.clone(),
@@ -874,11 +1020,8 @@ where
                 let art = artifacts
                     .get(artifact_id)
                     .ok_or_else(|| format!("Missing artifact metadata for '{artifact_id}'"))?;
-                let cached =
-                    cached_artifact_path(cache_dir, &art.id, &art.version_tag, &art.filename);
-                let file = File::open(&cached)
-                    .map_err(|e| format!("Failed opening archive {}: {e}", cached.display()))?;
-                let mut archive = ZipArchive::new(file)
+                let zip_bytes = read_and_verify_cached_artifact(cache_dir, art)?;
+                let mut archive = ZipArchive::new(Cursor::new(&zip_bytes))
                     .map_err(|e| format!("Invalid zip archive {}: {e}", art.filename))?;
 
                 let mut entry_bytes = None;
@@ -905,18 +1048,35 @@ where
                     )
                 })?;
                 let expected = sha256_hex(&bytes);
-                let dest = card_path.join(dest_rel);
-                if let Some(p) = dest.parent() {
-                    touched_dirs.insert(p.to_path_buf());
+                let byte_len = bytes.len();
+                if pending_pico.maybe_stage_and_commit(card_path, dest_rel, &art.id, bytes.clone())? {
+                    records.push(ExecutedOpRecord {
+                        label: description.clone(),
+                        status: OpStatus::Verified,
+                        dest_rel: dest_rel.clone(),
+                        verified_sha256: Some(expected),
+                        detail: format!("Extracted & staged via v2 Pico-Loader tx ({byte_len} bytes)"),
+                    });
+                } else {
+                    let dest = card_path.join(dest_rel);
+                    if let Some(p) = dest.parent() {
+                        touched_dirs.insert(p.to_path_buf());
+                    }
+                    version_existing_boot_file_if_needed(
+                        card_path,
+                        dest_rel,
+                        &bytes,
+                        &mut boot_backup_dir,
+                    )?;
+                    let verified = write_verified_file(&dest, &bytes, &expected)?;
+                    records.push(ExecutedOpRecord {
+                        label: description.clone(),
+                        status: OpStatus::Verified,
+                        dest_rel: dest_rel.clone(),
+                        verified_sha256: Some(verified),
+                        detail: format!("Extracted & verified ({byte_len} bytes)"),
+                    });
                 }
-                let verified = write_verified_file(&dest, &bytes, &expected)?;
-                records.push(ExecutedOpRecord {
-                    label: description.clone(),
-                    status: OpStatus::Verified,
-                    dest_rel: dest_rel.clone(),
-                    verified_sha256: Some(verified),
-                    detail: format!("Extracted & verified ({} bytes)", bytes.len()),
-                });
             }
             PlanOp::ExtractArchiveDir {
                 artifact_id,
@@ -927,11 +1087,8 @@ where
                 let art = artifacts
                     .get(artifact_id)
                     .ok_or_else(|| format!("Missing artifact metadata for '{artifact_id}'"))?;
-                let cached =
-                    cached_artifact_path(cache_dir, &art.id, &art.version_tag, &art.filename);
-                let file = File::open(&cached)
-                    .map_err(|e| format!("Failed opening archive {}: {e}", cached.display()))?;
-                let mut archive = ZipArchive::new(file)
+                let zip_bytes = read_and_verify_cached_artifact(cache_dir, art)?;
+                let mut archive = ZipArchive::new(Cursor::new(&zip_bytes))
                     .map_err(|e| format!("Invalid zip archive {}: {e}", art.filename))?;
 
                 let mut count = 0usize;
@@ -949,6 +1106,7 @@ where
                         continue;
                     }
                     let target_rel = Path::new(dest_rel).join(sub_rel);
+                    let target_rel_str = target_rel.to_string_lossy().replace('\\', "/");
                     let target_path = card_path.join(&target_rel);
                     if entry.is_dir() {
                         fs::create_dir_all(&target_path).map_err(|e| {
@@ -960,10 +1118,25 @@ where
                         entry
                             .read_to_end(&mut buf)
                             .map_err(|e| format!("Failed reading archive file: {e}"))?;
+                        if pending_pico.maybe_stage_and_commit(
+                            card_path,
+                            &target_rel_str,
+                            &art.id,
+                            buf.clone(),
+                        )? {
+                            count += 1;
+                            continue;
+                        }
                         let expected = sha256_hex(&buf);
                         if let Some(p) = target_path.parent() {
                             touched_dirs.insert(p.to_path_buf());
                         }
+                        version_existing_boot_file_if_needed(
+                            card_path,
+                            &target_rel_str,
+                            &buf,
+                            &mut boot_backup_dir,
+                        )?;
                         write_verified_file(&target_path, &buf, &expected)?;
                         count += 1;
                     }
@@ -993,11 +1166,8 @@ where
                 let art = artifacts
                     .get(artifact_id)
                     .ok_or_else(|| format!("Missing artifact metadata for '{artifact_id}'"))?;
-                let cached =
-                    cached_artifact_path(cache_dir, &art.id, &art.version_tag, &art.filename);
-                let file = File::open(&cached)
-                    .map_err(|e| format!("Failed opening archive {}: {e}", cached.display()))?;
-                let mut archive = ZipArchive::new(file)
+                let zip_bytes = read_and_verify_cached_artifact(cache_dir, art)?;
+                let mut archive = ZipArchive::new(Cursor::new(&zip_bytes))
                     .map_err(|e| format!("Invalid zip archive {}: {e}", art.filename))?;
 
                 let mut count = 0usize;
@@ -1032,10 +1202,25 @@ where
                         entry
                             .read_to_end(&mut buf)
                             .map_err(|e| format!("Failed reading archive file: {e}"))?;
+                        if pending_pico.maybe_stage_and_commit(
+                            card_path,
+                            trimmed,
+                            &art.id,
+                            buf.clone(),
+                        )? {
+                            count += 1;
+                            continue;
+                        }
                         let expected = sha256_hex(&buf);
                         if let Some(p) = target_path.parent() {
                             touched_dirs.insert(p.to_path_buf());
                         }
+                        version_existing_boot_file_if_needed(
+                            card_path,
+                            trimmed,
+                            &buf,
+                            &mut boot_backup_dir,
+                        )?;
                         write_verified_file(&target_path, &buf, &expected)?;
                         count += 1;
                     }
@@ -1136,6 +1321,8 @@ where
             eta_seconds: None,
         });
     }
+
+    pending_pico.flush_remaining(card_path)?;
 
     if !plan.phase.is_uf2_phase() {
         for dir in touched_dirs {
@@ -1361,14 +1548,16 @@ mod tests {
             ("boot9strap", "1.4", "boot9strap-1.4.zip"),
             ("luma3ds", "v13.5", "Luma3DSv13.5.zip"),
         ] {
+            let p = cached_artifact_path(&cache, id, tag, file);
+            let zbytes = fs::read(&p).unwrap();
             artifacts.insert(
                 id.into(),
                 ResolvedArtifact {
                     id: id.into(),
                     version_tag: tag.into(),
                     filename: file.into(),
-                    sha256: "zip".into(),
-                    size_bytes: 100,
+                    sha256: sha256_hex(&zbytes),
+                    size_bytes: zbytes.len() as u64,
                     download_url: "https://github.com/example".into(),
                 },
             );
@@ -1706,6 +1895,141 @@ mod tests {
                 .unwrap()
                 .join("deleted/TTMenu/usrcheat.dat")
                 .is_file()
+        );
+    }
+
+    #[test]
+    fn execute_plan_routes_pico_extraction_through_v2_tx_versions_boot_and_rejects_stale_cache() {
+        use aura_lens_core::{PLE1_MAGIC, PLOAD_ARM7_VRAM_BASE};
+
+        let root = tempdir().unwrap();
+        let card = root.path().join("card");
+        let cache = root.path().join("cache");
+        let journal = root.path().join("journal");
+        fs::create_dir_all(card.join("_pico/sub")).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir_all(&journal).unwrap();
+
+        // Seed existing user files and an older _picoboot.nds that must be versioned before replacement.
+        fs::write(card.join("_pico/settings.json"), b"{\"keep\":1}").unwrap();
+        fs::write(card.join("_pico/legit.bak"), b"keep-bak").unwrap();
+        fs::write(card.join("_pico/sub/data.part"), b"keep-part").unwrap();
+        let old_boot = vec![0x6Au8; 1024];
+        fs::write(card.join("_picoboot.nds"), &old_boot).unwrap();
+
+        let loader9 = vec![0x31u8; 1024];
+        let mut loader7 = vec![0x42u8; 2048];
+        loader7[0x00..0x04].copy_from_slice(&(PLOAD_ARM7_VRAM_BASE + 0x500).to_le_bytes());
+        loader7[0x0A..0x0C].copy_from_slice(&4u16.to_le_bytes());
+        loader7[0x480..0x484].copy_from_slice(&PLE1_MAGIC.to_le_bytes());
+
+        let new_boot = vec![0x9Bu8; 1024];
+
+        let loader_zip_path = cached_artifact_path(&cache, "pico_loader_dspico", "v1.0", "Pico_Loader_DSPICO.zip");
+        make_zip(
+            &loader_zip_path,
+            &[
+                ("_pico/picoLoader9.bin", &loader9),
+                ("_pico/picoLoader7.bin", &loader7),
+                ("_pico/aplist.bin", b"APLIST"),
+                ("_picoboot.nds", &new_boot),
+            ],
+        );
+        let valid_zip_bytes = fs::read(&loader_zip_path).unwrap();
+        let valid_zip_sha = sha256_hex(&valid_zip_bytes);
+
+        let mut artifacts = BTreeMap::new();
+        artifacts.insert(
+            "pico_loader_dspico".into(),
+            ResolvedArtifact {
+                id: "pico_loader_dspico".into(),
+                version_tag: "v1.0".into(),
+                filename: "Pico_Loader_DSPICO.zip".into(),
+                sha256: valid_zip_sha.clone(),
+                size_bytes: valid_zip_bytes.len() as u64,
+                download_url: "https://github.com/LNH-team/pico-loader".into(),
+            },
+        );
+
+        let plan = MigrationPlan {
+            plan_id: "test-pico-v2-plan".into(),
+            phase: MigrationPhaseId::DspicoSdSetup,
+            title: "Test Pico v2".into(),
+            summary: "test".into(),
+            guide_url: "https://github.com/LNH-team/pico-loader".into(),
+            operations: vec![PlanOp::ExtractArchiveRoot {
+                artifact_id: "pico_loader_dspico".into(),
+                description: "Extract Pico-Loader package".into(),
+            }],
+            has_deletions: false,
+            safety_notices: vec![],
+            console_steps: vec![],
+            notes: vec![],
+        };
+
+        // 1. Replace cached ZIP with a STALE SAME-SIZE file -> MUST fail SHA-256 verification!
+        let mut stale_same_size = valid_zip_bytes.clone();
+        stale_same_size[0] ^= 0xFF;
+        assert_eq!(stale_same_size.len(), valid_zip_bytes.len());
+        fs::write(&loader_zip_path, &stale_same_size).unwrap();
+
+        let err = execute_plan(
+            &card,
+            &plan,
+            &artifacts,
+            &cache,
+            &journal,
+            ExecuteConfirmation {
+                confirm_writes: true,
+                confirm_deletes: false,
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.contains("SHA-256"));
+        assert_eq!(fs::read(card.join("_picoboot.nds")).unwrap(), old_boot);
+
+        // 2. Restore valid ZIP -> extracts via v2 tx, preserves user _pico files, versions old _picoboot.nds.
+        fs::write(&loader_zip_path, &valid_zip_bytes).unwrap();
+        execute_plan(
+            &card,
+            &plan,
+            &artifacts,
+            &cache,
+            &journal,
+            ExecuteConfirmation {
+                confirm_writes: true,
+                confirm_deletes: false,
+            },
+            |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(fs::read(card.join("_pico/picoLoader9.bin")).unwrap(), loader9);
+        assert_eq!(fs::read(card.join("_pico/picoLoader7.bin")).unwrap(), loader7);
+        assert_eq!(fs::read(card.join("_pico/aplist.bin")).unwrap(), b"APLIST");
+        assert_eq!(fs::read(card.join("_pico/settings.json")).unwrap(), b"{\"keep\":1}");
+        assert_eq!(fs::read(card.join("_pico/legit.bak")).unwrap(), b"keep-bak");
+        assert_eq!(fs::read(card.join("_pico/sub/data.part")).unwrap(), b"keep-part");
+        assert_eq!(fs::read(card.join("_picoboot.nds")).unwrap(), new_boot);
+        assert!(!card.join("_lumen/.pico_swap.json").exists());
+        assert!(!card.join("_lumen/.pico_tx").exists());
+
+        // Check versioned boot backup under _lumen/backups/boot_<ts>/_picoboot.nds
+        let backups_root = card.join("_lumen/backups");
+        let backup_dirs: Vec<_> = fs::read_dir(&backups_root)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("boot_"))
+            })
+            .collect();
+        assert_eq!(backup_dirs.len(), 1);
+        assert_eq!(
+            fs::read(backup_dirs[0].join("_picoboot.nds")).unwrap(),
+            old_boot
         );
     }
 }

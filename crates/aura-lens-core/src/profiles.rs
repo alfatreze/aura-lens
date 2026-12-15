@@ -369,12 +369,68 @@ pub fn strip_drive_prefix(raw_path: &str) -> &str {
     }
 }
 
-/// Deterministic CRC-8 (SMBUS poly 0x07) over normalized ROM path bytes,
+/// Maximum canonicalized ROM path length in bytes (`char canon[512]` in `aura_resolve_save.h`).
+pub const MAX_CANON_ROM_PATH_BYTES: usize = 511;
+
+/// Canonicalizes a DS ROM path matching `aura_canonicalize_rom_path` in `aura_resolve_save.h` byte-for-byte:
+/// strips `sdmc:`/`sd:`/`fat:` (case-insensitive), maps `\` -> `/`, collapses duplicate `//`,
+/// guarantees a single leading `/`, trims trailing `/` (except `"/"`), and rejects empty or oversized paths.
+pub fn canonicalize_rom_path(raw_path: &str) -> Result<String, CoreError> {
+    let stripped = strip_drive_prefix(raw_path);
+    if stripped.is_empty() || stripped.contains('\0') {
+        return Err(CoreError::new(
+            ErrorCode::InvalidPathReference,
+            "ROM path cannot be empty or contain NUL bytes.",
+        ));
+    }
+
+    let mut out = String::with_capacity(stripped.len().min(MAX_CANON_ROM_PATH_BYTES) + 1);
+    out.push('/');
+    let mut prev_slash = true;
+
+    for ch in stripped.chars() {
+        let mapped = if ch == '\\' { '/' } else { ch };
+        if mapped == '/' {
+            if prev_slash {
+                continue;
+            }
+            prev_slash = true;
+        } else {
+            prev_slash = false;
+        }
+        if out.len() + mapped.len_utf8() > MAX_CANON_ROM_PATH_BYTES {
+            return Err(CoreError::new(
+                ErrorCode::InvalidPathReference,
+                format!(
+                    "ROM path exceeds maximum canonical length ({MAX_CANON_ROM_PATH_BYTES} bytes)."
+                ),
+            ));
+        }
+        out.push(mapped);
+    }
+
+    while out.len() > 1 && out.ends_with('/') {
+        out.pop();
+    }
+    if out.len() <= 1 {
+        return Err(CoreError::new(
+            ErrorCode::InvalidPathReference,
+            "ROM path cannot be empty.",
+        ));
+    }
+    Ok(out)
+}
+
+/// Deterministic CRC-8 (SMBUS poly 0x07) over canonicalized ROM path bytes,
 /// matching `aura_crc8_path` in `aura_resolve_save.h` byte-for-byte.
 pub fn crc8_path(raw_path: &str) -> u8 {
-    let stripped = strip_drive_prefix(raw_path);
+    let canon = canonicalize_rom_path(raw_path).ok();
+    let bytes: &[u8] = match &canon {
+        Some(s) => s.as_bytes(),
+        None => strip_drive_prefix(raw_path).as_bytes(),
+    };
     let mut crc: u8 = 0x00;
-    for &byte in stripped.as_bytes() {
+    for &byte in bytes {
         let ch = if byte == b'\\' { b'/' } else { byte };
         crc ^= ch;
         for _ in 0..8 {
@@ -388,11 +444,42 @@ pub fn crc8_path(raw_path: &str) -> u8 {
     crc
 }
 
-/// Sanitizes a 4-character DS game code into pure-ASCII `[A-Z0-9]{4}` padded with `'X'`,
+/// Deterministic 32-bit FNV-1a digest over canonicalized ROM path bytes,
+/// matching `aura_fnv32_path` in `aura_resolve_save.h` byte-for-byte.
+pub fn fnv32_path(raw_path: &str) -> u32 {
+    let canon = canonicalize_rom_path(raw_path).ok();
+    let bytes: &[u8] = match &canon {
+        Some(s) => s.as_bytes(),
+        None => strip_drive_prefix(raw_path).as_bytes(),
+    };
+    let mut h: u32 = 2166136261u32;
+    for &byte in bytes {
+        let ch = if byte == b'\\' { b'/' } else { byte };
+        h ^= ch as u32;
+        h = h.wrapping_mul(16777619u32);
+    }
+    h
+}
+
+/// Sanitizes a DS/3DS product/game code into pure-ASCII `[A-Z0-9]{4}` padded with `'X'`,
+/// stripping an optional `NTR-`/`TWL-`/`CTR-`/`KTR-` prefix (case-insensitive) first,
 /// matching `aura_sanitize_gamecode4` in `aura_resolve_save.h`.
 pub fn sanitize_gamecode4(raw_code: &str) -> String {
+    let bytes = raw_code.as_bytes();
+    let rest = if bytes.len() >= 4
+        && bytes[3] == b'-'
+        && (bytes[..3].eq_ignore_ascii_case(b"NTR")
+            || bytes[..3].eq_ignore_ascii_case(b"TWL")
+            || bytes[..3].eq_ignore_ascii_case(b"CTR")
+            || bytes[..3].eq_ignore_ascii_case(b"KTR"))
+    {
+        &raw_code[4..]
+    } else {
+        raw_code
+    };
+
     let mut out = String::with_capacity(4);
-    for &b in raw_code.as_bytes() {
+    for &b in rest.as_bytes() {
         if out.len() >= 4 {
             break;
         }
@@ -409,9 +496,9 @@ pub fn sanitize_gamecode4(raw_code: &str) -> String {
 }
 
 /// Resolves the effective DS `.sav` path (with leading `/`), matching
-/// `aura_resolve_effective_ds_sav_path` in `aura_resolve_save.h` byte-for-byte.
+/// `aura_resolve_save` / `aura_resolve_ds_slot_save_path` in `aura_resolve_save.h` byte-for-byte.
 ///
-/// - Secondary profiles (`is_owner == false`): pure-ASCII `/_aura/p/<uid8>/nds/<GAMECODE4>_<crc8>.sav`
+/// - Secondary profiles (`is_owner == false`): pure-ASCII `/_aura/p/<uid8>/nds/<GAMECODE4>_<fnv32_8hex>.sav`
 /// - Owner profile (`is_owner == true`): `/<rom_dir>/<rom_stem>.sav` beside the ROM
 pub fn resolve_effective_ds_sav_path(
     is_owner: bool,
@@ -419,31 +506,25 @@ pub fn resolve_effective_ds_sav_path(
     game_code4: &str,
     rom_path: &str,
 ) -> Result<String, CoreError> {
+    let canon = canonicalize_rom_path(rom_path)?;
     if !is_owner {
         let clean_uid = sanitize_uid8(uid8);
         let clean_code = sanitize_gamecode4(game_code4);
-        let hash8 = crc8_path(rom_path);
-        return Ok(format!("/_aura/p/{clean_uid}/nds/{clean_code}_{hash8:02x}.sav"));
-    }
-
-    let stripped = strip_drive_prefix(rom_path);
-    if stripped.is_empty() {
-        return Err(CoreError::new(
-            ErrorCode::InvalidPathReference,
-            "ROM path cannot be empty when resolving owner save path.",
+        let hash32 = fnv32_path(&canon);
+        return Ok(format!(
+            "/_aura/p/{clean_uid}/nds/{clean_code}_{hash32:08x}.sav"
         ));
     }
 
-    let last_slash = stripped.rfind('/');
-    let last_dot = stripped.rfind('.');
+    let last_slash = canon.rfind('/');
+    let last_dot = canon.rfind('.');
     let base_len = match (last_dot, last_slash) {
         (Some(d), Some(s)) if d > s => d,
         (Some(d), None) => d,
-        _ => stripped.len(),
+        _ => canon.len(),
     };
 
-    let prefix = if stripped.starts_with('/') { "" } else { "/" };
-    Ok(format!("{prefix}{}.sav", &stripped[..base_len]))
+    Ok(format!("{}.sav", &canon[..base_len]))
 }
 
 /// Resolves the effective DS `.sav` path relative to card root (without leading `/`)
@@ -456,6 +537,32 @@ pub fn resolve_effective_ds_sav_rel_path(
 ) -> Result<String, CoreError> {
     let full = resolve_effective_ds_sav_path(is_owner, uid8, game_code4, rom_path)?;
     let rel = full.trim_start_matches('/').to_string();
+    validate_rel_path(&rel)?;
+    Ok(rel)
+}
+
+/// Resolves a secondary profile's DS `.sav` path relative to card root (without leading `/`),
+/// using FNV-32 identity (`_aura/p/<uid8>/nds/<GAMECODE4>_<fnv32_8hex>.sav`).
+pub fn resolve_ds_save_rel_path(
+    uid8: &str,
+    game_code4: &str,
+    rom_path: &str,
+) -> Result<String, CoreError> {
+    resolve_effective_ds_sav_rel_path(false, uid8, game_code4, rom_path)
+}
+
+/// Resolves the legacy v1 CRC-8 DS `.sav` path relative to card root (without leading `/`)
+/// (`_aura/p/<uid8>/nds/<GAMECODE4>_<crc8_2hex>.sav`) for conflict discovery & migration.
+pub fn resolve_legacy_crc8_ds_sav_rel_path(
+    uid8: &str,
+    game_code4: &str,
+    rom_path: &str,
+) -> Result<String, CoreError> {
+    let canon = canonicalize_rom_path(rom_path)?;
+    let clean_uid = sanitize_uid8(uid8);
+    let clean_code = sanitize_gamecode4(game_code4);
+    let hash8 = crc8_path(&canon);
+    let rel = format!("_aura/p/{clean_uid}/nds/{clean_code}_{hash8:02x}.sav");
     validate_rel_path(&rel)?;
     Ok(rel)
 }
@@ -1571,7 +1678,39 @@ mod tests {
     }
 
     #[test]
-    fn crc8_save_path_matches_aura_resolve_save_h_byte_for_byte() {
+    fn fnv32_and_legacy_crc8_save_paths_match_aura_resolve_save_h_byte_for_byte() {
+        // Golden path parity with aura-core/include/aura/aura_resolve_save.h
+        let golden_a = resolve_ds_save_rel_path(
+            "alice002",
+            "NTR-AMCE",
+            "/roms/nds/Mario Kart DS.nds",
+        )
+        .unwrap();
+        let golden_b = resolve_effective_ds_sav_rel_path(
+            false,
+            "alice002",
+            "ntr-amce",
+            "roms\\nds\\Mario Kart DS.nds",
+        )
+        .unwrap();
+        let golden_c = resolve_effective_ds_sav_path(
+            false,
+            "alice002",
+            "AMCE",
+            "sdmc://roms//nds/Mario Kart DS.nds",
+        )
+        .unwrap();
+        assert_eq!(golden_a, "_aura/p/alice002/nds/AMCE_e96525d0.sav");
+        assert_eq!(golden_b, "_aura/p/alice002/nds/AMCE_e96525d0.sav");
+        assert_eq!(format!("/{golden_a}"), "/_aura/p/alice002/nds/AMCE_e96525d0.sav");
+        assert_eq!(golden_c, "/_aura/p/alice002/nds/AMCE_e96525d0.sav");
+
+        // Product code prefixes (NTR-, TWL-, CTR-, KTR-) are stripped case-insensitively before 4-char extraction.
+        assert_eq!(sanitize_gamecode4("NTR-AMCE"), "AMCE");
+        assert_eq!(sanitize_gamecode4("twl-irbo"), "IRBO");
+        assert_eq!(sanitize_gamecode4("ctr-ekjj"), "EKJJ");
+        assert_eq!(sanitize_gamecode4("KTR-A1B2"), "A1B2");
+
         // Owner path keeps .sav beside ROM with leading '/' and stripped drive prefix.
         let owner_sav = resolve_effective_ds_sav_path(
             true,
@@ -1586,10 +1725,19 @@ mod tests {
             true,
             "owner001",
             "AENE",
-            "roms/nds/Electroplankton.nds",
+            "roms//nds\\Electroplankton.nds",
         )
         .unwrap();
         assert_eq!(owner_no_prefix, "/roms/nds/Electroplankton.sav");
+
+        // Mod19 vs Mod20 produce distinct FNV-32 digests without CRC-8 collisions.
+        let mod19 = resolve_ds_save_rel_path("p2alice", "ADAJ", "/roms/nds/Mod19.nds").unwrap();
+        let mod20 = resolve_ds_save_rel_path("p2alice", "ADAJ", "/roms/nds/Mod20.nds").unwrap();
+        assert_ne!(mod19, mod20);
+        assert_ne!(
+            fnv32_path("/roms/nds/Mod19.nds"),
+            fnv32_path("/roms/nds/Mod20.nds")
+        );
 
         // Secondary profile produces collision-free pure-ASCII path even for Unicode/hack variants.
         let hack_a = resolve_effective_ds_sav_path(
@@ -1628,9 +1776,17 @@ mod tests {
         assert_eq!(hack_a, hack_c);
         assert_eq!(hack_a, hack_d);
 
-        // Verified SMBUS CRC-8 value for "/roms/nds/Pokemon Diamond (USA).nds"
+        // Legacy CRC-8 helper preserves SMBUS 0x07 identity for conflict discovery & migration.
         assert_eq!(crc8_path("/roms/nds/Pokemon Diamond (USA).nds"), 0xCB);
-        assert_eq!(hack_a, "/_aura/p/p2alice/nds/ADAJ_cb.sav");
+        assert_eq!(
+            resolve_legacy_crc8_ds_sav_rel_path(
+                "p2alice",
+                "NTR-ADAJ",
+                "roms\\nds\\Pokemon Diamond (USA).nds"
+            )
+            .unwrap(),
+            "_aura/p/p2alice/nds/ADAJ_cb.sav"
+        );
         assert_eq!(crc8_path(""), 0x00);
         assert_eq!(crc8_path("sdmc:"), 0x00);
 
@@ -1644,6 +1800,13 @@ mod tests {
         .unwrap();
         assert!(unicode_rom_sav.is_ascii());
         assert!(unicode_rom_sav.starts_with("/_aura/p/alce/nds/APAX_"));
+
+        // Empty and excessive path lengths are rejected cleanly.
+        assert!(canonicalize_rom_path("").is_err());
+        assert!(canonicalize_rom_path("sdmc:///").is_err());
+        let too_long = format!("/roms/{}.nds", "a".repeat(520));
+        assert!(canonicalize_rom_path(&too_long).is_err());
+        assert!(resolve_ds_save_rel_path("alice002", "AMCE", &too_long).is_err());
     }
 
     #[test]

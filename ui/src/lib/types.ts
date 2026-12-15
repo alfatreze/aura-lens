@@ -731,6 +731,7 @@ export interface SaveTransferReport {
   bytes_transferred: number;
   sha256_hex: string;
   moved: boolean;
+  previous_dest_archived: string | null;
 }
 
 export function formatBytes(bytes: number): string {

@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "artifact": "LUMEN_SWITCHER.nds",
+  "sourceRepo": "lumen",
+  "sourceHead": "87fb13a32a395ce15537c79336c3aa2e6718fdc9",
+  "protocolVersion": 2,
+  "sizeBytes": 274944,
+  "sha256": "d31ffb89e981441dffcdb67ec3e37a9618483571f174f3b40cbebd74a07a892e"
+}
