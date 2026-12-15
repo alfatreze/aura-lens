@@ -2,11 +2,14 @@ use crate::atomic_fs;
 use crate::executor::VolumeWriteGuard;
 use aura_lens_core::{
     ACTIVE_SAVE_OWNER_REL, AURA_DEFAULT_QUICK_RETURN, ActiveSaveOwnerRecord, MAX_PROFILES,
-    PROFILE_QUARANTINE_REL, PROFILES_MANIFEST_REL, PROFILES_ROOT_REL, ProfilesInventory,
-    ProfilesManifest, SaveSnapshotManifest, UserProfile, clamp_user_profile, collect_3ds_save_tree,
-    default_owner_profile, default_profiles_manifest, generate_uid8, inspect_profiles,
-    parse_active_save_owner_manifest, parse_profiles_manifest, parse_quarantine_save_dir_name,
-    profile_avatar_preset_color, resolve_effective_ds_sav_rel_path, sanitize_uid8, sha256_hex,
+    PENDING_QUARANTINE_RECONCILE_REL, PROFILE_QUARANTINE_REL, PROFILE_SWAP_JOURNAL_REL,
+    PROFILES_MANIFEST_REL, PROFILES_ROOT_REL, PendingQuarantineReconcileDoc,
+    PendingQuarantineReconcileEntry, ProfilesInventory, ProfilesManifest, SaveSnapshotManifest,
+    SaveTreeEntry, UserProfile, clamp_user_profile, collect_3ds_save_tree, default_owner_profile,
+    default_profiles_manifest, generate_uid8, inspect_profiles, parse_active_save_owner_manifest,
+    parse_pending_quarantine_reconcile, parse_pending_swap_journal, parse_profiles_manifest,
+    parse_quarantine_save_dir_name, profile_avatar_preset_color,
+    resolve_effective_ds_sav_rel_path, sanitize_uid8, sha256_hex, validate_and_normalize_manifest,
     validate_kid_lock_pin, validate_rel_path, validate_save_snapshot_manifest,
 };
 use serde::{Deserialize, Serialize};
@@ -53,6 +56,12 @@ fn is_valid_save_snapshot_manifest(bytes: &[u8]) -> bool {
     serde_json::from_slice::<SaveSnapshotManifest>(bytes)
         .ok()
         .is_some_and(|m| validate_save_snapshot_manifest(&m).is_ok())
+}
+
+fn is_valid_pending_quarantine_reconcile(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes)
+        .ok()
+        .is_some_and(|raw| parse_pending_quarantine_reconcile(raw).is_ok())
 }
 
 fn is_non_empty_save(bytes: &[u8]) -> bool {
@@ -245,14 +254,26 @@ pub fn update_profile(card_path: &Path, mut profile: UserProfile) -> Result<Prof
 }
 
 /// Deletes a secondary profile from the manifest and quarantines its directory.
-/// Explicitly refuses deleting the Owner (`is_owner == true`) profile.
+/// Refuses deleting the Owner (`is_owner == true`), any profile currently owning a live 3DS save
+/// in `active_save_owner.json`, or any profile referenced by a pending `.swap_journal.json`.
+/// Persists and verifies `profiles.json` atomically BEFORE moving the profile directory.
 pub fn delete_profile(card_path: &Path, uid8: &str) -> Result<ProfilesInventory, String> {
     if !card_path.is_dir() {
         return Err(format!("SD card folder not found: {}", card_path.display()));
     }
     let target_uid = sanitize_uid8(uid8);
     let _guard = VolumeWriteGuard::acquire(card_path)?;
+
+    let manifest_path = card_path.join(PROFILES_MANIFEST_REL);
     let mut manifest = load_or_init_manifest(card_path)?;
+    let prev_manifest_bytes = if manifest_path.is_file() {
+        Some(
+            fs::read(&manifest_path)
+                .map_err(|e| format!("Failed reading {}: {e}", manifest_path.display()))?,
+        )
+    } else {
+        None
+    };
 
     let idx = manifest
         .profiles
@@ -262,6 +283,48 @@ pub fn delete_profile(card_path: &Path, uid8: &str) -> Result<ProfilesInventory,
 
     if manifest.profiles[idx].is_owner {
         return Err("Refusing to delete the Owner profile (isOwner == true).".into());
+    }
+
+    let owner_json_path = card_path.join(ACTIVE_SAVE_OWNER_REL);
+    recover_atomic_file(&owner_json_path, is_valid_active_save_owner)?;
+    if owner_json_path.is_file() {
+        let raw = fs::read_to_string(&owner_json_path)
+            .map_err(|e| format!("Failed reading {}: {e}", owner_json_path.display()))?;
+        let owners = parse_active_save_owner_manifest(&raw).map_err(|e| e.message)?;
+        if let Some(rec) = owners
+            .iter()
+            .find(|r| r.owner_uid.eq_ignore_ascii_case(&target_uid))
+        {
+            return Err(format!(
+                "Refusing to delete profile '{target_uid}' because it owns live 3DS save for title {}.",
+                rec.title_id_hex
+            ));
+        }
+    }
+
+    let swap_journal_path = card_path.join(PROFILE_SWAP_JOURNAL_REL);
+    if fs::symlink_metadata(&swap_journal_path).is_ok() {
+        let raw = fs::read_to_string(&swap_journal_path).map_err(|e| {
+            format!(
+                "Refusing to delete profile '{target_uid}' while {} is unreadable: {e}",
+                swap_journal_path.display()
+            )
+        })?;
+        let journal = parse_pending_swap_journal(&raw).map_err(|e| {
+            format!(
+                "Refusing to delete profile '{target_uid}' while {} is malformed: {}",
+                swap_journal_path.display(),
+                e.message
+            )
+        })?;
+        if journal.from_uid.eq_ignore_ascii_case(&target_uid)
+            || journal.to_uid.eq_ignore_ascii_case(&target_uid)
+        {
+            return Err(format!(
+                "Refusing to delete profile '{target_uid}' because it is referenced in pending .swap_journal.json for title {}.",
+                journal.title_id_hex
+            ));
+        }
     }
 
     manifest.profiles.remove(idx);
@@ -276,38 +339,70 @@ pub fn delete_profile(card_path: &Path, uid8: &str) -> Result<ProfilesInventory,
             .map(|p| p.uid8.clone())
             .unwrap_or_else(|| manifest.profiles[0].uid8.clone());
     }
+    validate_and_normalize_manifest(&mut manifest).map_err(|e| e.message)?;
 
-    let profile_dir = card_path.join(PROFILES_ROOT_REL).join(&target_uid);
-    if profile_dir.is_dir() {
-        let quarantine_root = card_path.join(PROFILE_QUARANTINE_REL);
-        fs::create_dir_all(&quarantine_root).map_err(|e| {
-            format!(
-                "Failed creating quarantine directory {}: {e}",
-                quarantine_root.display()
-            )
-        })?;
-        let mut q_dest = quarantine_root.join(format!("{target_uid}_{}", unix_now()));
-        let mut suffix = 0u32;
-        while q_dest.exists() {
-            suffix += 1;
-            q_dest = quarantine_root.join(format!("{target_uid}_{}_{suffix}", unix_now()));
+    let rollback_manifest = || {
+        if let Some(prev_bytes) = &prev_manifest_bytes {
+            let _ = atomic_write_with_bak(&manifest_path, prev_bytes, is_valid_profiles_manifest);
         }
-        fs::rename(&profile_dir, &q_dest).map_err(|e| {
-            format!(
-                "Failed quarantining profile folder {} -> {}: {e}",
-                profile_dir.display(),
-                q_dest.display()
-            )
-        })?;
-    }
+    };
 
     let manifest_json = serde_json::to_vec_pretty(&manifest)
         .map_err(|e| format!("Failed serializing profiles.json: {e}"))?;
-    atomic_write_with_bak(
-        &card_path.join(PROFILES_MANIFEST_REL),
-        &manifest_json,
-        is_valid_profiles_manifest,
-    )?;
+    atomic_write_with_bak(&manifest_path, &manifest_json, is_valid_profiles_manifest)?;
+
+    let reopened_raw = fs::read_to_string(&manifest_path).map_err(|e| {
+        rollback_manifest();
+        format!("Failed reopening {} after write: {e}", manifest_path.display())
+    })?;
+    let reopened_manifest = parse_profiles_manifest(&reopened_raw).map_err(|e| {
+        rollback_manifest();
+        format!(
+            "Failed verifying {} after write: {}",
+            manifest_path.display(),
+            e.message
+        )
+    })?;
+    if reopened_manifest != manifest {
+        rollback_manifest();
+        return Err(format!(
+            "Post-write verification mismatch on {}.",
+            manifest_path.display()
+        ));
+    }
+
+    let profile_dir = card_path.join(PROFILES_ROOT_REL).join(&target_uid);
+    if profile_dir.is_dir() {
+        let move_res: Result<(), String> = (|| {
+            let quarantine_root = card_path.join(PROFILE_QUARANTINE_REL);
+            fs::create_dir_all(&quarantine_root).map_err(|e| {
+                format!(
+                    "Failed creating quarantine directory {}: {e}",
+                    quarantine_root.display()
+                )
+            })?;
+            let ts = unix_now();
+            let mut q_dest = quarantine_root.join(format!("{target_uid}_{ts}"));
+            let mut suffix = 0u32;
+            while q_dest.exists() {
+                suffix += 1;
+                q_dest = quarantine_root.join(format!("{target_uid}_{ts}_{suffix}"));
+            }
+            fs::rename(&profile_dir, &q_dest).map_err(|e| {
+                format!(
+                    "Failed quarantining profile folder {} -> {}: {e}",
+                    profile_dir.display(),
+                    q_dest.display()
+                )
+            })?;
+            Ok(())
+        })();
+
+        if let Err(err) = move_res {
+            rollback_manifest();
+            return Err(err);
+        }
+    }
 
     inspect_profiles(card_path).map_err(|e| e.message)
 }
@@ -435,18 +530,40 @@ struct ActiveSaveOwnerWireDoc<'a> {
     titles: Vec<ActiveSaveOwnerWireEntry<'a>>,
 }
 
-fn is_valid_3ds_save_dir(dir: &Path) -> bool {
+fn is_valid_3ds_save_dir_with_meta(dir: &Path, meta_path: Option<&Path>) -> bool {
     let Ok(meta) = fs::symlink_metadata(dir) else {
         return false;
     };
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return false;
     }
-    collect_3ds_save_tree(dir).is_ok_and(|(files, _)| !files.is_empty())
+    let Ok((files, sha)) = collect_3ds_save_tree(dir) else {
+        return false;
+    };
+    if !files.is_empty() {
+        return true;
+    }
+    let Some(m_path) = meta_path else {
+        return false;
+    };
+    fs::read_to_string(m_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<SaveSnapshotManifest>(&raw).ok())
+        .is_some_and(|m| {
+            validate_save_snapshot_manifest(&m).is_ok()
+                && m.file_count == 0
+                && m.dir_count == 0
+                && m.sha256 == sha
+        })
 }
 
-fn recover_atomic_dir(dst: &Path, part: &Path, bak: &Path) -> Result<(), String> {
-    if is_valid_3ds_save_dir(dst) {
+fn recover_atomic_dir(
+    dst: &Path,
+    part: &Path,
+    bak: &Path,
+    meta_path: &Path,
+) -> Result<(), String> {
+    if is_valid_3ds_save_dir_with_meta(dst, Some(meta_path)) {
         if part.exists() {
             fs::remove_dir_all(part)
                 .map_err(|e| format!("Failed cleaning stale staging dir {}: {e}", part.display()))?;
@@ -457,7 +574,7 @@ fn recover_atomic_dir(dst: &Path, part: &Path, bak: &Path) -> Result<(), String>
         return Ok(());
     }
 
-    if is_valid_3ds_save_dir(bak) {
+    if is_valid_3ds_save_dir_with_meta(bak, None) {
         if dst.is_dir() {
             fs::remove_dir_all(dst).map_err(|e| {
                 format!(
@@ -479,7 +596,7 @@ fn recover_atomic_dir(dst: &Path, part: &Path, bak: &Path) -> Result<(), String>
         return Ok(());
     }
 
-    if is_valid_3ds_save_dir(part) {
+    if is_valid_3ds_save_dir_with_meta(part, None) {
         if bak.exists() {
             let _ = fs::remove_dir_all(bak);
         }
@@ -511,10 +628,164 @@ fn recover_atomic_dir(dst: &Path, part: &Path, bak: &Path) -> Result<(), String>
     Ok(())
 }
 
+fn build_save_snapshot_manifest(
+    title_id_hex: &str,
+    entries: &[SaveTreeEntry],
+    sha256: String,
+) -> SaveSnapshotManifest {
+    let file_count = entries.iter().filter(|e| !e.is_dir).count() as u32;
+    let dir_count = entries.iter().filter(|e| e.is_dir).count() as u32;
+    let total_bytes: u64 = entries
+        .iter()
+        .filter(|e| !e.is_dir)
+        .map(|e| e.bytes.len() as u64)
+        .sum();
+    SaveSnapshotManifest {
+        schema_version: 2,
+        title_id_hex: title_id_hex.to_string(),
+        file_count,
+        dir_count,
+        total_bytes,
+        sha256,
+    }
+}
+
+fn stage_save_tree_to_dir(
+    part_dir: &Path,
+    entries: &[SaveTreeEntry],
+    expected_sha: &str,
+) -> Result<(), String> {
+    if part_dir.exists() {
+        fs::remove_dir_all(part_dir).map_err(|e| {
+            format!(
+                "Failed cleaning stale staging directory {}: {e}",
+                part_dir.display()
+            )
+        })?;
+    }
+    fs::create_dir_all(part_dir).map_err(|e| {
+        format!(
+            "Failed creating staging directory {}: {e}",
+            part_dir.display()
+        )
+    })?;
+
+    let write_res: Result<(), String> = (|| {
+        for entry in entries {
+            let rel_inner = entry.rel_path.trim_start_matches('/');
+            validate_rel_path(rel_inner).map_err(|e| e.message)?;
+            let target_path = part_dir.join(rel_inner);
+            if entry.is_dir {
+                fs::create_dir_all(&target_path).map_err(|e| {
+                    format!(
+                        "Failed creating empty save subdirectory {}: {e}",
+                        target_path.display()
+                    )
+                })?;
+                continue;
+            }
+            if let Some(parent) = target_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "Failed creating save subdirectory {}: {e}",
+                        parent.display()
+                    )
+                })?;
+            }
+            let mut f = File::create(&target_path).map_err(|e| {
+                format!(
+                    "Failed creating destination save file {}: {e}",
+                    target_path.display()
+                )
+            })?;
+            f.write_all(&entry.bytes).map_err(|e| {
+                format!(
+                    "Failed writing destination save file {}: {e}",
+                    target_path.display()
+                )
+            })?;
+            f.sync_all().map_err(|e| {
+                format!(
+                    "Failed syncing destination save file {}: {e}",
+                    target_path.display()
+                )
+            })?;
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_dir_all(part_dir);
+        return Err(err);
+    }
+
+    let (_, staged_sha) = collect_3ds_save_tree(part_dir).map_err(|e| {
+        let _ = fs::remove_dir_all(part_dir);
+        e.message
+    })?;
+    if staged_sha != expected_sha {
+        let _ = fs::remove_dir_all(part_dir);
+        return Err(format!(
+            "SHA-256 verification failed on staged 3DS save tree (expected {expected_sha}, got {staged_sha})."
+        ));
+    }
+    Ok(())
+}
+
+fn archive_existing_snapshot(
+    three_ds_root: &Path,
+    dest_dir: &Path,
+    title_id_hex: &str,
+) -> Result<(), String> {
+    let (prev_entries, prev_sha) = collect_3ds_save_tree(dest_dir).map_err(|e| e.message)?;
+
+    let mut archived_name = format!("{title_id_hex}_prev");
+    let mut n = 1u32;
+    while three_ds_root.join(&archived_name).exists()
+        || three_ds_root
+            .join(format!("{archived_name}.meta.json"))
+            .exists()
+    {
+        if n > 1024 {
+            return Err(format!(
+                "Too many archived _prev snapshots for title {title_id_hex}."
+            ));
+        }
+        archived_name = format!("{title_id_hex}_prev_{n}");
+        n += 1;
+    }
+
+    let archived_dir = three_ds_root.join(&archived_name);
+    let archived_part = three_ds_root.join(format!("{archived_name}.part"));
+    let archived_meta = three_ds_root.join(format!("{archived_name}.meta.json"));
+
+    stage_save_tree_to_dir(&archived_part, &prev_entries, &prev_sha)?;
+    if let Err(e) = fs::rename(&archived_part, &archived_dir) {
+        let _ = fs::remove_dir_all(&archived_part);
+        return Err(format!(
+            "Failed finalizing archived snapshot {} -> {}: {e}",
+            archived_part.display(),
+            archived_dir.display()
+        ));
+    }
+
+    let prev_manifest = build_save_snapshot_manifest(title_id_hex, &prev_entries, prev_sha);
+    let meta_bytes = serde_json::to_vec_pretty(&prev_manifest)
+        .map_err(|e| format!("Failed serializing {archived_name}.meta.json: {e}"))?;
+    if let Err(e) = atomic_write_with_bak(&archived_meta, &meta_bytes, is_valid_save_snapshot_manifest)
+    {
+        let _ = fs::remove_dir_all(&archived_dir);
+        return Err(e);
+    }
+    Ok(())
+}
+
 fn resolve_quarantined_save_with_guard(
     root: &Path,
     quarantine_dir_name: &str,
     assigned_uid: &str,
+    keep_previous_archive: bool,
+    allow_empty: bool,
     _guard: &VolumeWriteGuard,
 ) -> Result<ProfilesInventory, String> {
     if !root.is_dir() {
@@ -572,7 +843,7 @@ fn resolve_quarantined_save_with_guard(
     }
 
     let (entries, expected_sha) = collect_3ds_save_tree(&q_dir).map_err(|e| e.message)?;
-    if entries.is_empty() {
+    if entries.is_empty() && !allow_empty {
         return Err(format!(
             "Quarantined folder '{clean_q_name}' contains no valid 3DS save files."
         ));
@@ -597,80 +868,22 @@ fn resolve_quarantined_save_with_guard(
     let dest_dir = three_ds_root.join(&title_id_hex);
     let part_dir = three_ds_root.join(format!("{title_id_hex}.part"));
     let bak_dir = three_ds_root.join(format!("{title_id_hex}.bak"));
-    recover_atomic_dir(&dest_dir, &part_dir, &bak_dir)?;
-
     let meta_path = three_ds_root.join(format!("{title_id_hex}.meta.json"));
+
     recover_atomic_file(&meta_path, is_valid_save_snapshot_manifest)?;
+    recover_atomic_dir(&dest_dir, &part_dir, &bak_dir, &meta_path)?;
 
-    fs::create_dir_all(&part_dir).map_err(|e| {
-        format!(
-            "Failed creating staging directory {}: {e}",
-            part_dir.display()
-        )
-    })?;
-
-    let write_res: Result<(), String> = (|| {
-        for entry in &entries {
-            let rel_inner = entry.rel_path.trim_start_matches('/');
-            validate_rel_path(rel_inner).map_err(|e| e.message)?;
-            let target_path = part_dir.join(rel_inner);
-            if entry.is_dir {
-                fs::create_dir_all(&target_path).map_err(|e| {
-                    format!(
-                        "Failed creating empty save subdirectory {}: {e}",
-                        target_path.display()
-                    )
-                })?;
-                continue;
-            }
-            if let Some(parent) = target_path.parent() {
-                fs::create_dir_all(parent).map_err(|e| {
-                    format!(
-                        "Failed creating save subdirectory {}: {e}",
-                        parent.display()
-                    )
-                })?;
-            }
-            let mut f = File::create(&target_path).map_err(|e| {
-                format!(
-                    "Failed creating destination save file {}: {e}",
-                    target_path.display()
-                )
-            })?;
-            f.write_all(&entry.bytes).map_err(|e| {
-                format!(
-                    "Failed writing destination save file {}: {e}",
-                    target_path.display()
-                )
-            })?;
-            f.sync_all().map_err(|e| {
-                format!(
-                    "Failed syncing destination save file {}: {e}",
-                    target_path.display()
-                )
-            })?;
-        }
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_dir_all(&part_dir);
-        return Err(err);
+    if keep_previous_archive
+        && fs::symlink_metadata(&dest_dir)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+    {
+        archive_existing_snapshot(&three_ds_root, &dest_dir, &title_id_hex)?;
     }
 
-    let (_, staged_sha) = collect_3ds_save_tree(&part_dir).map_err(|e| {
-        let _ = fs::remove_dir_all(&part_dir);
-        e.message
-    })?;
-    if staged_sha != expected_sha {
-        let _ = fs::remove_dir_all(&part_dir);
-        return Err(format!(
-            "SHA-256 verification failed on staged 3DS save tree (expected {expected_sha}, got {staged_sha})."
-        ));
-    }
+    stage_save_tree_to_dir(&part_dir, &entries, &expected_sha)?;
 
-    let dest_valid = is_valid_3ds_save_dir(&dest_dir);
-    let bak_valid = is_valid_3ds_save_dir(&bak_dir);
+    let dest_valid = is_valid_3ds_save_dir_with_meta(&dest_dir, Some(&meta_path));
+    let bak_valid = is_valid_3ds_save_dir_with_meta(&bak_dir, None);
     let mut rotated_dest_to_bak = false;
     let mut has_valid_bak = false;
 
@@ -710,7 +923,10 @@ fn resolve_quarantined_save_with_guard(
     }
 
     if let Err(e) = fs::rename(&part_dir, &dest_dir) {
-        if rotated_dest_to_bak && !dest_dir.exists() && is_valid_3ds_save_dir(&bak_dir) {
+        if rotated_dest_to_bak
+            && !dest_dir.exists()
+            && is_valid_3ds_save_dir_with_meta(&bak_dir, None)
+        {
             let _ = fs::rename(&bak_dir, &dest_dir);
         }
         let _ = fs::remove_dir_all(&part_dir);
@@ -721,7 +937,7 @@ fn resolve_quarantined_save_with_guard(
     }
 
     let (dest_entries, dest_sha) = collect_3ds_save_tree(&dest_dir).map_err(|e| {
-        if rotated_dest_to_bak && is_valid_3ds_save_dir(&bak_dir) {
+        if rotated_dest_to_bak && is_valid_3ds_save_dir_with_meta(&bak_dir, None) {
             let _ = fs::remove_dir_all(&dest_dir);
             let _ = fs::rename(&bak_dir, &dest_dir);
         }
@@ -732,7 +948,7 @@ fn resolve_quarantined_save_with_guard(
         )
     })?;
     if dest_sha != expected_sha {
-        if rotated_dest_to_bak && is_valid_3ds_save_dir(&bak_dir) {
+        if rotated_dest_to_bak && is_valid_3ds_save_dir_with_meta(&bak_dir, None) {
             let _ = fs::remove_dir_all(&dest_dir);
             let _ = fs::rename(&bak_dir, &dest_dir);
         }
@@ -741,33 +957,15 @@ fn resolve_quarantined_save_with_guard(
         ));
     }
 
-    let file_count = dest_entries.iter().filter(|e| !e.is_dir).count() as u32;
-    let dir_count = dest_entries.iter().filter(|e| e.is_dir).count() as u32;
-    let total_bytes: u64 = dest_entries
-        .iter()
-        .filter(|e| !e.is_dir)
-        .map(|e| e.bytes.len() as u64)
-        .sum();
-    let snapshot_manifest = SaveSnapshotManifest {
-        schema_version: 2,
-        title_id_hex: title_id_hex.clone(),
-        file_count,
-        dir_count,
-        total_bytes,
-        sha256: dest_sha,
-    };
+    let snapshot_manifest = build_save_snapshot_manifest(&title_id_hex, &dest_entries, dest_sha);
     let meta_bytes = serde_json::to_vec_pretty(&snapshot_manifest)
         .map_err(|e| format!("Failed serializing {title_id_hex}.meta.json: {e}"))?;
     if let Err(e) = atomic_write_with_bak(&meta_path, &meta_bytes, is_valid_save_snapshot_manifest) {
-        if rotated_dest_to_bak && is_valid_3ds_save_dir(&bak_dir) {
+        if rotated_dest_to_bak && is_valid_3ds_save_dir_with_meta(&bak_dir, None) {
             let _ = fs::remove_dir_all(&dest_dir);
             let _ = fs::rename(&bak_dir, &dest_dir);
         }
         return Err(e);
-    }
-
-    if has_valid_bak && bak_dir.exists() {
-        let _ = fs::remove_dir_all(&bak_dir);
     }
 
     let owner_json_path = root.join(ACTIVE_SAVE_OWNER_REL);
@@ -782,9 +980,9 @@ fn resolve_quarantined_save_with_guard(
 
     owners.retain(|r| !r.title_id_hex.eq_ignore_ascii_case(&title_id_hex));
     owners.push(ActiveSaveOwnerRecord {
-        title_id_hex,
-        owner_uid: clean_uid,
-        sha256_hex: expected_sha,
+        title_id_hex: title_id_hex.clone(),
+        owner_uid: clean_uid.clone(),
+        sha256_hex: expected_sha.clone(),
     });
     owners.sort_by(|a, b| a.title_id_hex.cmp(&b.title_id_hex));
 
@@ -804,6 +1002,67 @@ fn resolve_quarantined_save_with_guard(
         .map_err(|e| format!("Failed serializing active_save_owner.json: {e}"))?;
     atomic_write_with_bak(&owner_json_path, &owner_bytes, is_valid_active_save_owner)?;
 
+    // Independently reopen and verify active_save_owner.json BEFORE retiring .bak and quarantine!
+    let reopened_owner_raw = fs::read_to_string(&owner_json_path).map_err(|e| {
+        format!(
+            "Failed reopening {} for post-commit verification: {e}",
+            owner_json_path.display()
+        )
+    })?;
+    let reopened_owners = parse_active_save_owner_manifest(&reopened_owner_raw).map_err(|e| {
+        format!(
+            "Failed parsing {} during post-commit verification: {}",
+            owner_json_path.display(),
+            e.message
+        )
+    })?;
+    if !reopened_owners.iter().any(|rec| {
+        rec.title_id_hex == title_id_hex
+            && rec.owner_uid == clean_uid
+            && rec.sha256_hex == expected_sha
+    }) {
+        return Err(format!(
+            "Owner manifest verification mismatch after quarantine assign for title {title_id_hex}."
+        ));
+    }
+
+    // Record offline Lens intent so on-console aura reconciles against the live archive hash cleanly.
+    let reconcile_path = root.join(PENDING_QUARANTINE_RECONCILE_REL);
+    recover_atomic_file(&reconcile_path, is_valid_pending_quarantine_reconcile)?;
+    let mut reconcile_doc = if reconcile_path.is_file() {
+        let raw = fs::read_to_string(&reconcile_path)
+            .map_err(|e| format!("Failed reading {}: {e}", reconcile_path.display()))?;
+        parse_pending_quarantine_reconcile(&raw).map_err(|e| e.message)?
+    } else {
+        PendingQuarantineReconcileDoc {
+            schema_version: 1,
+            entries: Vec::new(),
+        }
+    };
+    reconcile_doc
+        .entries
+        .retain(|e| !e.title_id_hex.eq_ignore_ascii_case(&title_id_hex));
+    reconcile_doc.entries.push(PendingQuarantineReconcileEntry {
+        title_id_hex,
+        assigned_uid: clean_uid,
+        sha256: expected_sha,
+        quarantine_dir: format!("/{PROFILE_QUARANTINE_REL}/{clean_q_name}"),
+    });
+    reconcile_doc
+        .entries
+        .sort_by(|a, b| a.title_id_hex.cmp(&b.title_id_hex));
+    let reconcile_bytes = serde_json::to_vec_pretty(&reconcile_doc)
+        .map_err(|e| format!("Failed serializing .pending_quarantine_reconcile.json: {e}"))?;
+    atomic_write_with_bak(
+        &reconcile_path,
+        &reconcile_bytes,
+        is_valid_pending_quarantine_reconcile,
+    )?;
+
+    if has_valid_bak && bak_dir.exists() {
+        let _ = fs::remove_dir_all(&bak_dir);
+    }
+
     fs::remove_dir_all(&q_dir).map_err(|e| {
         format!(
             "Assigned save owner and updated active_save_owner.json, but failed removing quarantine dir {}: {e}",
@@ -814,19 +1073,38 @@ fn resolve_quarantined_save_with_guard(
     inspect_profiles_inventory(root)
 }
 
-/// Assigns ownership of a quarantined 3DS HOME Menu save snapshot (`/ _aura/profiles/.quarantine/<TITLEID>_<TIMESTAMP>/`)
-/// to a target profile, copying the non-`._*` save tree into `/_aura/p/<uid8>/3ds/<TITLEID_HEX>/`,
-/// updating `active_save_owner.json` atomically, and removing the quarantine directory.
-pub fn resolve_quarantined_save(
+/// Assigns ownership of a quarantined 3DS HOME Menu save snapshot (`/_aura/profiles/.quarantine/<TITLEID>_<TIMESTAMP>/`)
+/// to a target profile with explicit control over previous-snapshot archiving and empty directories.
+pub fn resolve_quarantined_save_ex(
     root: &Path,
     quarantine_dir_name: &str,
     assigned_uid: &str,
+    keep_previous_archive: bool,
+    allow_empty: bool,
 ) -> Result<ProfilesInventory, String> {
     if !root.is_dir() {
         return Err(format!("SD card folder not found: {}", root.display()));
     }
     let guard = VolumeWriteGuard::acquire(root)?;
-    resolve_quarantined_save_with_guard(root, quarantine_dir_name, assigned_uid, &guard)
+    resolve_quarantined_save_with_guard(
+        root,
+        quarantine_dir_name,
+        assigned_uid,
+        keep_previous_archive,
+        allow_empty,
+        &guard,
+    )
+}
+
+/// Assigns ownership of a quarantined 3DS HOME Menu save snapshot (`/_aura/profiles/.quarantine/<TITLEID>_<TIMESTAMP>/`)
+/// to a target profile, archiving any previous snapshot to `<TITLEID>_prev`, updating `active_save_owner.json`
+/// and `.pending_quarantine_reconcile.json` atomically, and removing the quarantine directory.
+pub fn resolve_quarantined_save(
+    root: &Path,
+    quarantine_dir_name: &str,
+    assigned_uid: &str,
+) -> Result<ProfilesInventory, String> {
+    resolve_quarantined_save_ex(root, quarantine_dir_name, assigned_uid, true, true)
 }
 
 #[cfg(test)]
@@ -1184,5 +1462,196 @@ mod tests {
             .unwrap();
         assert_eq!(bob_item.ctr_save_count, 2);
         assert_eq!(bob_item.ctr_3ds_save_count, 1);
+    }
+
+    #[test]
+    fn delete_profile_refuses_live_owner_and_swap_journal_and_persists_manifest_before_moving_dir() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+
+        let inv = create_profile(root, "Alice", 3, "ABXY", "sakura", "prism-rays").unwrap();
+        let alice_uid = inv
+            .items
+            .iter()
+            .find(|i| !i.profile.is_owner)
+            .unwrap()
+            .profile
+            .uid8
+            .clone();
+
+        // 1. Refuse deleting profile while it owns a live 3DS save
+        let owner_json_path = root.join(ACTIVE_SAVE_OWNER_REL);
+        fs::write(
+            &owner_json_path,
+            format!(
+                "{{\"schemaVersion\":1,\"titles\":[{{\"titleIdHex\":\"00040000001B5000\",\"ownerUid\":\"{alice_uid}\",\"sha256\":\"{}\"}}]}}",
+                "a".repeat(64)
+            ),
+        )
+        .unwrap();
+        let err_owner = delete_profile(root, &alice_uid).unwrap_err();
+        assert!(err_owner.contains("owns live 3DS save"));
+        assert!(root.join(format!("_aura/p/{alice_uid}")).is_dir());
+        fs::remove_file(&owner_json_path).unwrap();
+
+        // 2. Refuse deleting profile while referenced in pending .swap_journal.json
+        let journal_path = root.join(PROFILE_SWAP_JOURNAL_REL);
+        fs::write(
+            &journal_path,
+            format!(
+                "{{\"schemaVersion\":2,\"phase\":\"STAGED_A\",\"mediaType\":1,\"titleIdHex\":\"00040000001B5000\",\"fromUid\":\"owner001\",\"toUid\":\"{alice_uid}\",\"fileCount\":2}}"
+            ),
+        )
+        .unwrap();
+        let err_journal = delete_profile(root, &alice_uid).unwrap_err();
+        assert!(err_journal.contains(".swap_journal.json"));
+        assert!(root.join(format!("_aura/p/{alice_uid}")).is_dir());
+        fs::remove_file(&journal_path).unwrap();
+
+        // 3. Manifest persistence failure leaves profile_dir intact; quarantine move failure rolls back profiles.json
+        let manifest_path = root.join(PROFILES_MANIFEST_REL);
+        let manifest_part = atomic_fs::part_path_for(&manifest_path);
+        fs::create_dir_all(&manifest_part).unwrap();
+        assert!(delete_profile(root, &alice_uid).is_err());
+        assert!(root.join(format!("_aura/p/{alice_uid}")).is_dir());
+        fs::remove_dir_all(&manifest_part).unwrap();
+
+        // Force quarantine directory creation to fail by placing a regular file at .quarantine
+        let quarantine_root = root.join(PROFILE_QUARANTINE_REL);
+        fs::write(&quarantine_root, b"BLOCKER").unwrap();
+        assert!(delete_profile(root, &alice_uid).is_err());
+        // profiles.json MUST have rolled back so Alice is still present
+        let after_rollback = inspect_profiles_inventory(root).unwrap();
+        assert!(after_rollback.items.iter().any(|i| i.profile.uid8 == alice_uid));
+        assert!(root.join(format!("_aura/p/{alice_uid}")).is_dir());
+        fs::remove_file(&quarantine_root).unwrap();
+
+        // 4. Clean delete persists manifest and quarantines profile_dir
+        let after_delete = delete_profile(root, &alice_uid).unwrap();
+        assert!(!after_delete.items.iter().any(|i| i.profile.uid8 == alice_uid));
+        assert!(!root.join(format!("_aura/p/{alice_uid}")).exists());
+    }
+
+    #[test]
+    fn resolve_quarantined_save_archives_prev_keeps_bak_until_owner_verifies_writes_reconcile_and_allows_empty() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+
+        let inv = create_profile(root, "Alice", 3, "ABXY", "sakura", "prism-rays").unwrap();
+        let alice_uid = inv
+            .items
+            .iter()
+            .find(|i| !i.profile.is_owner)
+            .unwrap()
+            .profile
+            .uid8
+            .clone();
+
+        let tid_hex = "00040000001B5000";
+        let three_ds_root = root.join(PROFILES_ROOT_REL).join(&alice_uid).join("3ds");
+        let dest_dir = three_ds_root.join(tid_hex);
+        fs::create_dir_all(dest_dir.join("sub")).unwrap();
+        fs::write(dest_dir.join("f1.bin"), b"1").unwrap();
+        fs::write(dest_dir.join("f2.bin"), b"2").unwrap();
+        fs::write(dest_dir.join("sub/f3.bin"), b"3").unwrap();
+        fs::write(dest_dir.join("f4.bin"), b"4").unwrap();
+        let (prev_entries, prev_sha) = collect_3ds_save_tree(&dest_dir).unwrap();
+        assert_eq!(prev_entries.len(), 4);
+
+        let q_name = format!("{tid_hex}_1797336000");
+        let q_dir = root.join(PROFILE_QUARANTINE_REL).join(&q_name);
+        fs::create_dir_all(&q_dir).unwrap();
+        fs::write(q_dir.join("new1.bin"), b"N1").unwrap();
+        fs::write(q_dir.join("new2.bin"), b"N2").unwrap();
+        let (_, new_sha) = collect_3ds_save_tree(&q_dir).unwrap();
+
+        // Block active_save_owner.json commit -> .bak MUST remain on disk and q_dir must NOT be deleted
+        let owner_part = atomic_fs::part_path_for(&root.join(ACTIVE_SAVE_OWNER_REL));
+        fs::create_dir_all(&owner_part).unwrap();
+        assert!(resolve_quarantined_save(root, &q_name, &alice_uid).is_err());
+        let bak_dir = three_ds_root.join(format!("{tid_hex}.bak"));
+        assert!(bak_dir.is_dir(), ".bak must stay retained until active_save_owner.json verifies");
+        assert!(q_dir.is_dir(), "quarantine dir must stay intact on owner commit failure");
+        fs::remove_dir_all(&owner_part).unwrap();
+
+        // Remove the _prev created during the blocked run so we test clean single-run _prev creation next,
+        // OR verify _prev already preserved all 4 files and clean it before retry
+        let prev_dir = three_ds_root.join(format!("{tid_hex}_prev"));
+        assert!(prev_dir.is_dir());
+        let (archived_entries, archived_sha) = collect_3ds_save_tree(&prev_dir).unwrap();
+        assert_eq!(archived_entries.len(), 4);
+        assert_eq!(archived_sha, prev_sha);
+        // Clean retry state back to original 4-file dest_dir
+        fs::remove_dir_all(&dest_dir).unwrap();
+        fs::rename(&bak_dir, &dest_dir).unwrap();
+        fs::remove_dir_all(&prev_dir).unwrap();
+        fs::remove_file(three_ds_root.join(format!("{tid_hex}_prev.meta.json"))).unwrap();
+
+        // Clean resolve: 2 files replacing 4 existing files -> zero merged files, 4 files in _prev,
+        // .bak cleaned only after owner verify, offline reconcile marker written
+        let post = resolve_quarantined_save(root, &q_name, &alice_uid).unwrap();
+        assert!(!bak_dir.exists());
+        assert!(!q_dir.exists());
+
+        let (final_entries, final_sha) = collect_3ds_save_tree(&dest_dir).unwrap();
+        assert_eq!(final_entries.len(), 2);
+        assert_eq!(final_sha, new_sha);
+        assert!(!dest_dir.join("f1.bin").exists());
+        assert!(!dest_dir.join("sub/f3.bin").exists());
+        assert!(dest_dir.join("new1.bin").is_file());
+        assert!(dest_dir.join("new2.bin").is_file());
+
+        // Previous 4 files preserved in _prev + .meta.json
+        assert!(prev_dir.is_dir());
+        let (prev_check, prev_check_sha) = collect_3ds_save_tree(&prev_dir).unwrap();
+        assert_eq!(prev_check.len(), 4);
+        assert_eq!(prev_check_sha, prev_sha);
+        let prev_meta: SaveSnapshotManifest = serde_json::from_str(
+            &fs::read_to_string(three_ds_root.join(format!("{tid_hex}_prev.meta.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(prev_meta.file_count, 4);
+        assert_eq!(prev_meta.sha256, prev_sha);
+
+        // Live title list must not include _prev
+        let alice_item = post
+            .items
+            .iter()
+            .find(|i| i.profile.uid8 == alice_uid)
+            .unwrap();
+        assert_eq!(alice_item.ctr_3ds_title_ids, vec![tid_hex.to_string()]);
+
+        // Offline reconcile queue marker written with exact fields
+        let reconcile_raw =
+            fs::read_to_string(root.join(PENDING_QUARANTINE_RECONCILE_REL)).unwrap();
+        let reconcile_doc = parse_pending_quarantine_reconcile(&reconcile_raw).unwrap();
+        assert_eq!(reconcile_doc.schema_version, 1);
+        assert_eq!(reconcile_doc.entries.len(), 1);
+        assert_eq!(reconcile_doc.entries[0].title_id_hex, tid_hex);
+        assert_eq!(reconcile_doc.entries[0].assigned_uid, alice_uid);
+        assert_eq!(reconcile_doc.entries[0].sha256, new_sha);
+        assert_eq!(
+            reconcile_doc.entries[0].quarantine_dir,
+            format!("/{PROFILE_QUARANTINE_REL}/{q_name}")
+        );
+
+        // Intentional empty quarantine dir resolves cleanly when allow_empty=true, and fails when allow_empty=false
+        let q_empty_name = format!("{tid_hex}_1797336001");
+        let q_empty = root.join(PROFILE_QUARANTINE_REL).join(&q_empty_name);
+        fs::create_dir_all(&q_empty).unwrap();
+        assert!(resolve_quarantined_save_ex(root, &q_empty_name, &alice_uid, false, false).is_err());
+        let empty_post =
+            resolve_quarantined_save_ex(root, &q_empty_name, &alice_uid, true, true).unwrap();
+        assert!(empty_post.quarantined_saves.is_empty());
+        assert!(!q_empty.exists());
+        assert!(three_ds_root.join(format!("{tid_hex}_prev_1")).is_dir());
+
+        let empty_meta: SaveSnapshotManifest = serde_json::from_str(
+            &fs::read_to_string(three_ds_root.join(format!("{tid_hex}.meta.json"))).unwrap(),
+        )
+        .unwrap();
+        let empty_sha = aura_lens_core::compute_3ds_save_tree_sha256(&[]).unwrap();
+        assert_eq!(empty_meta.file_count, 0);
+        assert_eq!(empty_meta.sha256, empty_sha);
     }
 }

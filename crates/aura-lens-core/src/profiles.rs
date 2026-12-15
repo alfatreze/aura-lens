@@ -16,6 +16,8 @@ pub const PROFILES_MANIFEST_REL: &str = "_aura/profiles/profiles.json";
 pub const PROFILE_QUARANTINE_REL: &str = "_aura/profiles/.quarantine";
 pub const ACTIVE_SAVE_OWNER_REL: &str = "_aura/profiles/active_save_owner.json";
 pub const PROFILE_SWAP_JOURNAL_REL: &str = "_aura/profiles/.swap_journal.json";
+pub const PENDING_QUARANTINE_RECONCILE_REL: &str =
+    "_aura/profiles/.pending_quarantine_reconcile.json";
 pub const LAUNCH_STATE_REL: &str = "_aura/state/launch.json";
 pub const PROFILES_ROOT_REL: &str = "_aura/p";
 
@@ -111,6 +113,22 @@ pub struct PendingSwapJournal {
     pub to_uid: String,
     #[serde(default, alias = "file_count")]
     pub file_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingQuarantineReconcileEntry {
+    pub title_id_hex: String,
+    pub assigned_uid: String,
+    pub sha256: String,
+    pub quarantine_dir: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingQuarantineReconcileDoc {
+    pub schema_version: u32,
+    pub entries: Vec<PendingQuarantineReconcileEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -268,42 +286,65 @@ pub fn validate_kid_lock_pin(pin: &str) -> Result<String, CoreError> {
     Ok(pin.to_ascii_uppercase())
 }
 
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    &s[..cut]
+}
+
+fn sanitize_theme_or_fx_id(raw: &str, fallback: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(48));
+    for &b in raw.as_bytes() {
+        if out.len() >= 48 {
+            break;
+        }
+        if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+            out.push(b as char);
+        }
+    }
+    if out.is_empty() {
+        fallback.to_string()
+    } else {
+        out
+    }
+}
+
 pub fn clamp_user_profile(p: &mut UserProfile) {
     p.uid8 = sanitize_uid8(&p.uid8);
 
-    let mut cleaned_name = String::with_capacity(p.display_name.len().min(24));
-    for ch in p.display_name.chars() {
-        if cleaned_name.len() >= 24 {
-            break;
-        }
-        let next = if (ch as u32) < 32 || ch == '"' || ch == '\\' {
-            ' '
-        } else {
-            ch
-        };
-        if cleaned_name.len() + next.len_utf8() > 24 {
-            break;
-        }
-        cleaned_name.push(next);
-    }
-    if cleaned_name.trim().is_empty() {
+    let cleaned: String = p
+        .display_name
+        .chars()
+        .map(|ch| {
+            let code = ch as u32;
+            if code < 0x20 || code == 0x7F {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(' ');
+    let truncated = truncate_utf8_bytes(trimmed, 24).trim_end_matches(' ');
+    if truncated.is_empty() {
         p.display_name = if p.is_owner {
             "Owner".into()
         } else {
             "Player".into()
         };
     } else {
-        p.display_name = cleaned_name;
+        p.display_name = truncated.to_string();
     }
 
     p.avatar_id %= 12;
     p.pin_combo = validate_kid_lock_pin(&p.pin_combo).unwrap_or_default();
-    if p.theme_id.trim().is_empty() {
-        p.theme_id = "sakura".into();
-    }
-    if p.backdrop_fx_id.trim().is_empty() {
-        p.backdrop_fx_id = "prism-rays".into();
-    }
+    p.theme_id = sanitize_theme_or_fx_id(&p.theme_id, "sakura");
+    p.backdrop_fx_id = sanitize_theme_or_fx_id(&p.backdrop_fx_id, "prism-rays");
     if p.language_override < -1 || p.language_override > 5 {
         p.language_override = -1;
     }
@@ -440,15 +481,11 @@ pub fn validate_and_normalize_manifest(m: &mut ProfilesManifest) -> Result<(), C
     }
 
     let mut seen_uids = BTreeSet::new();
-    let mut owner_seen = false;
+    let mut owner_count: usize = 0;
     for p in &mut m.profiles {
         clamp_user_profile(p);
         if p.is_owner {
-            if owner_seen {
-                p.is_owner = false;
-            } else {
-                owner_seen = true;
-            }
+            owner_count += 1;
         }
         if !seen_uids.insert(p.uid8.clone()) {
             return Err(CoreError::new(
@@ -457,13 +494,30 @@ pub fn validate_and_normalize_manifest(m: &mut ProfilesManifest) -> Result<(), C
             ));
         }
     }
-    if !owner_seen {
-        m.profiles[0].is_owner = true;
+    if owner_count != 1 {
+        return Err(CoreError::new(
+            ErrorCode::Serialization,
+            format!(
+                "Profiles manifest must contain strictly 1 owner profile (found {owner_count})."
+            ),
+        ));
     }
 
+    if m.active_uid.trim().is_empty() {
+        return Err(CoreError::new(
+            ErrorCode::Serialization,
+            "Profiles manifest activeUid cannot be empty.",
+        ));
+    }
     m.active_uid = sanitize_uid8(&m.active_uid);
     if !m.profiles.iter().any(|p| p.uid8 == m.active_uid) {
-        m.active_uid = m.profiles[0].uid8.clone();
+        return Err(CoreError::new(
+            ErrorCode::Serialization,
+            format!(
+                "Profiles manifest activeUid '{}' does not match any profile.",
+                m.active_uid
+            ),
+        ));
     }
     Ok(())
 }
@@ -743,6 +797,67 @@ pub fn validate_save_snapshot_manifest(manifest: &SaveSnapshotManifest) -> Resul
         ));
     }
     Ok(())
+}
+
+/// Parses and validates `/_aura/profiles/.pending_quarantine_reconcile.json`.
+pub fn parse_pending_quarantine_reconcile(
+    json: &str,
+) -> Result<PendingQuarantineReconcileDoc, CoreError> {
+    let mut doc: PendingQuarantineReconcileDoc = serde_json::from_str(json).map_err(|e| {
+        CoreError::new(
+            ErrorCode::Serialization,
+            format!("Invalid .pending_quarantine_reconcile.json format: {e}"),
+        )
+    })?;
+    if doc.schema_version != 1 {
+        return Err(CoreError::new(
+            ErrorCode::Serialization,
+            format!(
+                "Unsupported quarantine reconcile schemaVersion {} (expected 1).",
+                doc.schema_version
+            ),
+        ));
+    }
+    for entry in &mut doc.entries {
+        entry.title_id_hex = entry.title_id_hex.trim().to_ascii_uppercase();
+        entry.assigned_uid = entry.assigned_uid.trim().to_ascii_lowercase();
+        entry.sha256 = entry.sha256.trim().to_ascii_lowercase();
+        entry.quarantine_dir = entry.quarantine_dir.trim().to_string();
+        if !is_valid_title_id_hex(&entry.title_id_hex) {
+            return Err(CoreError::new(
+                ErrorCode::Serialization,
+                format!(
+                    "Invalid titleIdHex '{}' in .pending_quarantine_reconcile.json.",
+                    entry.title_id_hex
+                ),
+            ));
+        }
+        if !is_strict_uid8_token(&entry.assigned_uid) {
+            return Err(CoreError::new(
+                ErrorCode::Serialization,
+                format!(
+                    "Invalid assignedUid '{}' in .pending_quarantine_reconcile.json.",
+                    entry.assigned_uid
+                ),
+            ));
+        }
+        if entry.sha256.len() != 64 || !entry.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(CoreError::new(
+                ErrorCode::Serialization,
+                format!(
+                    "Invalid sha256 '{}' in .pending_quarantine_reconcile.json.",
+                    entry.sha256
+                ),
+            ));
+        }
+        if entry.quarantine_dir.is_empty() {
+            return Err(CoreError::new(
+                ErrorCode::Serialization,
+                "Empty quarantineDir in .pending_quarantine_reconcile.json.",
+            ));
+        }
+    }
+    Ok(doc)
 }
 
 /// Computes `aura-core::ComputeSaveFingerprint`-compatible deterministic SHA-256 over sorted
@@ -1048,7 +1163,11 @@ fn count_3ds_save_files_in_profile(
             *ignored_apple_double += 1;
             continue;
         }
-        if is_ignored_fs_entry(&name) || is_staging_dir_name(&name) || !name.is_ascii() {
+        if is_ignored_fs_entry(&name)
+            || is_staging_dir_name(&name)
+            || !name.is_ascii()
+            || !is_valid_title_id_hex(&name)
+        {
             continue;
         }
         let path = ent.path();
@@ -1134,7 +1253,11 @@ fn scan_profile_3ds_titles(three_ds_dir: &Path) -> Vec<String> {
     let mut titles = BTreeSet::new();
     for ent in entries.flatten() {
         let name = ent.file_name().to_string_lossy().into_owned();
-        if is_ignored_fs_entry(&name) || is_staging_dir_name(&name) || !name.is_ascii() {
+        if is_ignored_fs_entry(&name)
+            || is_staging_dir_name(&name)
+            || !name.is_ascii()
+            || !is_valid_title_id_hex(&name)
+        {
             continue;
         }
         let path = ent.path();
@@ -1942,5 +2065,111 @@ mod tests {
             "expected warning for malformed swap journal, got: {:?}",
             inv.warnings
         );
+    }
+
+    #[test]
+    fn clamp_user_profile_utf8_24b_boundary_quotes_backslashes_and_theme_ids_match_aura_core() {
+        // 3-byte UTF-8 CJK characters ("あ" = 3 bytes x 9 = 27 bytes -> cuts cleanly at 24 bytes)
+        let mut p = default_owner_profile();
+        p.display_name = "あああああああああ".into();
+        clamp_user_profile(&mut p);
+        assert_eq!(p.display_name.len(), 24);
+        assert_eq!(p.display_name, "ああああああああ");
+
+        // Unaligned 1 ASCII + 8x "あ" (25 bytes) must back up to byte 22 without splitting UTF-8
+        p.display_name = "aああああああああ".into();
+        clamp_user_profile(&mut p);
+        assert_eq!(p.display_name.len(), 22);
+        assert_eq!(p.display_name, "aあああああああ");
+
+        // Control chars (<0x20 / 0x7F) become spaces and are trimmed, while quotes & backslashes survive serde_json round-trip
+        p.display_name = " \x01Quote \"A\" \\ B\x7f ".into();
+        p.uid8 = "owner001".into();
+        p.theme_id = "sakura/light-2026_v1!".into();
+        p.backdrop_fx_id = "prism-rays_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".into();
+        clamp_user_profile(&mut p);
+        assert_eq!(p.display_name, "Quote \"A\" \\ B");
+        assert_eq!(p.theme_id, "sakuralight-2026_v1");
+        assert_eq!(p.backdrop_fx_id.len(), 48);
+
+        let manifest = ProfilesManifest {
+            schema_version: PROFILES_SCHEMA_VERSION,
+            active_uid: "owner001".into(),
+            show_boot_picker: true,
+            profiles: vec![p.clone()],
+        };
+        let raw = serde_json::to_string_pretty(&manifest).unwrap();
+        let round_trip = parse_profiles_manifest(&raw).unwrap();
+        assert_eq!(round_trip.profiles[0].display_name, "Quote \"A\" \\ B");
+
+        // Invalid/empty theme_id and backdrop_fx_id fall back to canonical defaults
+        p.theme_id = "!!!".into();
+        p.backdrop_fx_id = "   ".into();
+        p.display_name = "\n\t\x7f ".into();
+        p.is_owner = false;
+        clamp_user_profile(&mut p);
+        assert_eq!(p.theme_id, "sakura");
+        assert_eq!(p.backdrop_fx_id, "prism-rays");
+        assert_eq!(p.display_name, "Player");
+    }
+
+    #[test]
+    fn validate_and_parse_profiles_manifest_rejects_duplicates_owner_count_unknown_active_and_trailing_garbage() {
+        // Duplicate UID rejected (including after sanitization)
+        let dup_uid = r#"{
+            "schemaVersion": 1,
+            "activeUid": "owner001",
+            "showBootPicker": true,
+            "profiles": [
+                { "uid8": "owner001", "displayName": "Owner", "avatarId": 0, "accentColor": {"r":255,"g":141,"b":184}, "themeId": "sakura", "backdropFxId": "prism-rays", "isOwner": true },
+                { "uid8": "Owner001!", "displayName": "Clone", "avatarId": 1, "accentColor": {"r":108,"g":184,"b":255}, "themeId": "sakura", "backdropFxId": "prism-rays", "isOwner": false }
+            ]
+        }"#;
+        assert!(parse_profiles_manifest(dup_uid).is_err());
+
+        // Zero owners rejected
+        let zero_owners = r#"{
+            "schemaVersion": 1,
+            "activeUid": "alice002",
+            "showBootPicker": true,
+            "profiles": [
+                { "uid8": "alice002", "displayName": "Alice", "avatarId": 1, "accentColor": {"r":108,"g":184,"b":255}, "themeId": "sakura", "backdropFxId": "prism-rays", "isOwner": false }
+            ]
+        }"#;
+        assert!(parse_profiles_manifest(zero_owners).is_err());
+
+        // Two owners rejected
+        let two_owners = r#"{
+            "schemaVersion": 1,
+            "activeUid": "owner001",
+            "showBootPicker": true,
+            "profiles": [
+                { "uid8": "owner001", "displayName": "Owner", "avatarId": 0, "accentColor": {"r":255,"g":141,"b":184}, "themeId": "sakura", "backdropFxId": "prism-rays", "isOwner": true },
+                { "uid8": "alice002", "displayName": "Alice", "avatarId": 1, "accentColor": {"r":108,"g":184,"b":255}, "themeId": "sakura", "backdropFxId": "prism-rays", "isOwner": true }
+            ]
+        }"#;
+        assert!(parse_profiles_manifest(two_owners).is_err());
+
+        // Unknown activeUid rejected instead of silently substituting profiles[0]
+        let unknown_active = r#"{
+            "schemaVersion": 1,
+            "activeUid": "ghost999",
+            "showBootPicker": true,
+            "profiles": [
+                { "uid8": "owner001", "displayName": "Owner", "avatarId": 0, "accentColor": {"r":255,"g":141,"b":184}, "themeId": "sakura", "backdropFxId": "prism-rays", "isOwner": true }
+            ]
+        }"#;
+        assert!(parse_profiles_manifest(unknown_active).is_err());
+
+        // Trailing garbage rejected cleanly
+        let trailing = r#"{
+            "schemaVersion": 1,
+            "activeUid": "owner001",
+            "showBootPicker": true,
+            "profiles": [
+                { "uid8": "owner001", "displayName": "Owner", "avatarId": 0, "accentColor": {"r":255,"g":141,"b":184}, "themeId": "sakura", "backdropFxId": "prism-rays", "isOwner": true }
+            ]
+        }TRAILING"#;
+        assert!(parse_profiles_manifest(trailing).is_err());
     }
 }
