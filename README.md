@@ -25,6 +25,7 @@
 - **M3 DS Real & Universal Flashcarts**: Stages M3 boot shims (`SYSTEM/g6dsload.*`), **AKMenu-Next**, **Pico-Launcher**, **Wood R4**, **TWiLight Menu++**, and **YSMenu** with **hard brick-risk guards** that refuse YSMenu installs on incompatible clones (`Ace3DS+`, `R4iLS`, `BL2CK`, `M3i Zero G003`, etc.).
 - **Built-In Lumen Switcher Manager**: One-click install of [Lumen](../lumen/README.md), side-by-side shell/version management, local `.nds` build import (such as [Aura Lite](../aura-lite/README.md) with themes), and startup hotkey assignment.
 - **Resumable Streaming Backups & Integrity**: Atomic temp writes, SHA-256 read-back verification, AppleDouble (`._*`) FAT32 sweeps, and resumable full/essential card backups that refuse to write inside the source card.
+- **Wireless 3DS Push (`aura-lens push`)**: Streams `.cia`, `.nds`, `.json` themes, and `.bmp` covers straight over local Wi-Fi to [Aura](../aura/README.md) (`port 5000`) with CRC-32 verification and auto-install.
 
 ---
 
@@ -47,6 +48,9 @@ cargo run -p aura-lens-cli -- setup-switcher /Volumes/DSPICO dspico
 
 # Flash DSpico Hybrid UF2 firmware onto RP2040 BOOTSEL drive
 cargo run -p aura-lens-cli -- flash-uf2 /Volumes/RPI-RP2
+
+# Wirelessly push a .cia, .nds, cover, or theme pack straight to Aura on 3DS
+cargo run -p aura-lens-cli -- push 192.168.1.42 ./Game.cia
 ```
 
 ---

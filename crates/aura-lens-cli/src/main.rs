@@ -5,7 +5,7 @@ use aura_lens_core::{
     MigrationPhaseId, Region, ResolvedArtifact, ShellFamily, build_migration_plan, inspect_card,
     inspect_card_for_target, inspect_switcher,
 };
-use aura_lens_ops::{executor, github, switcher};
+use aura_lens_ops::{executor, github, push, switcher};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -22,6 +22,7 @@ USAGE:
   aura-lens plan <card_path> --phase <phase1|phase2|phase3|update-luma> [--boots-to-home-menu] [--firmware <ver>] [--cleanup] [--json]
   aura-lens setup-switcher <card_path> <dspico|m3ds>
   aura-lens flash-uf2 <uf2_volume>
+  aura-lens push <3ds_ip[:5000]> <file_path> [--keep-cia]
   aura-lens --help
 "
     );
@@ -393,6 +394,29 @@ fn main() {
             )) {
                 eprintln!("Error: {e}");
                 process::exit(1);
+            }
+        }
+        "push" => {
+            let (Some(host_arg), Some(file_arg)) = (args.get(1), args.get(2)) else {
+                print_help();
+                process::exit(2);
+            };
+            let keep_cia = args.iter().any(|a| a == "--keep-cia");
+            match push::push_file_to_3ds(host_arg, Path::new(file_arg), !keep_cia, |done, total| {
+                if done == total {
+                    println!("Uploaded {done}/{total} bytes — waiting for Aura 3DS ACK...");
+                }
+            }) {
+                Ok(rep) => {
+                    println!(
+                        "Pushed {} ({:?}, {} bytes, crc32={:08X}) -> {} [{}]",
+                        rep.filename, rep.kind, rep.bytes_sent, rep.crc32, rep.host_port, rep.server_ack
+                    );
+                }
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    process::exit(1);
+                }
             }
         }
         other => {

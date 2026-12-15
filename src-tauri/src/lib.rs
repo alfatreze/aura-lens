@@ -16,6 +16,7 @@ use aura_lens_ops::github::{
     UpstreamCheckResult, check_and_fetch_upstream_for_target,
     stage_local_uf2 as host_stage_local_uf2,
 };
+use aura_lens_ops::push::{self, PushReport};
 use aura_lens_ops::switcher;
 use aura_lens_ops::volumes::{
     VolumeInfo, eject_volume as os_eject_volume, list_volumes as os_list_volumes,
@@ -396,6 +397,44 @@ async fn remove_shell(
 }
 
 #[tauri::command]
+async fn push_file_to_3ds(
+    app: AppHandle,
+    host_port: String,
+    file_path: String,
+    auto_install_delete: bool,
+) -> Result<PushReport, String> {
+    let task = tauri::async_runtime::spawn_blocking(move || {
+        push::push_file_to_3ds(
+            &host_port,
+            Path::new(&file_path),
+            auto_install_delete,
+            |done, total| {
+                let _ = app.emit(
+                    "aura-lens://progress",
+                    ProgressEvent {
+                        kind: "push".into(),
+                        current: done,
+                        total,
+                        label: file_path.clone(),
+                        bytes_done: done,
+                        bytes_total: total,
+                        file_bytes_done: done,
+                        file_bytes_total: total,
+                        speed_bytes_per_sec: 0,
+                        eta_seconds: None,
+                    },
+                );
+            },
+        )
+    });
+    match tokio::time::timeout(Duration::from_secs(120), task).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Err(format!("Push task panicked: {e}")),
+        Err(_) => Err("Timed out pushing file to Aura on 3DS.".into()),
+    }
+}
+
+#[tauri::command]
 async fn reveal_in_finder(path: String) -> Result<(), String> {
     let task = tauri::async_runtime::spawn_blocking(move || os_reveal_in_finder(&path));
     match tokio::time::timeout(Duration::from_secs(5), task).await {
@@ -433,6 +472,7 @@ pub fn run() {
             add_local_shell,
             save_switcher_config,
             remove_shell,
+            push_file_to_3ds,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Aura Lens");

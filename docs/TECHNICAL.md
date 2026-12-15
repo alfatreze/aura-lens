@@ -34,6 +34,7 @@ aura-lens/
 | `aura-lens plan <card_path> --phase <phase1\|phase2\|phase3\|update-luma> [--boots-to-home-menu] [--firmware <ver>] [--cleanup] [--json]` | Prints a deterministic dry-run migration plan |
 | `aura-lens setup-switcher <card_path> <dspico\|m3ds>` | Idempotently installs Lumen, target Pico-Loader, M3 shims (for `m3ds`), Aura Lite + themes, AKMenu-Next, and Pico-Launcher |
 | `aura-lens flash-uf2 <uf2_volume>` | Fetches/verifies `DSpico_Hybrid_B9S-1.3_GCD.uf2`, validates `UF2\n` header, and flashes `RPI-RP2` |
+| `aura-lens push <3ds_ip[:5000]> <file_path> [--keep-cia]` | Streams a framed `AURA` v1 packet (20-byte header + CRC-32) over Wi-Fi directly to Aura on 3DS |
 
 Shared cache & journal paths on macOS match the desktop app (`~/Library/Caches/dev.tau.dsdoctor/downloads` and `~/Library/Application Support/dev.tau.dsdoctor/journals`).
 
