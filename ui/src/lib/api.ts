@@ -16,6 +16,7 @@ import {
   mockShellCatalog,
 } from './mockApi';
 import type {
+  ActiveSaveOwnerRecord,
   AppleDoubleSweepReport,
   ArtCompileReport,
   ArtCompileRequest,
@@ -43,6 +44,7 @@ import type {
   ProfilesInventory,
   ProgressEvent,
   PushReport,
+  QuarantinedSaveEntry,
   Region,
   ResolvedArtifact,
   SaveBackupInventory,
@@ -703,8 +705,20 @@ let mockProfileItems: ProfileInventoryItem[] = [
     playtime_entries: 4,
     nds_save_count: 6,
     ctr_save_count: 2,
+    ctr_3ds_save_count: 1,
+    ctr_3ds_title_ids: ['00040000001B5000'],
   },
 ];
+
+let mockActive3dsOwners: ActiveSaveOwnerRecord[] = [
+  {
+    titleIdHex: '00040000001B5000',
+    ownerUid: 'owner001',
+    sha256Hex: '4f8d2b1c9e70a3126b44d19f22c8103a8b55d601e4a7f90c231b00aa12345678',
+  },
+];
+
+let mockQuarantinedSaves: QuarantinedSaveEntry[] = [];
 
 function buildMockProfilesInventory(cardPath: string): ProfilesInventory {
   return {
@@ -719,6 +733,9 @@ function buildMockProfilesInventory(cardPath: string): ProfilesInventory {
     items: mockProfileItems.map((i) => ({ ...i })),
     ignored_apple_double_count: 0,
     warnings: [],
+    active3dsOwners: mockActive3dsOwners.map((o) => ({ ...o })),
+    pendingSwapJournal: null,
+    quarantinedSaves: mockQuarantinedSaves.map((q) => ({ ...q })),
   };
 }
 
@@ -757,6 +774,8 @@ export async function createProfile(
         playtime_entries: 0,
         nds_save_count: 0,
         ctr_save_count: 0,
+        ctr_3ds_save_count: 0,
+        ctr_3ds_title_ids: [],
       },
     ];
     return buildMockProfilesInventory(cardPath);
@@ -832,5 +851,43 @@ export async function transferProfileDsSave(
     fromUid8,
     toUid8,
     moveFile,
+  });
+}
+
+export async function resolveQuarantinedSave(
+  cardPath: string,
+  quarantineDirName: string,
+  assignedUid: string,
+): Promise<ProfilesInventory> {
+  if (!isTauriRuntime()) {
+    const entry = mockQuarantinedSaves.find((q) => q.dirName === quarantineDirName);
+    if (!entry) {
+      throw new Error(`Quarantined save not found: ${quarantineDirName}`);
+    }
+    mockQuarantinedSaves = mockQuarantinedSaves.filter((q) => q.dirName !== quarantineDirName);
+    mockActive3dsOwners = [
+      ...mockActive3dsOwners.filter((o) => o.titleIdHex !== entry.titleIdHex),
+      {
+        titleIdHex: entry.titleIdHex,
+        ownerUid: assignedUid,
+        sha256Hex: '4f8d2b1c9e70a3126b44d19f22c8103a8b55d601e4a7f90c231b00aa12345678',
+      },
+    ];
+    mockProfileItems = mockProfileItems.map((item) => {
+      if (item.profile.uid8 !== assignedUid) return item;
+      const titles = Array.from(new Set([...item.ctr_3ds_title_ids, entry.titleIdHex])).sort();
+      return {
+        ...item,
+        ctr_3ds_title_ids: titles,
+        ctr_3ds_save_count: titles.length,
+        ctr_save_count: item.ctr_save_count + entry.fileCount,
+      };
+    });
+    return buildMockProfilesInventory(cardPath);
+  }
+  return invoke<ProfilesInventory>('resolve_quarantined_save', {
+    cardPath,
+    quarantineDirName,
+    assignedUid,
   });
 }

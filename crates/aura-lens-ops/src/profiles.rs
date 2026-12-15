@@ -1,10 +1,12 @@
 use crate::executor::VolumeWriteGuard;
 use aura_lens_core::{
-    AURA_DEFAULT_QUICK_RETURN, MAX_PROFILES, PROFILE_QUARANTINE_REL, PROFILES_MANIFEST_REL,
-    PROFILES_ROOT_REL, ProfilesInventory, ProfilesManifest, UserProfile, clamp_user_profile,
+    ACTIVE_SAVE_OWNER_REL, AURA_DEFAULT_QUICK_RETURN, ActiveSaveOwnerRecord, MAX_PROFILES,
+    PROFILE_QUARANTINE_REL, PROFILES_MANIFEST_REL, PROFILES_ROOT_REL, ProfilesInventory,
+    ProfilesManifest, UserProfile, clamp_user_profile, collect_3ds_save_tree,
     default_owner_profile, default_profiles_manifest, generate_uid8, inspect_profiles,
-    parse_profiles_manifest, profile_avatar_preset_color, resolve_effective_ds_sav_rel_path,
-    sanitize_uid8, sha256_hex, validate_kid_lock_pin, validate_rel_path,
+    parse_active_save_owner_manifest, parse_profiles_manifest, parse_quarantine_save_dir_name,
+    profile_avatar_preset_color, resolve_effective_ds_sav_rel_path, sanitize_uid8, sha256_hex,
+    validate_kid_lock_pin, validate_rel_path,
 };
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -445,6 +447,277 @@ pub fn transfer_ds_save_between_profiles(
     })
 }
 
+/// Inspects Aura multi-user profiles (including 3DS live ownership, swap journal, and quarantine).
+pub fn inspect_profiles_inventory(card_path: &Path) -> Result<ProfilesInventory, String> {
+    inspect_profiles(card_path).map_err(|e| e.message)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ActiveSaveOwnerWireEntry<'a> {
+    title_id_hex: &'a str,
+    owner_uid: &'a str,
+    sha256: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ActiveSaveOwnerWireDoc<'a> {
+    schema_version: u32,
+    titles: Vec<ActiveSaveOwnerWireEntry<'a>>,
+}
+
+fn recover_atomic_dir(dst: &Path, part: &Path, bak: &Path) -> Result<(), String> {
+    if part.exists() {
+        fs::remove_dir_all(part)
+            .map_err(|e| format!("Failed cleaning stale staging dir {}: {e}", part.display()))?;
+    }
+    if !dst.exists() && bak.exists() {
+        fs::rename(bak, dst).map_err(|e| {
+            format!(
+                "Failed recovering directory {} from {}: {e}",
+                dst.display(),
+                bak.display()
+            )
+        })?;
+    } else if dst.exists() && bak.exists() {
+        let _ = fs::remove_dir_all(bak);
+    }
+    Ok(())
+}
+
+fn resolve_quarantined_save_with_guard(
+    root: &Path,
+    quarantine_dir_name: &str,
+    assigned_uid: &str,
+    _guard: &VolumeWriteGuard,
+) -> Result<ProfilesInventory, String> {
+    if !root.is_dir() {
+        return Err(format!("SD card folder not found: {}", root.display()));
+    }
+
+    let clean_q_name = quarantine_dir_name.trim();
+    if clean_q_name.is_empty()
+        || !clean_q_name.is_ascii()
+        || clean_q_name.contains('/')
+        || clean_q_name.contains('\\')
+    {
+        return Err(format!(
+            "Invalid quarantined save directory name '{quarantine_dir_name}'."
+        ));
+    }
+    validate_rel_path(clean_q_name).map_err(|e| e.message)?;
+
+    let (title_id_hex, _timestamp) = parse_quarantine_save_dir_name(clean_q_name).ok_or_else(|| {
+        format!(
+            "Quarantined directory '{clean_q_name}' does not match <TITLEID>_<TIMESTAMP>."
+        )
+    })?;
+
+    let trimmed_uid = assigned_uid.trim();
+    if trimmed_uid.is_empty()
+        || !trimmed_uid.is_ascii()
+        || trimmed_uid.len() > 8
+        || !trimmed_uid.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return Err(format!("Invalid pure-ASCII profile UID '{assigned_uid}'."));
+    }
+    let clean_uid = sanitize_uid8(trimmed_uid);
+
+    let manifest = load_or_init_manifest(root)?;
+    if !manifest.profiles.iter().any(|p| p.uid8 == clean_uid) {
+        return Err(format!(
+            "Target profile '{clean_uid}' does not exist in profiles.json."
+        ));
+    }
+
+    let q_dir = root.join(PROFILE_QUARANTINE_REL).join(clean_q_name);
+    let q_meta = fs::symlink_metadata(&q_dir).map_err(|_| {
+        format!("Quarantined 3DS save folder not found: /{PROFILE_QUARANTINE_REL}/{clean_q_name}")
+    })?;
+    if q_meta.file_type().is_symlink() || !q_meta.is_dir() {
+        return Err(format!(
+            "Quarantined path /{PROFILE_QUARANTINE_REL}/{clean_q_name} is not a real directory."
+        ));
+    }
+    if q_dir.join("profile.json").is_file() {
+        return Err(format!(
+            "Refusing to resolve deleted profile archive '{clean_q_name}' as a 3DS save."
+        ));
+    }
+
+    let (files, expected_sha) = collect_3ds_save_tree(&q_dir).map_err(|e| e.message)?;
+    if files.is_empty() {
+        return Err(format!(
+            "Quarantined folder '{clean_q_name}' contains no valid 3DS save files."
+        ));
+    }
+
+    let three_ds_root = root.join(PROFILES_ROOT_REL).join(&clean_uid).join("3ds");
+    fs::create_dir_all(&three_ds_root).map_err(|e| {
+        format!(
+            "Failed creating 3DS profile save root {}: {e}",
+            three_ds_root.display()
+        )
+    })?;
+
+    let dest_rel = format!("{PROFILES_ROOT_REL}/{clean_uid}/3ds/{title_id_hex}");
+    if !dest_rel.is_ascii() {
+        return Err(format!(
+            "Refusing to write non-ASCII 3DS save path: /{dest_rel}"
+        ));
+    }
+    validate_rel_path(&dest_rel).map_err(|e| e.message)?;
+
+    let dest_dir = three_ds_root.join(&title_id_hex);
+    let part_dir = three_ds_root.join(format!("{title_id_hex}.part"));
+    let bak_dir = three_ds_root.join(format!("{title_id_hex}.bak"));
+    recover_atomic_dir(&dest_dir, &part_dir, &bak_dir)?;
+
+    fs::create_dir_all(&part_dir).map_err(|e| {
+        format!(
+            "Failed creating staging directory {}: {e}",
+            part_dir.display()
+        )
+    })?;
+
+    let write_res: Result<(), String> = (|| {
+        for (rel_with_slash, bytes) in &files {
+            let rel_inner = rel_with_slash.trim_start_matches('/');
+            validate_rel_path(rel_inner).map_err(|e| e.message)?;
+            let target_file = part_dir.join(rel_inner);
+            if let Some(parent) = target_file.parent() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "Failed creating save subdirectory {}: {e}",
+                        parent.display()
+                    )
+                })?;
+            }
+            let mut f = File::create(&target_file).map_err(|e| {
+                format!(
+                    "Failed creating destination save file {}: {e}",
+                    target_file.display()
+                )
+            })?;
+            f.write_all(bytes).map_err(|e| {
+                format!(
+                    "Failed writing destination save file {}: {e}",
+                    target_file.display()
+                )
+            })?;
+            f.sync_all().map_err(|e| {
+                format!(
+                    "Failed syncing destination save file {}: {e}",
+                    target_file.display()
+                )
+            })?;
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_dir_all(&part_dir);
+        return Err(err);
+    }
+
+    let (_, staged_sha) = collect_3ds_save_tree(&part_dir).map_err(|e| {
+        let _ = fs::remove_dir_all(&part_dir);
+        e.message
+    })?;
+    if staged_sha != expected_sha {
+        let _ = fs::remove_dir_all(&part_dir);
+        return Err(format!(
+            "SHA-256 verification failed on staged 3DS save tree (expected {expected_sha}, got {staged_sha})."
+        ));
+    }
+
+    let had_existing_dest = dest_dir.exists();
+    if had_existing_dest {
+        if let Err(e) = fs::rename(&dest_dir, &bak_dir) {
+            let _ = fs::remove_dir_all(&part_dir);
+            return Err(format!(
+                "Failed backing up existing 3DS save {} -> {}: {e}",
+                dest_dir.display(),
+                bak_dir.display()
+            ));
+        }
+    }
+
+    if let Err(e) = fs::rename(&part_dir, &dest_dir) {
+        if had_existing_dest {
+            let _ = fs::rename(&bak_dir, &dest_dir);
+        }
+        let _ = fs::remove_dir_all(&part_dir);
+        return Err(format!(
+            "Failed finalizing 3DS save folder {}: {e}",
+            dest_dir.display()
+        ));
+    }
+
+    if had_existing_dest && bak_dir.exists() {
+        let _ = fs::remove_dir_all(&bak_dir);
+    }
+
+    let owner_json_path = root.join(ACTIVE_SAVE_OWNER_REL);
+    recover_atomic_file(&owner_json_path)?;
+    let mut owners = if owner_json_path.is_file() {
+        let raw = fs::read_to_string(&owner_json_path)
+            .map_err(|e| format!("Failed reading {}: {e}", owner_json_path.display()))?;
+        parse_active_save_owner_manifest(&raw).map_err(|e| e.message)?
+    } else {
+        Vec::new()
+    };
+
+    owners.retain(|r| !r.title_id_hex.eq_ignore_ascii_case(&title_id_hex));
+    owners.push(ActiveSaveOwnerRecord {
+        title_id_hex,
+        owner_uid: clean_uid,
+        sha256_hex: expected_sha,
+    });
+    owners.sort_by(|a, b| a.title_id_hex.cmp(&b.title_id_hex));
+
+    let wire_titles: Vec<ActiveSaveOwnerWireEntry<'_>> = owners
+        .iter()
+        .map(|rec| ActiveSaveOwnerWireEntry {
+            title_id_hex: &rec.title_id_hex,
+            owner_uid: &rec.owner_uid,
+            sha256: &rec.sha256_hex,
+        })
+        .collect();
+    let owner_doc = ActiveSaveOwnerWireDoc {
+        schema_version: 1,
+        titles: wire_titles,
+    };
+    let owner_bytes = serde_json::to_vec_pretty(&owner_doc)
+        .map_err(|e| format!("Failed serializing active_save_owner.json: {e}"))?;
+    atomic_write_with_bak(&owner_json_path, &owner_bytes)?;
+
+    fs::remove_dir_all(&q_dir).map_err(|e| {
+        format!(
+            "Assigned save owner and updated active_save_owner.json, but failed removing quarantine dir {}: {e}",
+            q_dir.display()
+        )
+    })?;
+
+    inspect_profiles_inventory(root)
+}
+
+/// Assigns ownership of a quarantined 3DS HOME Menu save snapshot (`/ _aura/profiles/.quarantine/<TITLEID>_<TIMESTAMP>/`)
+/// to a target profile, copying the non-`._*` save tree into `/_aura/p/<uid8>/3ds/<TITLEID_HEX>/`,
+/// updating `active_save_owner.json` atomically, and removing the quarantine directory.
+pub fn resolve_quarantined_save(
+    root: &Path,
+    quarantine_dir_name: &str,
+    assigned_uid: &str,
+) -> Result<ProfilesInventory, String> {
+    if !root.is_dir() {
+        return Err(format!("SD card folder not found: {}", root.display()));
+    }
+    let guard = VolumeWriteGuard::acquire(root)?;
+    resolve_quarantined_save_with_guard(root, quarantine_dir_name, assigned_uid, &guard)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -592,5 +865,77 @@ mod tests {
             false,
         );
         assert!(non_ascii_owner_dst.is_err());
+    }
+
+    #[test]
+    fn resolve_quarantined_save_round_trip_copies_hashes_updates_owner_and_cleans_quarantine() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+
+        let inv = create_profile(root, "Alice", 3, "ABXY", "sakura", "prism-rays").unwrap();
+        let alice_uid = inv
+            .items
+            .iter()
+            .find(|i| !i.profile.is_owner)
+            .unwrap()
+            .profile
+            .uid8
+            .clone();
+
+        let q_name = "00040000001B5000_1734281820";
+        let q_dir = root.join(PROFILE_QUARANTINE_REL).join(q_name);
+        fs::create_dir_all(q_dir.join("ext")).unwrap();
+        fs::create_dir_all(q_dir.join(".Spotlight-V100")).unwrap();
+        fs::write(q_dir.join("main"), b"3DS_MAIN_SAVE").unwrap();
+        fs::write(q_dir.join("ext/slot1.dat"), b"SLOT1").unwrap();
+        // AppleDouble & Spotlight files inside quarantine must NOT be copied or hashed
+        fs::write(q_dir.join("._main"), b"APPLEDOUBLE").unwrap();
+        fs::write(q_dir.join(".Spotlight-V100/idx"), b"SPOTLIGHT").unwrap();
+
+        let pre = inspect_profiles_inventory(root).unwrap();
+        assert_eq!(pre.quarantined_saves.len(), 1);
+        assert_eq!(pre.quarantined_saves[0].file_count, 2);
+
+        // Path traversal and invalid UIDs must be rejected
+        assert!(resolve_quarantined_save(root, "../evil", &alice_uid).is_err());
+        assert!(resolve_quarantined_save(root, q_name, "nonexist").is_err());
+        assert!(resolve_quarantined_save(root, q_name, "ééé").is_err());
+
+        let post = resolve_quarantined_save(root, q_name, &alice_uid).unwrap();
+        assert!(post.quarantined_saves.is_empty());
+        assert!(!q_dir.exists());
+
+        let dest_title_dir = root
+            .join(PROFILES_ROOT_REL)
+            .join(&alice_uid)
+            .join("3ds/00040000001B5000");
+        assert!(dest_title_dir.join("main").is_file());
+        assert!(dest_title_dir.join("ext/slot1.dat").is_file());
+        assert!(!dest_title_dir.join("._main").exists());
+        assert!(!dest_title_dir.join(".Spotlight-V100").exists());
+
+        assert_eq!(post.active_3ds_owners.len(), 1);
+        let owner_rec = &post.active_3ds_owners[0];
+        assert_eq!(owner_rec.title_id_hex, "00040000001B5000");
+        assert_eq!(owner_rec.owner_uid, alice_uid);
+        assert_eq!(owner_rec.sha256_hex.len(), 64);
+
+        let (_, expected_sha) = collect_3ds_save_tree(&dest_title_dir).unwrap();
+        assert_eq!(owner_rec.sha256_hex, expected_sha);
+
+        let owner_raw = fs::read_to_string(root.join(ACTIVE_SAVE_OWNER_REL)).unwrap();
+        assert!(owner_raw.contains("\"titles\""));
+        assert!(owner_raw.contains("\"sha256\""));
+
+        let alice_item = post
+            .items
+            .iter()
+            .find(|i| i.profile.uid8 == alice_uid)
+            .unwrap();
+        assert_eq!(alice_item.ctr_3ds_save_count, 1);
+        assert_eq!(
+            alice_item.ctr_3ds_title_ids,
+            vec!["00040000001B5000".to_string()]
+        );
     }
 }

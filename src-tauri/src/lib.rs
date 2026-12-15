@@ -35,6 +35,7 @@ use aura_lens_ops::memories::{
 use aura_lens_ops::playcard::{PlayCardExportReport, export_library_play_card_png};
 use aura_lens_ops::profiles::{
     SaveTransferReport, create_profile as ops_create_profile, delete_profile as ops_delete_profile,
+    resolve_quarantined_save as ops_resolve_quarantined_save,
     transfer_ds_save_between_profiles as ops_transfer_ds_save_between_profiles,
     update_profile as ops_update_profile,
 };
@@ -769,6 +770,22 @@ async fn transfer_profile_ds_save(
 }
 
 #[tauri::command]
+async fn resolve_quarantined_save(
+    card_path: String,
+    quarantine_dir_name: String,
+    assigned_uid: String,
+) -> Result<ProfilesInventory, String> {
+    let task = tauri::async_runtime::spawn_blocking(move || {
+        ops_resolve_quarantined_save(Path::new(&card_path), &quarantine_dir_name, &assigned_uid)
+    });
+    match tokio::time::timeout(Duration::from_secs(20), task).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Err(format!("Quarantined save resolve task panicked: {e}")),
+        Err(_) => Err("Timed out assigning quarantined 3DS save owner.".into()),
+    }
+}
+
+#[tauri::command]
 async fn reveal_in_finder(path: String) -> Result<(), String> {
     let task = tauri::async_runtime::spawn_blocking(move || os_reveal_in_finder(&path));
     match tokio::time::timeout(Duration::from_secs(5), task).await {
@@ -828,6 +845,7 @@ pub fn run() {
             update_profile,
             delete_profile,
             transfer_profile_ds_save,
+            resolve_quarantined_save,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Aura Lens");

@@ -2,6 +2,7 @@ use crate::error::{CoreError, ErrorCode};
 use crate::schema::RgbColorDoc;
 use crate::verify::validate_rel_path;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
@@ -81,11 +82,50 @@ impl Default for ProfilesManifest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveSaveOwnerRecord {
+    #[serde(alias = "title_id_hex", alias = "titleId", alias = "title_id")]
+    pub title_id_hex: String,
+    #[serde(alias = "owner_uid", alias = "uid8", alias = "uid")]
+    pub owner_uid: String,
+    #[serde(default, alias = "sha256_hex", alias = "sha256")]
+    pub sha256_hex: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingSwapJournal {
+    #[serde(default)]
+    pub state: String,
+    #[serde(alias = "title_id_hex", alias = "titleId", alias = "title_id")]
+    pub title_id_hex: String,
+    #[serde(default, alias = "from_uid", alias = "fromUid8", alias = "from_uid8")]
+    pub from_uid: String,
+    #[serde(default, alias = "to_uid", alias = "toUid8", alias = "to_uid8")]
+    pub to_uid: String,
+    #[serde(default, alias = "file_count")]
+    pub file_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuarantinedSaveEntry {
+    pub dir_name: String,
+    pub rel_path: String,
+    pub title_id_hex: String,
+    pub timestamp: String,
+    pub file_count: usize,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileInventoryItem {
     pub profile: UserProfile,
     pub playtime_entries: usize,
     pub nds_save_count: usize,
     pub ctr_save_count: usize,
+    pub ctr_3ds_save_count: usize,
+    pub ctr_3ds_title_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +136,12 @@ pub struct ProfilesInventory {
     pub items: Vec<ProfileInventoryItem>,
     pub ignored_apple_double_count: usize,
     pub warnings: Vec<String>,
+    #[serde(rename = "active3dsOwners")]
+    pub active_3ds_owners: Vec<ActiveSaveOwnerRecord>,
+    #[serde(rename = "pendingSwapJournal")]
+    pub pending_swap_journal: Option<PendingSwapJournal>,
+    #[serde(rename = "quarantinedSaves")]
+    pub quarantined_saves: Vec<QuarantinedSaveEntry>,
 }
 
 pub fn profile_avatar_preset_color(avatar_id: u8) -> RgbColorDoc {
@@ -425,6 +471,252 @@ fn is_temp_atomic_name(name: &str) -> bool {
     name.ends_with(".part") || name.ends_with(".bak")
 }
 
+fn is_valid_title_id_hex(raw: &str) -> bool {
+    !raw.is_empty()
+        && (raw.len() == 16 || raw.len() == 8)
+        && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Parses `<TITLEID>_<TIMESTAMP>` from a `.quarantine/` subdirectory name.
+pub fn parse_quarantine_save_dir_name(dir_name: &str) -> Option<(String, String)> {
+    if !dir_name.is_ascii() || dir_name.contains('/') || dir_name.contains('\\') {
+        return None;
+    }
+    let (title_part, ts_part) = dir_name.split_once('_')?;
+    if !is_valid_title_id_hex(title_part) || ts_part.is_empty() {
+        return None;
+    }
+    Some((title_part.to_ascii_uppercase(), ts_part.to_string()))
+}
+
+fn normalize_active_owner_record(mut rec: ActiveSaveOwnerRecord) -> ActiveSaveOwnerRecord {
+    rec.title_id_hex = rec.title_id_hex.trim().to_ascii_uppercase();
+    rec.owner_uid = sanitize_uid8(rec.owner_uid.trim());
+    rec.sha256_hex = rec.sha256_hex.trim().to_ascii_lowercase();
+    rec
+}
+
+/// Parses `/_aura/profiles/active_save_owner.json` supporting array, `{ "owners": [...] }`,
+/// `{ "records": [...] }`, `{ "entries": [...] }`, or `{ "<TITLEID>": ... }` layouts.
+pub fn parse_active_save_owner_manifest(json: &str) -> Result<Vec<ActiveSaveOwnerRecord>, CoreError> {
+    let val: serde_json::Value = serde_json::from_str(json).map_err(|e| {
+        CoreError::new(
+            ErrorCode::Serialization,
+            format!("Invalid active_save_owner.json format: {e}"),
+        )
+    })?;
+
+    let mut records = Vec::new();
+    match val {
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                let rec: ActiveSaveOwnerRecord = serde_json::from_value(item).map_err(|e| {
+                    CoreError::new(
+                        ErrorCode::Serialization,
+                        format!("Invalid active_save_owner.json entry: {e}"),
+                    )
+                })?;
+                if !rec.title_id_hex.trim().is_empty() {
+                    records.push(normalize_active_owner_record(rec));
+                }
+            }
+        }
+        serde_json::Value::Object(map) => {
+            if let Some(arr) = map
+                .get("titles")
+                .or_else(|| map.get("owners"))
+                .or_else(|| map.get("records"))
+                .or_else(|| map.get("entries"))
+                .and_then(|v| v.as_array())
+            {
+                for item in arr {
+                    let rec: ActiveSaveOwnerRecord =
+                        serde_json::from_value(item.clone()).map_err(|e| {
+                            CoreError::new(
+                                ErrorCode::Serialization,
+                                format!("Invalid active_save_owner.json entry: {e}"),
+                            )
+                        })?;
+                    if !rec.title_id_hex.trim().is_empty() {
+                        records.push(normalize_active_owner_record(rec));
+                    }
+                }
+            } else if map.contains_key("titleIdHex")
+                || map.contains_key("title_id_hex")
+                || map.contains_key("titleId")
+            {
+                let rec: ActiveSaveOwnerRecord =
+                    serde_json::from_value(serde_json::Value::Object(map)).map_err(|e| {
+                        CoreError::new(
+                            ErrorCode::Serialization,
+                            format!("Invalid active_save_owner.json record: {e}"),
+                        )
+                    })?;
+                if !rec.title_id_hex.trim().is_empty() {
+                    records.push(normalize_active_owner_record(rec));
+                }
+            } else {
+                for (key, item) in map {
+                    if matches!(key.as_str(), "schemaVersion" | "schema_version" | "version") {
+                        continue;
+                    }
+                    if let Some(uid_str) = item.as_str() {
+                        records.push(normalize_active_owner_record(ActiveSaveOwnerRecord {
+                            title_id_hex: key,
+                            owner_uid: uid_str.to_string(),
+                            sha256_hex: String::new(),
+                        }));
+                    } else if let Some(obj) = item.as_object() {
+                        let owner_uid = obj
+                            .get("ownerUid")
+                            .or_else(|| obj.get("owner_uid"))
+                            .or_else(|| obj.get("uid8"))
+                            .or_else(|| obj.get("uid"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        let sha256_hex = obj
+                            .get("sha256Hex")
+                            .or_else(|| obj.get("sha256_hex"))
+                            .or_else(|| obj.get("sha256"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        records.push(normalize_active_owner_record(ActiveSaveOwnerRecord {
+                            title_id_hex: key,
+                            owner_uid,
+                            sha256_hex,
+                        }));
+                    }
+                }
+            }
+        }
+        _ => {
+            return Err(CoreError::new(
+                ErrorCode::Serialization,
+                "active_save_owner.json must be a JSON object or array.",
+            ));
+        }
+    }
+
+    records.sort_by(|a, b| a.title_id_hex.cmp(&b.title_id_hex));
+    Ok(records)
+}
+
+/// Parses `/_aura/profiles/.swap_journal.json`.
+pub fn parse_pending_swap_journal(json: &str) -> Result<PendingSwapJournal, CoreError> {
+    let mut journal: PendingSwapJournal = serde_json::from_str(json).map_err(|e| {
+        CoreError::new(
+            ErrorCode::Serialization,
+            format!("Invalid .swap_journal.json format: {e}"),
+        )
+    })?;
+    journal.state = journal.state.trim().to_string();
+    journal.title_id_hex = journal.title_id_hex.trim().to_ascii_uppercase();
+    if !journal.from_uid.trim().is_empty() {
+        journal.from_uid = sanitize_uid8(journal.from_uid.trim());
+    }
+    if !journal.to_uid.trim().is_empty() {
+        journal.to_uid = sanitize_uid8(journal.to_uid.trim());
+    }
+    Ok(journal)
+}
+
+/// Computes `aura-core`-compatible deterministic SHA-256 over sorted
+/// `(relPath_with_leading_slash + '\0' + uint64_le_size + bytes)`.
+pub fn compute_3ds_save_tree_sha256(entries: &[(String, Vec<u8>)]) -> Result<String, CoreError> {
+    let mut normalized: Vec<(String, &[u8])> = Vec::with_capacity(entries.len());
+    for (raw_rel, bytes) in entries {
+        let trimmed = raw_rel.trim().replace('\\', "/");
+        let clean = trimmed.trim_start_matches('/');
+        validate_rel_path(clean)?;
+        normalized.push((format!("/{clean}"), bytes.as_slice()));
+    }
+    normalized.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut hasher = Sha256::new();
+    for (rel_with_slash, bytes) in normalized {
+        hasher.update(rel_with_slash.as_bytes());
+        hasher.update([0u8]);
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+fn collect_3ds_save_tree_recursive(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<(String, Vec<u8>)>,
+) -> Result<(), CoreError> {
+    if depth > 12 {
+        return Err(CoreError::new(
+            ErrorCode::InvalidPathReference,
+            format!("Save tree exceeds maximum depth (12) at {}", dir.display()),
+        ));
+    }
+    let entries = fs::read_dir(dir).map_err(|e| {
+        CoreError::new(
+            ErrorCode::Io,
+            format!("Failed reading save directory {}: {e}", dir.display()),
+        )
+    })?;
+    for ent in entries.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if is_ignored_fs_entry(&name) || is_temp_atomic_name(&name) {
+            continue;
+        }
+        let path = ent.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_3ds_save_tree_recursive(root, &path, depth + 1, out)?;
+        } else if meta.is_file() {
+            let rel_path = path.strip_prefix(root).map_err(|e| {
+                CoreError::new(
+                    ErrorCode::InvalidPathReference,
+                    format!("Failed computing relative save path for {}: {e}", path.display()),
+                )
+            })?;
+            let rel_str = rel_path.to_string_lossy().replace('\\', "/");
+            validate_rel_path(&rel_str)?;
+            let bytes = fs::read(&path).map_err(|e| {
+                CoreError::new(
+                    ErrorCode::Io,
+                    format!("Failed reading save file {}: {e}", path.display()),
+                )
+            })?;
+            out.push((format!("/{rel_str}"), bytes));
+        }
+    }
+    Ok(())
+}
+
+/// Collects all non-ignored save files under `dir` as sorted `(relPath_with_leading_slash, bytes)`
+/// and computes their deterministic SHA-256 fingerprint.
+pub fn collect_3ds_save_tree(dir: &Path) -> Result<(Vec<(String, Vec<u8>)>, String), CoreError> {
+    if !dir.is_dir() {
+        return Err(CoreError::new(
+            ErrorCode::NotFound,
+            format!("Save directory not found: {}", dir.display()),
+        ));
+    }
+    let mut files = Vec::new();
+    collect_3ds_save_tree_recursive(dir, dir, 0, &mut files)?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let digest = compute_3ds_save_tree_sha256(&files)?;
+    Ok((files, digest))
+}
+
 fn count_apple_double_in_dir(dir: &Path, depth: usize, ignored_apple_double: &mut usize) {
     if depth > 6 || !dir.is_dir() {
         return;
@@ -583,6 +875,109 @@ fn count_root_savs(card_path: &Path, ignored_apple_double: &mut usize) -> usize 
     count
 }
 
+fn count_clean_files_and_bytes(dir: &Path, depth: usize, max_depth: usize) -> (usize, u64) {
+    if depth > max_depth || !dir.is_dir() {
+        return (0, 0);
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    let mut count = 0usize;
+    let mut total_bytes = 0u64;
+    for ent in entries.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if is_ignored_fs_entry(&name) || is_temp_atomic_name(&name) {
+            continue;
+        }
+        let path = ent.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            let (c, b) = count_clean_files_and_bytes(&path, depth + 1, max_depth);
+            count += c;
+            total_bytes = total_bytes.saturating_add(b);
+        } else if meta.is_file() {
+            count += 1;
+            total_bytes = total_bytes.saturating_add(meta.len());
+        }
+    }
+    (count, total_bytes)
+}
+
+fn scan_profile_3ds_titles(three_ds_dir: &Path) -> Vec<String> {
+    if !three_ds_dir.is_dir() {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(three_ds_dir) else {
+        return Vec::new();
+    };
+    let mut titles = BTreeSet::new();
+    for ent in entries.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if is_ignored_fs_entry(&name) || is_temp_atomic_name(&name) || !name.is_ascii() {
+            continue;
+        }
+        let path = ent.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let (file_count, _) = count_clean_files_and_bytes(&path, 0, 8);
+        if file_count > 0 {
+            titles.insert(name.to_ascii_uppercase());
+        }
+    }
+    titles.into_iter().collect()
+}
+
+fn scan_quarantined_saves(card_path: &Path) -> Vec<QuarantinedSaveEntry> {
+    let quarantine_root = card_path.join(PROFILE_QUARANTINE_REL);
+    if !quarantine_root.is_dir() {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(&quarantine_root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for ent in entries.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if is_ignored_fs_entry(&name) || is_temp_atomic_name(&name) {
+            continue;
+        }
+        let path = ent.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        // Skip deleted profile directories (which contain profile.json).
+        if path.join("profile.json").is_file() {
+            continue;
+        }
+        let Some((title_id_hex, timestamp)) = parse_quarantine_save_dir_name(&name) else {
+            continue;
+        };
+        let (file_count, total_bytes) = count_clean_files_and_bytes(&path, 0, 12);
+        out.push(QuarantinedSaveEntry {
+            rel_path: format!("{PROFILE_QUARANTINE_REL}/{name}"),
+            dir_name: name,
+            title_id_hex,
+            timestamp,
+            file_count,
+            total_bytes,
+        });
+    }
+    out.sort_by(|a, b| a.dir_name.cmp(&b.dir_name));
+    out
+}
+
 /// Inspects Aura multi-user profiles on an SD card, filtering out all `._*` AppleDouble
 /// and `.Spotlight-V100` entries everywhere.
 pub fn inspect_profiles(card_path: &Path) -> Result<ProfilesInventory, CoreError> {
@@ -673,16 +1068,92 @@ pub fn inspect_profiles(card_path: &Path) -> Result<ProfilesInventory, CoreError
             nds_save_count += owner_rom_sav_count;
         }
 
+        let three_ds_dir = p_dir.join("3ds");
         let ctr_save_count =
-            count_files_matching(&p_dir.join("3ds"), 0, 4, false, &mut ignored_apple_double_count);
+            count_files_matching(&three_ds_dir, 0, 4, false, &mut ignored_apple_double_count);
+        let ctr_3ds_title_ids = scan_profile_3ds_titles(&three_ds_dir);
+        let ctr_3ds_save_count = ctr_3ds_title_ids.len();
 
         items.push(ProfileInventoryItem {
             profile: profile.clone(),
             playtime_entries: playtime_keys.len(),
             nds_save_count,
             ctr_save_count,
+            ctr_3ds_save_count,
+            ctr_3ds_title_ids,
         });
     }
+
+    // Parse active 3DS live save owners (/_aura/profiles/active_save_owner.json)
+    let active_owner_path = card_path.join(ACTIVE_SAVE_OWNER_REL);
+    let active_owner_bak = card_path.join(format!("{ACTIVE_SAVE_OWNER_REL}.bak"));
+    let active_3ds_owners = if active_owner_path.is_file() {
+        match fs::read_to_string(&active_owner_path) {
+            Ok(raw) => match parse_active_save_owner_manifest(&raw) {
+                Ok(owners) => owners,
+                Err(e) => {
+                    warnings.push(format!("Failed parsing {ACTIVE_SAVE_OWNER_REL}: {}", e.message));
+                    Vec::new()
+                }
+            },
+            Err(e) => {
+                warnings.push(format!("Failed reading {ACTIVE_SAVE_OWNER_REL}: {e}"));
+                Vec::new()
+            }
+        }
+    } else if active_owner_bak.is_file() {
+        warnings.push(
+            "active_save_owner.json was missing while active_save_owner.json.bak exists; next write will recover it."
+                .into(),
+        );
+        match fs::read_to_string(&active_owner_bak) {
+            Ok(raw) => parse_active_save_owner_manifest(&raw).unwrap_or_else(|e| {
+                warnings.push(format!(
+                    "Failed parsing {ACTIVE_SAVE_OWNER_REL}.bak: {}",
+                    e.message
+                ));
+                Vec::new()
+            }),
+            Err(e) => {
+                warnings.push(format!("Failed reading {ACTIVE_SAVE_OWNER_REL}.bak: {e}"));
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    // Parse pending 3DS swap journal (/_aura/profiles/.swap_journal.json)
+    let swap_journal_path = card_path.join(PROFILE_SWAP_JOURNAL_REL);
+    let pending_swap_journal = if swap_journal_path.is_file() {
+        match fs::read_to_string(&swap_journal_path) {
+            Ok(raw) => match parse_pending_swap_journal(&raw) {
+                Ok(journal) => {
+                    warnings.push(format!(
+                        "Pending 3DS save swap journal detected for title {} (state: {}, {} -> {}).",
+                        journal.title_id_hex, journal.state, journal.from_uid, journal.to_uid
+                    ));
+                    Some(journal)
+                }
+                Err(e) => {
+                    warnings.push(format!(
+                        "Found unreadable {PROFILE_SWAP_JOURNAL_REL}: {}",
+                        e.message
+                    ));
+                    None
+                }
+            },
+            Err(e) => {
+                warnings.push(format!("Failed reading {PROFILE_SWAP_JOURNAL_REL}: {e}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // Scan quarantined 3DS HOME Menu save snapshots (/_aura/profiles/.quarantine/<TITLEID>_<TIMESTAMP>/)
+    let quarantined_saves = scan_quarantined_saves(card_path);
 
     if ignored_apple_double_count > 0 {
         warnings.push(format!(
@@ -697,6 +1168,9 @@ pub fn inspect_profiles(card_path: &Path) -> Result<ProfilesInventory, CoreError
         items,
         ignored_apple_double_count,
         warnings,
+        active_3ds_owners,
+        pending_swap_journal,
+        quarantined_saves,
     })
 }
 
@@ -891,5 +1365,176 @@ mod tests {
         assert_eq!(alice_item.playtime_entries, 1);
         assert_eq!(alice_item.nds_save_count, 1);
         assert_eq!(alice_item.ctr_save_count, 1);
+        assert_eq!(alice_item.ctr_3ds_save_count, 1);
+        assert_eq!(alice_item.ctr_3ds_title_ids, vec!["000EC300".to_string()]);
+    }
+
+    #[test]
+    fn parses_active_save_owner_and_swap_journal_variants() {
+        let aura_core_obj = r#"{
+            "schemaVersion": 1,
+            "titles": [
+                { "titleIdHex": "000400000011c400", "ownerUid": "owner001", "sha256": "ABCD" }
+            ]
+        }"#;
+        let parsed_core = parse_active_save_owner_manifest(aura_core_obj).unwrap();
+        assert_eq!(parsed_core.len(), 1);
+        assert_eq!(parsed_core[0].title_id_hex, "000400000011C400");
+        assert_eq!(parsed_core[0].owner_uid, "owner001");
+        assert_eq!(parsed_core[0].sha256_hex, "abcd");
+
+        let owners_obj = r#"{
+            "schemaVersion": 1,
+            "owners": [
+                { "titleIdHex": "00040000001b5000", "ownerUid": "alice002", "sha256Hex": "AABBCC" }
+            ]
+        }"#;
+        let parsed_obj = parse_active_save_owner_manifest(owners_obj).unwrap();
+        assert_eq!(parsed_obj.len(), 1);
+        assert_eq!(parsed_obj[0].title_id_hex, "00040000001B5000");
+        assert_eq!(parsed_obj[0].owner_uid, "alice002");
+        assert_eq!(parsed_obj[0].sha256_hex, "aabbcc");
+
+        let owners_arr = r#"[
+            { "title_id_hex": "0004000000164800", "owner_uid": "owner001", "sha256_hex": "112233" }
+        ]"#;
+        let parsed_arr = parse_active_save_owner_manifest(owners_arr).unwrap();
+        assert_eq!(parsed_arr.len(), 1);
+        assert_eq!(parsed_arr[0].title_id_hex, "0004000000164800");
+        assert_eq!(parsed_arr[0].owner_uid, "owner001");
+        assert_eq!(parsed_arr[0].sha256_hex, "112233");
+
+        let journal_json = r#"{
+            "state": "swapping",
+            "titleIdHex": "00040000001b5000",
+            "fromUid": "owner001",
+            "toUid": "alice002",
+            "fileCount": 3
+        }"#;
+        let journal = parse_pending_swap_journal(journal_json).unwrap();
+        assert_eq!(journal.state, "swapping");
+        assert_eq!(journal.title_id_hex, "00040000001B5000");
+        assert_eq!(journal.from_uid, "owner001");
+        assert_eq!(journal.to_uid, "alice002");
+        assert_eq!(journal.file_count, 3);
+    }
+
+    #[test]
+    fn scans_quarantine_and_3ds_phase3_fields_ignoring_apple_double_and_spotlight() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+
+        fs::create_dir_all(root.join("_aura/profiles/.quarantine/00040000001B5000_1734280000/subdir"))
+            .unwrap();
+        fs::create_dir_all(
+            root.join("_aura/profiles/.quarantine/00040000001B5000_1734280000/.Spotlight-V100"),
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("_aura/profiles/.quarantine/._bad")).unwrap();
+        fs::create_dir_all(root.join("_aura/profiles/.quarantine/.Spotlight-V100")).unwrap();
+        // Deleted profile folder in .quarantine (has profile.json) must NOT show up as a 3DS save
+        fs::create_dir_all(root.join("_aura/profiles/.quarantine/deadbeef_1734270000")).unwrap();
+        fs::write(
+            root.join("_aura/profiles/.quarantine/deadbeef_1734270000/profile.json"),
+            "{}",
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("_aura/profiles/.quarantine/00040000001B5000_1734280000/main"),
+            b"SAVE_MAIN",
+        )
+        .unwrap();
+        fs::write(
+            root.join("_aura/profiles/.quarantine/00040000001B5000_1734280000/subdir/ext.bin"),
+            b"EXT",
+        )
+        .unwrap();
+        // Clutter that MUST be ignored in quarantine counts
+        fs::write(
+            root.join("_aura/profiles/.quarantine/00040000001B5000_1734280000/._main"),
+            b"APPLEDOUBLE",
+        )
+        .unwrap();
+        fs::write(
+            root.join("_aura/profiles/.quarantine/00040000001B5000_1734280000/.Spotlight-V100/idx"),
+            b"SPOTLIGHT",
+        )
+        .unwrap();
+
+        fs::write(
+            root.join(ACTIVE_SAVE_OWNER_REL),
+            r#"{
+                "schemaVersion": 1,
+                "owners": [
+                    { "titleIdHex": "00040000001B5000", "ownerUid": "owner001", "sha256Hex": "deadbeef" }
+                ]
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join(PROFILE_SWAP_JOURNAL_REL),
+            r#"{
+                "state": "pending_commit",
+                "titleIdHex": "00040000001B5000",
+                "fromUid": "owner001",
+                "toUid": "alice002",
+                "fileCount": 2
+            }"#,
+        )
+        .unwrap();
+
+        let inv = inspect_profiles(root).unwrap();
+        assert_eq!(inv.active_3ds_owners.len(), 1);
+        assert_eq!(inv.active_3ds_owners[0].title_id_hex, "00040000001B5000");
+        assert_eq!(inv.active_3ds_owners[0].owner_uid, "owner001");
+
+        let j = inv.pending_swap_journal.as_ref().unwrap();
+        assert_eq!(j.state, "pending_commit");
+        assert_eq!(j.file_count, 2);
+
+        assert_eq!(inv.quarantined_saves.len(), 1);
+        let q = &inv.quarantined_saves[0];
+        assert_eq!(q.dir_name, "00040000001B5000_1734280000");
+        assert_eq!(
+            q.rel_path,
+            "_aura/profiles/.quarantine/00040000001B5000_1734280000"
+        );
+        assert_eq!(q.title_id_hex, "00040000001B5000");
+        assert_eq!(q.timestamp, "1734280000");
+        assert_eq!(q.file_count, 2);
+        assert_eq!(q.total_bytes, 12); // "SAVE_MAIN" (9) + "EXT" (3)
+    }
+
+    #[test]
+    fn compute_3ds_save_tree_sha256_is_deterministic_and_sorted() {
+        let a = vec![
+            ("/b.bin".to_string(), vec![1u8, 2u8]),
+            ("/a/main".to_string(), vec![3u8, 4u8, 5u8]),
+        ];
+        let b = vec![
+            ("/a/main".to_string(), vec![3u8, 4u8, 5u8]),
+            ("/b.bin".to_string(), vec![1u8, 2u8]),
+        ];
+        let h1 = compute_3ds_save_tree_sha256(&a).unwrap();
+        let h2 = compute_3ds_save_tree_sha256(&b).unwrap();
+        assert_eq!(h1, h2);
+        assert_eq!(h1.len(), 64);
+
+        let mut expected = Sha256::new();
+        expected.update(b"/a/main");
+        expected.update([0u8]);
+        expected.update(3u64.to_le_bytes());
+        expected.update([3u8, 4u8, 5u8]);
+        expected.update(b"/b.bin");
+        expected.update([0u8]);
+        expected.update(2u64.to_le_bytes());
+        expected.update([1u8, 2u8]);
+        let expected_hex: String = expected
+            .finalize()
+            .iter()
+            .map(|x| format!("{x:02x}"))
+            .collect();
+        assert_eq!(h1, expected_hex);
     }
 }

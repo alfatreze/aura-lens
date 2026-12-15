@@ -8,6 +8,7 @@
     createProfile,
     deleteProfile,
     inspectProfiles,
+    resolveQuarantinedSave,
     transferProfileDsSave,
     updateProfile,
   } from '../api';
@@ -92,6 +93,10 @@
   let txMoveFile = $state(false);
   let transferReport = $state<SaveTransferReport | null>(null);
 
+  // Quarantined 3DS HOME Menu save assignment map (dirName -> uid8)
+  let quarantineAssignMap = $state<Record<string, string>>({});
+  let resolvingDirName = $state<string | null>(null);
+
   let lastCardPath = '';
   $effect(() => {
     const path = cardPath;
@@ -115,12 +120,35 @@
     return (current + ch).toUpperCase();
   }
 
+  function syncQuarantineAssignDefaults(inv: ProfilesInventory) {
+    const defaultUid =
+      inv.manifest.activeUid || inv.items[0]?.profile.uid8 || 'owner001';
+    const next: Record<string, string> = {};
+    for (const q of inv.quarantinedSaves) {
+      const existing = quarantineAssignMap[q.dirName];
+      const valid = existing && inv.items.some((i) => i.profile.uid8 === existing);
+      next[q.dirName] = valid ? existing : defaultUid;
+    }
+    quarantineAssignMap = next;
+  }
+
+  function profileLabelForUid(uid: string): string {
+    const found = inventory?.items.find((i) => i.profile.uid8 === uid);
+    return found ? `${found.profile.displayName} (${found.profile.uid8})` : uid;
+  }
+
+  function shortHash(hex: string): string {
+    if (!hex) return '—';
+    return hex.length > 16 ? `${hex.slice(0, 12)}…${hex.slice(-4)}` : hex;
+  }
+
   async function reloadProfiles() {
     loading = true;
     errorMsg = null;
     try {
       const inv = await inspectProfiles(cardPath);
       inventory = inv;
+      syncQuarantineAssignDefaults(inv);
       if (inv.items.length >= 2) {
         if (!inv.items.some((i) => i.profile.uid8 === txFromUid8)) {
           txFromUid8 = inv.items[0].profile.uid8;
@@ -282,6 +310,34 @@
     }
   }
 
+  async function handleAssignQuarantinedSave(dirName: string) {
+    if (!inventory) return;
+    const assignedUid =
+      quarantineAssignMap[dirName] ||
+      inventory.manifest.activeUid ||
+      inventory.items[0]?.profile.uid8;
+    if (!assignedUid) {
+      errorMsg = 'Select a target profile to assign ownership.';
+      return;
+    }
+    busy = true;
+    resolvingDirName = dirName;
+    errorMsg = null;
+    successMsg = null;
+    try {
+      const updated = await resolveQuarantinedSave(cardPath, dirName, assignedUid);
+      inventory = updated;
+      syncQuarantineAssignDefaults(updated);
+      successMsg = `Assigned quarantined 3DS save (${dirName}) to ${profileLabelForUid(assignedUid)} and updated active_save_owner.json.`;
+      onChanged?.();
+    } catch (e) {
+      errorMsg = e instanceof Error ? e.message : String(e);
+    } finally {
+      resolvingDirName = null;
+      busy = false;
+    }
+  }
+
   const profileCount = $derived(inventory?.items.length ?? 0);
   const canCreateMore = $derived(profileCount < 8);
   const deleteTargetItem = $derived(
@@ -349,6 +405,24 @@
     </div>
   {/if}
 
+  {#if inventory?.pendingSwapJournal}
+    {@const j = inventory.pendingSwapJournal}
+    <div class="notice warn swap-recovery-banner">
+      <div class="notice-row">
+        <span class="notice-icon"><Icon name="warning" size={16} /></span>
+        <div>
+          <strong>Pending 3DS Swap Recovery</strong>
+          <div style="font-size: 12.5px; margin-top: 2px;">
+            An interrupted 3DS save swap journal (<span class="mono">/_aura/profiles/.swap_journal.json</span>) is present:
+            Title <span class="mono">{j.titleIdHex}</span> · State <span class="mono">{j.state || 'unknown'}</span> ·
+            <span class="mono">{j.fromUid || '?'}</span> → <span class="mono">{j.toUid || '?'}</span>
+            ({j.fileCount} file{j.fileCount === 1 ? '' : 's'}).
+          </div>
+        </div>
+      </div>
+    </div>
+  {/if}
+
   {#if inventory?.warnings.length}
     {#each inventory.warnings as warn}
       <div class="notice warn">
@@ -366,6 +440,64 @@
       <span>Scanning /_aura/profiles and per-profile save folders…</span>
     </div>
   {:else if inventory}
+    {#if inventory.quarantinedSaves.length > 0}
+      <section class="card quarantine-card">
+        <div class="section-head">
+          <div>
+            <h3>Quarantined HOME Menu Saves</h3>
+            <p class="muted" style="margin: 2px 0 0; font-size: 12.5px;">
+              Unclaimed or recovered 3DS save snapshots found in <span class="mono">/_aura/profiles/.quarantine/</span>. Assign an owner to copy the save tree into <span class="mono">/_aura/p/&lt;uid8&gt;/3ds/&lt;TITLEID&gt;/</span> and update <span class="mono">active_save_owner.json</span>.
+            </p>
+          </div>
+          <Badge tone="warn">{inventory.quarantinedSaves.length} pending</Badge>
+        </div>
+
+        <div class="quarantine-list">
+          {#each inventory.quarantinedSaves as entry (entry.dirName)}
+            <div class="quarantine-row">
+              <div class="quarantine-meta">
+                <div class="quarantine-title-line">
+                  <strong class="mono">{entry.titleIdHex}</strong>
+                  <span class="uid-pill mono">{entry.timestamp}</span>
+                  <span class="muted tnum" style="font-size: 12px;">
+                    {entry.fileCount} file{entry.fileCount === 1 ? '' : 's'} · {formatBytes(entry.totalBytes)}
+                  </span>
+                </div>
+                <div class="muted mono" style="font-size: 11.5px;">/{entry.relPath}</div>
+              </div>
+              <div class="quarantine-actions">
+                <select
+                  aria-label={`Assign owner for ${entry.dirName}`}
+                  value={quarantineAssignMap[entry.dirName] ?? inventory.manifest.activeUid}
+                  onchange={(e) => {
+                    quarantineAssignMap = {
+                      ...quarantineAssignMap,
+                      [entry.dirName]: (e.currentTarget as HTMLSelectElement).value,
+                    };
+                  }}
+                >
+                  {#each inventory.items as item}
+                    <option value={item.profile.uid8}>
+                      {item.profile.displayName} ({item.profile.uid8})
+                    </option>
+                  {/each}
+                </select>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  loading={resolvingDirName === entry.dirName}
+                  disabled={busy}
+                  onclick={() => handleAssignQuarantinedSave(entry.dirName)}
+                >
+                  Assign Owner
+                </Button>
+              </div>
+            </div>
+          {/each}
+        </div>
+      </section>
+    {/if}
+
     <div class="profile-grid">
       {#each inventory.items as item (item.profile.uid8)}
         {@const p = item.profile}
@@ -426,10 +558,19 @@
               <strong class="stat-val tnum">{item.nds_save_count}</strong>
             </div>
             <div class="stat-box">
-              <span class="stat-label">3DS Saves</span>
-              <strong class="stat-val tnum">{item.ctr_save_count}</strong>
+              <span class="stat-label">3DS Snapshots</span>
+              <strong class="stat-val tnum">{item.ctr_3ds_save_count}</strong>
+              <span class="stat-sub tnum">{item.ctr_save_count} file{item.ctr_save_count === 1 ? '' : 's'}</span>
             </div>
           </div>
+
+          {#if item.ctr_3ds_title_ids.length > 0}
+            <div class="title-chip-row">
+              {#each item.ctr_3ds_title_ids as tid}
+                <span class="uid-pill mono">{tid}</span>
+              {/each}
+            </div>
+          {/if}
 
           <div class="profile-meta-row muted">
             <span>Theme: <span class="mono">{p.themeId}</span></span>
@@ -439,6 +580,61 @@
         </article>
       {/each}
     </div>
+
+    <section class="card ownership-card">
+      <div class="section-head">
+        <div>
+          <h3>3DS Live Save Ownership</h3>
+          <p class="muted" style="margin: 2px 0 0; font-size: 12.5px;">
+            Active 3DS HOME Menu save owners tracked in <span class="mono">/_aura/profiles/active_save_owner.json</span> alongside per-profile 3DS title snapshot counts.
+          </p>
+        </div>
+        <Badge tone="neutral">{inventory.active3dsOwners.length} title{inventory.active3dsOwners.length === 1 ? '' : 's'}</Badge>
+      </div>
+
+      {#if inventory.active3dsOwners.length === 0}
+        <p class="muted" style="margin: 10px 0 0; font-size: 12.5px;">
+          No active 3DS save ownership records yet. Records appear after launching or swapping 3DS titles on-console or resolving a quarantined snapshot.
+        </p>
+      {:else}
+        <div class="ownership-table-wrap">
+          <table class="ownership-table">
+            <thead>
+              <tr>
+                <th>Title ID</th>
+                <th>Live Owner</th>
+                <th>Profile 3DS Snapshots</th>
+                <th>SHA-256 Fingerprint</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each inventory.active3dsOwners as rec (rec.titleIdHex)}
+                {@const ownerItem = inventory.items.find((i) => i.profile.uid8 === rec.ownerUid)}
+                <tr>
+                  <td class="mono">{rec.titleIdHex}</td>
+                  <td>
+                    {#if ownerItem}
+                      <span>{ownerItem.profile.displayName}</span>
+                      <span class="uid-pill mono">{rec.ownerUid}</span>
+                    {:else}
+                      <span class="mono">{rec.ownerUid}</span>
+                    {/if}
+                  </td>
+                  <td class="tnum">
+                    {#if ownerItem}
+                      {ownerItem.ctr_3ds_save_count} title{ownerItem.ctr_3ds_save_count === 1 ? '' : 's'} ({ownerItem.ctr_save_count} files)
+                    {:else}
+                      —
+                    {/if}
+                  </td>
+                  <td class="mono muted" title={rec.sha256Hex}>{shortHash(rec.sha256Hex)}</td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      {/if}
+    </section>
 
     <section class="card transfer-card">
       <div class="transfer-head">
@@ -871,10 +1067,98 @@
     font-size: 12px;
   }
 
-  .transfer-card h3 {
+  .transfer-card h3,
+  .quarantine-card h3,
+  .ownership-card h3 {
     margin: 0;
     font-size: 15px;
     font-weight: 700;
+  }
+
+  .section-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  .stat-sub {
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .title-chip-row {
+    display: flex;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+
+  .quarantine-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-top: 12px;
+  }
+
+  .quarantine-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .quarantine-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+  }
+
+  .quarantine-title-line {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .quarantine-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .ownership-table-wrap {
+    margin-top: 10px;
+    overflow-x: auto;
+  }
+
+  .ownership-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+  }
+
+  .ownership-table th,
+  .ownership-table td {
+    text-align: left;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border-subtle);
+    vertical-align: middle;
+  }
+
+  .ownership-table th {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-muted);
   }
 
   .transfer-grid {

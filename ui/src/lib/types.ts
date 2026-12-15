@@ -676,11 +676,36 @@ export interface ProfilesManifest {
   profiles: UserProfile[];
 }
 
+export interface ActiveSaveOwnerRecord {
+  titleIdHex: string;
+  ownerUid: string;
+  sha256Hex: string;
+}
+
+export interface PendingSwapJournal {
+  state: string;
+  titleIdHex: string;
+  fromUid: string;
+  toUid: string;
+  fileCount: number;
+}
+
+export interface QuarantinedSaveEntry {
+  dirName: string;
+  relPath: string;
+  titleIdHex: string;
+  timestamp: string;
+  fileCount: number;
+  totalBytes: number;
+}
+
 export interface ProfileInventoryItem {
   profile: UserProfile;
   playtime_entries: number;
   nds_save_count: number;
   ctr_save_count: number;
+  ctr_3ds_save_count: number;
+  ctr_3ds_title_ids: string[];
 }
 
 export interface ProfilesInventory {
@@ -690,6 +715,9 @@ export interface ProfilesInventory {
   items: ProfileInventoryItem[];
   ignored_apple_double_count: number;
   warnings: string[];
+  active3dsOwners: ActiveSaveOwnerRecord[];
+  pendingSwapJournal: PendingSwapJournal | null;
+  quarantinedSaves: QuarantinedSaveEntry[];
 }
 
 export interface SaveTransferReport {

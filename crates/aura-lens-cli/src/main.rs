@@ -34,7 +34,7 @@ USAGE:
   aura-lens compile-art <card_path> --code <GAMEID> --front <png_or_https_url> [--spine <path>] [--back <path>]
   aura-lens memories <card_path> [--pull <dest_dir>] [--json]
   aura-lens playcard <card_path> --out <card.png>
-  aura-lens profiles <card_path> [--create <name>] [--json]
+  aura-lens profiles <card_path> [--create <name>] [--resolve-quarantine <dir_name> --uid <uid8>] [--json]
   aura-lens --help
 "
     );
@@ -741,6 +741,8 @@ fn main() {
                 process::exit(2);
             };
             let mut create_name: Option<String> = None;
+            let mut resolve_dir: Option<String> = None;
+            let mut resolve_uid: Option<String> = None;
             let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
@@ -752,6 +754,22 @@ fn main() {
                         };
                         create_name = Some(val.clone());
                     }
+                    "--resolve-quarantine" => {
+                        i += 1;
+                        let Some(val) = args.get(i) else {
+                            eprintln!("Error: --resolve-quarantine requires a <dir_name>");
+                            process::exit(2);
+                        };
+                        resolve_dir = Some(val.clone());
+                    }
+                    "--uid" => {
+                        i += 1;
+                        let Some(val) = args.get(i) else {
+                            eprintln!("Error: --uid requires a profile <uid8>");
+                            process::exit(2);
+                        };
+                        resolve_uid = Some(val.clone());
+                    }
                     "--json" => {}
                     other => {
                         eprintln!("Unknown option '{other}'");
@@ -760,7 +778,13 @@ fn main() {
                 }
                 i += 1;
             }
-            let res = if let Some(name) = create_name {
+            let res = if let Some(q_dir) = resolve_dir {
+                let Some(uid) = resolve_uid else {
+                    eprintln!("Error: --resolve-quarantine requires --uid <uid8>");
+                    process::exit(2);
+                };
+                profiles::resolve_quarantined_save(Path::new(card_arg), &q_dir, &uid)
+            } else if let Some(name) = create_name {
                 let next_avatar = inspect_profiles(Path::new(card_arg))
                     .map(|inv| (inv.items.len() % 12) as u8)
                     .unwrap_or(1);
@@ -773,7 +797,7 @@ fn main() {
                     "prism-rays",
                 )
             } else {
-                inspect_profiles(Path::new(card_arg)).map_err(|e| e.message)
+                profiles::inspect_profiles_inventory(Path::new(card_arg))
             };
             match res {
                 Ok(inv) => {
@@ -797,7 +821,7 @@ fn main() {
                                 p.pin_combo.as_str()
                             };
                             println!(
-                                "  - {} [{}] ({}) active={} theme={} fx={} pin={} playtime={} nds_saves={} ctr_saves={}",
+                                "  - {} [{}] ({}) active={} theme={} fx={} pin={} playtime={} nds_saves={} ctr_saves={} ctr_3ds_titles={}",
                                 p.display_name,
                                 p.uid8,
                                 role,
@@ -807,8 +831,37 @@ fn main() {
                                 pin,
                                 item.playtime_entries,
                                 item.nds_save_count,
-                                item.ctr_save_count
+                                item.ctr_save_count,
+                                item.ctr_3ds_save_count
                             );
+                        }
+                        if let Some(ref journal) = inv.pending_swap_journal {
+                            println!(
+                                "  Pending 3DS Swap Recovery: state={} title={} from={} to={} files={}",
+                                journal.state,
+                                journal.title_id_hex,
+                                journal.from_uid,
+                                journal.to_uid,
+                                journal.file_count
+                            );
+                        }
+                        if !inv.active_3ds_owners.is_empty() {
+                            println!("  3DS Live Save Ownership ({}):", inv.active_3ds_owners.len());
+                            for owner in &inv.active_3ds_owners {
+                                println!(
+                                    "    * {} -> {} (sha256={})",
+                                    owner.title_id_hex, owner.owner_uid, owner.sha256_hex
+                                );
+                            }
+                        }
+                        if !inv.quarantined_saves.is_empty() {
+                            println!("  Quarantined HOME Menu Saves ({}):", inv.quarantined_saves.len());
+                            for q in &inv.quarantined_saves {
+                                println!(
+                                    "    * {} (title={}, ts={}, files={}, bytes={})",
+                                    q.dir_name, q.title_id_hex, q.timestamp, q.file_count, q.total_bytes
+                                );
+                            }
                         }
                         for w in &inv.warnings {
                             println!("  warning: {w}");
