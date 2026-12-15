@@ -1,3 +1,4 @@
+use crate::atomic_fs;
 use crate::executor::VolumeWriteGuard;
 use aura_lens_core::{
     ACTIVE_SAVE_OWNER_REL, AURA_DEFAULT_QUICK_RETURN, ActiveSaveOwnerRecord, MAX_PROFILES,
@@ -11,7 +12,7 @@ use aura_lens_core::{
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,101 +33,49 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-fn part_path_for(dst: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.part", dst.display()))
+fn is_valid_profiles_manifest(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes)
+        .ok()
+        .is_some_and(|raw| parse_profiles_manifest(raw).is_ok())
 }
 
-fn bak_path_for(dst: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.bak", dst.display()))
+fn is_valid_user_profile(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<UserProfile>(bytes).is_ok_and(|p| !p.uid8.trim().is_empty())
+}
+
+fn is_valid_active_save_owner(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes)
+        .ok()
+        .is_some_and(|raw| parse_active_save_owner_manifest(raw).is_ok())
+}
+
+fn is_non_empty_save(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
 }
 
 /// Crash recovery matching `aura_recover_atomic_file` in `aura_atomic_fs.h`:
-/// restores `<dst>.bak` if `<dst>` is missing, and cleans stale `.part` / `.bak`.
-fn recover_atomic_file(dst: &Path) -> Result<(), String> {
-    let part = part_path_for(dst);
-    let bak = bak_path_for(dst);
-
-    if part.is_file() {
-        let _ = fs::remove_file(&part);
-    }
-    if !dst.exists() && bak.is_file() {
-        fs::rename(&bak, dst).map_err(|e| {
-            format!(
-                "Failed recovering {} from {}: {e}",
-                dst.display(),
-                bak.display()
-            )
-        })?;
-    } else if dst.exists() && bak.is_file() {
-        let _ = fs::remove_file(&bak);
-    }
-    Ok(())
+/// validates `<dst>`, `<dst>.bak`, and `<dst>.part` candidates instead of selecting by existence.
+fn recover_atomic_file<F>(dst: &Path, validator: F) -> Result<(), String>
+where
+    F: Fn(&[u8]) -> bool,
+{
+    atomic_fs::recover_atomic_file(dst, validator)
 }
 
 /// Atomic file write matching `aura_atomic_write_bytes` in `aura_atomic_fs.h`:
-/// writes `<dst>.part`, fsyncs, moves existing `<dst>` -> `<dst>.bak`,
-/// moves `<dst>.part` -> `<dst>` (rolling back `<dst>.bak` on error), and removes `<dst>.bak`.
-fn atomic_write_with_bak(dst: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed creating parent directory {}: {e}", parent.display()))?;
-    }
-
-    recover_atomic_file(dst)?;
-
-    let part = part_path_for(dst);
-    let bak = bak_path_for(dst);
-
-    let mut f = File::create(&part)
-        .map_err(|e| format!("Failed creating temp file {}: {e}", part.display()))?;
-    f.write_all(bytes)
-        .map_err(|e| format!("Failed writing temp file {}: {e}", part.display()))?;
-    f.sync_all()
-        .map_err(|e| format!("Failed syncing temp file {}: {e}", part.display()))?;
-    drop(f);
-
-    let had_orig = dst.is_file();
-    if had_orig {
-        if bak.exists() {
-            let _ = fs::remove_file(&bak);
-        }
-        if let Err(e) = fs::rename(dst, &bak) {
-            let _ = fs::remove_file(&part);
-            return Err(format!(
-                "Failed moving {} to backup {}: {e}",
-                dst.display(),
-                bak.display()
-            ));
-        }
-    }
-
-    if let Err(e) = fs::rename(&part, dst) {
-        if had_orig {
-            let _ = fs::rename(&bak, dst);
-        }
-        let _ = fs::remove_file(&part);
-        return Err(format!(
-            "Failed finalizing atomic replacement {}: {e}",
-            dst.display()
-        ));
-    }
-
-    if had_orig && bak.is_file() {
-        fs::remove_file(&bak).map_err(|e| {
-            format!(
-                "Replaced {} successfully, but failed cleaning up backup {}: {e}",
-                dst.display(),
-                bak.display()
-            )
-        })?;
-    }
-
-    Ok(())
+/// writes `<dst>.part`, fsyncs, verifies staged readback, moves valid `<dst>` -> `<dst>.bak`
+/// (preserving an existing valid `.bak` if `dst` is already corrupt/truncated),
+/// moves `<dst>.part` -> `<dst>`, and reopens `<dst>` to verify exact bytes before removing `<dst>.bak`.
+fn atomic_write_with_bak<F>(dst: &Path, bytes: &[u8], validator: F) -> Result<(), String>
+where
+    F: Fn(&[u8]) -> bool,
+{
+    atomic_fs::write_validated_atomic(dst, bytes, validator)
 }
 
 fn load_or_init_manifest(card_path: &Path) -> Result<ProfilesManifest, String> {
     let manifest_path = card_path.join(PROFILES_MANIFEST_REL);
-    recover_atomic_file(&manifest_path)?;
+    recover_atomic_file(&manifest_path, is_valid_profiles_manifest)?;
 
     if manifest_path.is_file() {
         let raw = fs::read_to_string(&manifest_path)
@@ -154,11 +103,19 @@ fn save_profile_files(
 
     let profile_json = serde_json::to_vec_pretty(profile)
         .map_err(|e| format!("Failed serializing profile.json: {e}"))?;
-    atomic_write_with_bak(&profile_dir.join("profile.json"), &profile_json)?;
+    atomic_write_with_bak(
+        &profile_dir.join("profile.json"),
+        &profile_json,
+        is_valid_user_profile,
+    )?;
 
     let manifest_json = serde_json::to_vec_pretty(manifest)
         .map_err(|e| format!("Failed serializing profiles.json: {e}"))?;
-    atomic_write_with_bak(&card_path.join(PROFILES_MANIFEST_REL), &manifest_json)?;
+    atomic_write_with_bak(
+        &card_path.join(PROFILES_MANIFEST_REL),
+        &manifest_json,
+        is_valid_profiles_manifest,
+    )?;
     Ok(())
 }
 
@@ -166,6 +123,7 @@ fn ensure_owner_dir_seeded(card_path: &Path, manifest: &ProfilesManifest) -> Res
     if let Some(owner) = manifest.profiles.iter().find(|p| p.is_owner) {
         let owner_dir = card_path.join(PROFILES_ROOT_REL).join(&owner.uid8);
         let owner_json = owner_dir.join("profile.json");
+        recover_atomic_file(&owner_json, is_valid_user_profile)?;
         if !owner_json.is_file() {
             for sub in ["nds", "3ds", "cheats"] {
                 fs::create_dir_all(owner_dir.join(sub)).map_err(|e| {
@@ -177,7 +135,7 @@ fn ensure_owner_dir_seeded(card_path: &Path, manifest: &ProfilesManifest) -> Res
             }
             let raw = serde_json::to_vec_pretty(owner)
                 .map_err(|e| format!("Failed serializing owner profile.json: {e}"))?;
-            atomic_write_with_bak(&owner_json, &raw)?;
+            atomic_write_with_bak(&owner_json, &raw, is_valid_user_profile)?;
         }
     }
     Ok(())
@@ -339,7 +297,11 @@ pub fn delete_profile(card_path: &Path, uid8: &str) -> Result<ProfilesInventory,
 
     let manifest_json = serde_json::to_vec_pretty(&manifest)
         .map_err(|e| format!("Failed serializing profiles.json: {e}"))?;
-    atomic_write_with_bak(&card_path.join(PROFILES_MANIFEST_REL), &manifest_json)?;
+    atomic_write_with_bak(
+        &card_path.join(PROFILES_MANIFEST_REL),
+        &manifest_json,
+        is_valid_profiles_manifest,
+    )?;
 
     inspect_profiles(card_path).map_err(|e| e.message)
 }
@@ -416,7 +378,7 @@ pub fn transfer_ds_save_between_profiles(
     let expected_sha = sha256_hex(&src_bytes);
 
     let dst_abs = card_path.join(&dst_rel);
-    atomic_write_with_bak(&dst_abs, &src_bytes)?;
+    atomic_write_with_bak(&dst_abs, &src_bytes, is_non_empty_save)?;
 
     let read_back = fs::read(&dst_abs)
         .map_err(|e| format!("Failed verifying written save {}: {e}", dst_abs.display()))?;
@@ -467,12 +429,37 @@ struct ActiveSaveOwnerWireDoc<'a> {
     titles: Vec<ActiveSaveOwnerWireEntry<'a>>,
 }
 
-fn recover_atomic_dir(dst: &Path, part: &Path, bak: &Path) -> Result<(), String> {
-    if part.exists() {
-        fs::remove_dir_all(part)
-            .map_err(|e| format!("Failed cleaning stale staging dir {}: {e}", part.display()))?;
+fn is_valid_3ds_save_dir(dir: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
     }
-    if !dst.exists() && bak.exists() {
+    collect_3ds_save_tree(dir).is_ok_and(|(files, _)| !files.is_empty())
+}
+
+fn recover_atomic_dir(dst: &Path, part: &Path, bak: &Path) -> Result<(), String> {
+    if is_valid_3ds_save_dir(dst) {
+        if part.exists() {
+            fs::remove_dir_all(part)
+                .map_err(|e| format!("Failed cleaning stale staging dir {}: {e}", part.display()))?;
+        }
+        if bak.exists() {
+            let _ = fs::remove_dir_all(bak);
+        }
+        return Ok(());
+    }
+
+    if is_valid_3ds_save_dir(bak) {
+        if dst.is_dir() {
+            fs::remove_dir_all(dst).map_err(|e| {
+                format!(
+                    "Failed removing corrupt directory {} before recovery: {e}",
+                    dst.display()
+                )
+            })?;
+        }
         fs::rename(bak, dst).map_err(|e| {
             format!(
                 "Failed recovering directory {} from {}: {e}",
@@ -480,7 +467,39 @@ fn recover_atomic_dir(dst: &Path, part: &Path, bak: &Path) -> Result<(), String>
                 bak.display()
             )
         })?;
-    } else if dst.exists() && bak.exists() {
+        if part.exists() {
+            let _ = fs::remove_dir_all(part);
+        }
+        return Ok(());
+    }
+
+    if is_valid_3ds_save_dir(part) {
+        if bak.exists() {
+            let _ = fs::remove_dir_all(bak);
+        }
+        if dst.is_dir() {
+            fs::remove_dir_all(dst).map_err(|e| {
+                format!(
+                    "Failed removing corrupt directory {} before recovery: {e}",
+                    dst.display()
+                )
+            })?;
+        }
+        fs::rename(part, dst).map_err(|e| {
+            format!(
+                "Failed recovering directory {} from {}: {e}",
+                dst.display(),
+                part.display()
+            )
+        })?;
+        return Ok(());
+    }
+
+    if part.exists() {
+        fs::remove_dir_all(part)
+            .map_err(|e| format!("Failed cleaning stale staging dir {}: {e}", part.display()))?;
+    }
+    if bak.exists() {
         let _ = fs::remove_dir_all(bak);
     }
     Ok(())
@@ -632,8 +651,21 @@ fn resolve_quarantined_save_with_guard(
         ));
     }
 
-    let had_existing_dest = dest_dir.exists();
-    if had_existing_dest {
+    let dest_valid = is_valid_3ds_save_dir(&dest_dir);
+    let bak_valid = is_valid_3ds_save_dir(&bak_dir);
+    let mut rotated_dest_to_bak = false;
+    let mut has_valid_bak = false;
+
+    if dest_valid {
+        if bak_dir.exists() {
+            fs::remove_dir_all(&bak_dir).map_err(|e| {
+                let _ = fs::remove_dir_all(&part_dir);
+                format!(
+                    "Failed removing stale backup {} before replacement: {e}",
+                    bak_dir.display()
+                )
+            })?;
+        }
         if let Err(e) = fs::rename(&dest_dir, &bak_dir) {
             let _ = fs::remove_dir_all(&part_dir);
             return Err(format!(
@@ -642,10 +674,25 @@ fn resolve_quarantined_save_with_guard(
                 bak_dir.display()
             ));
         }
+        rotated_dest_to_bak = true;
+        has_valid_bak = true;
+    } else if bak_valid {
+        has_valid_bak = true;
+        if dest_dir.is_dir() {
+            fs::remove_dir_all(&dest_dir).map_err(|e| {
+                let _ = fs::remove_dir_all(&part_dir);
+                format!(
+                    "Failed removing corrupt 3DS save {} before replacement: {e}",
+                    dest_dir.display()
+                )
+            })?;
+        }
+    } else if bak_dir.exists() {
+        let _ = fs::remove_dir_all(&bak_dir);
     }
 
     if let Err(e) = fs::rename(&part_dir, &dest_dir) {
-        if had_existing_dest {
+        if rotated_dest_to_bak && !dest_dir.exists() && is_valid_3ds_save_dir(&bak_dir) {
             let _ = fs::rename(&bak_dir, &dest_dir);
         }
         let _ = fs::remove_dir_all(&part_dir);
@@ -655,12 +702,33 @@ fn resolve_quarantined_save_with_guard(
         ));
     }
 
-    if had_existing_dest && bak_dir.exists() {
+    let (_, dest_sha) = collect_3ds_save_tree(&dest_dir).map_err(|e| {
+        if rotated_dest_to_bak && is_valid_3ds_save_dir(&bak_dir) {
+            let _ = fs::remove_dir_all(&dest_dir);
+            let _ = fs::rename(&bak_dir, &dest_dir);
+        }
+        format!(
+            "Failed verifying finalized 3DS save folder {}: {}",
+            dest_dir.display(),
+            e.message
+        )
+    })?;
+    if dest_sha != expected_sha {
+        if rotated_dest_to_bak && is_valid_3ds_save_dir(&bak_dir) {
+            let _ = fs::remove_dir_all(&dest_dir);
+            let _ = fs::rename(&bak_dir, &dest_dir);
+        }
+        return Err(format!(
+            "SHA-256 verification failed on finalized 3DS save folder (expected {expected_sha}, got {dest_sha})."
+        ));
+    }
+
+    if has_valid_bak && bak_dir.exists() {
         let _ = fs::remove_dir_all(&bak_dir);
     }
 
     let owner_json_path = root.join(ACTIVE_SAVE_OWNER_REL);
-    recover_atomic_file(&owner_json_path)?;
+    recover_atomic_file(&owner_json_path, is_valid_active_save_owner)?;
     let mut owners = if owner_json_path.is_file() {
         let raw = fs::read_to_string(&owner_json_path)
             .map_err(|e| format!("Failed reading {}: {e}", owner_json_path.display()))?;
@@ -691,7 +759,7 @@ fn resolve_quarantined_save_with_guard(
     };
     let owner_bytes = serde_json::to_vec_pretty(&owner_doc)
         .map_err(|e| format!("Failed serializing active_save_owner.json: {e}"))?;
-    atomic_write_with_bak(&owner_json_path, &owner_bytes)?;
+    atomic_write_with_bak(&owner_json_path, &owner_bytes, is_valid_active_save_owner)?;
 
     fs::remove_dir_all(&q_dir).map_err(|e| {
         format!(
@@ -937,5 +1005,71 @@ mod tests {
             alice_item.ctr_3ds_title_ids,
             vec!["00040000001B5000".to_string()]
         );
+    }
+
+    #[test]
+    fn corrupt_profiles_json_beside_valid_bak_recovers_and_preserves_bak_on_write_failure() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+
+        let inv = create_profile(root, "Alice", 3, "ABXY", "sakura", "prism-rays").unwrap();
+        assert_eq!(inv.items.len(), 2);
+
+        let manifest_path = root.join(PROFILES_MANIFEST_REL);
+        let bak_path = atomic_fs::bak_path_for(&manifest_path);
+        let part_path = atomic_fs::part_path_for(&manifest_path);
+        let valid_manifest_bytes = fs::read(&manifest_path).unwrap();
+
+        // Simulate truncated/corrupt profiles.json beside a valid profiles.json.bak
+        fs::write(&manifest_path, b"{\"schemaVersion\": 1, \"profiles\": [").unwrap();
+        fs::write(&bak_path, &valid_manifest_bytes).unwrap();
+
+        // Force write failure via blocking .part directory; valid .bak must be preserved
+        fs::create_dir_all(&part_path).unwrap();
+        let new_manifest = default_profiles_manifest();
+        let new_bytes = serde_json::to_vec_pretty(&new_manifest).unwrap();
+        let write_err =
+            atomic_write_with_bak(&manifest_path, &new_bytes, is_valid_profiles_manifest)
+                .unwrap_err();
+        assert!(!write_err.is_empty());
+        assert_eq!(fs::read(&bak_path).unwrap(), valid_manifest_bytes);
+        fs::remove_dir_all(&part_path).unwrap();
+
+        // Recovery via load_or_init_manifest must restore valid .bak instead of deleting it
+        let recovered = load_or_init_manifest(root).unwrap();
+        assert_eq!(recovered.profiles.len(), 2);
+        assert!(recovered.profiles.iter().any(|p| p.display_name == "Alice"));
+        assert_eq!(fs::read(&manifest_path).unwrap(), valid_manifest_bytes);
+        assert!(!bak_path.exists());
+    }
+
+    #[test]
+    fn atomic_write_with_bak_and_recovery_validate_candidates_and_exact_bytes() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let profile_path = root.join("_aura/p/owner001/profile.json");
+        fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
+
+        let owner_v1 = default_owner_profile();
+        let mut owner_v2 = default_owner_profile();
+        owner_v2.display_name = "Player One".into();
+        let v1_bytes = serde_json::to_vec_pretty(&owner_v1).unwrap();
+        let v2_bytes = serde_json::to_vec_pretty(&owner_v2).unwrap();
+
+        // When both dst and .bak are corrupt but .part is valid, recovery promotes .part
+        fs::write(&profile_path, b"{truncated").unwrap();
+        fs::write(atomic_fs::bak_path_for(&profile_path), b"").unwrap();
+        fs::write(atomic_fs::part_path_for(&profile_path), &v1_bytes).unwrap();
+
+        recover_atomic_file(&profile_path, is_valid_user_profile).unwrap();
+        assert_eq!(fs::read(&profile_path).unwrap(), v1_bytes);
+        assert!(!atomic_fs::bak_path_for(&profile_path).exists());
+        assert!(!atomic_fs::part_path_for(&profile_path).exists());
+
+        // Atomic replacement verifies exact bytes via reopened readback and cleans .bak
+        atomic_write_with_bak(&profile_path, &v2_bytes, is_valid_user_profile).unwrap();
+        assert_eq!(fs::read(&profile_path).unwrap(), v2_bytes);
+        assert!(!atomic_fs::bak_path_for(&profile_path).exists());
+        assert!(!atomic_fs::part_path_for(&profile_path).exists());
     }
 }

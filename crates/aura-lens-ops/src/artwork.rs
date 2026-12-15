@@ -1,9 +1,10 @@
+use crate::atomic_fs::write_validated_atomic;
 use aura_lens_core::sha256_hex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Cursor;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -335,14 +336,48 @@ fn dominant_accent(img: &RgbaImage) -> [u8; 3] {
     best
 }
 
+fn validate_ds_bmp(bytes: &[u8]) -> bool {
+    if bytes.len() < 54 || &bytes[0..2] != b"BM" {
+        return false;
+    }
+    let declared_size = u32::from_le_bytes(bytes[2..6].try_into().unwrap_or([0; 4])) as usize;
+    let data_offset = u32::from_le_bytes(bytes[10..14].try_into().unwrap_or([0; 4])) as usize;
+    let dib_size = u32::from_le_bytes(bytes[14..18].try_into().unwrap_or([0; 4]));
+    let width = i32::from_le_bytes(bytes[18..22].try_into().unwrap_or([0; 4]));
+    let height = i32::from_le_bytes(bytes[22..26].try_into().unwrap_or([0; 4]));
+    let planes = u16::from_le_bytes(bytes[26..28].try_into().unwrap_or([0; 2]));
+    let bpp = u16::from_le_bytes(bytes[28..30].try_into().unwrap_or([0; 2]));
+    let compression = u32::from_le_bytes(bytes[30..34].try_into().unwrap_or([0; 4]));
+    declared_size == bytes.len()
+        && data_offset >= 54
+        && data_offset <= bytes.len()
+        && dib_size == 40
+        && width == 128
+        && height == 96
+        && planes == 1
+        && bpp == 8
+        && compression == 0
+        && bytes.len() == 0x436 + 128 * 96
+}
+
+fn validate_non_empty(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+}
+
+fn validate_json_object(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(bytes).is_ok_and(|v| v.is_object())
+}
+
 fn compile_3ds_face(img: &RgbaImage, w: u32, h: u32, dir: &Path, stem: &str) -> Result<bool, String> {
     let scaled = resize_bilinear(img, w, h);
     let temp_png = dir.join(format!("{stem}.tmp.png"));
     write_png_rgba(&temp_png, &scaled)?;
 
     let t3x_out = dir.join(format!("{stem}.t3x"));
+    let t3x_stage = dir.join(format!("{stem}.stage.t3x"));
     let tex3ds_bin = Path::new("/opt/devkitpro/tools/bin/tex3ds");
-    let compiled_t3x = if tex3ds_bin.is_file() {
+    let staged_t3x_bytes = if tex3ds_bin.is_file() {
+        let _ = fs::remove_file(&t3x_stage);
         let status = Command::new(tex3ds_bin)
             .args([
                 "-f",
@@ -350,17 +385,27 @@ fn compile_3ds_face(img: &RgbaImage, w: u32, h: u32, dir: &Path, stem: &str) -> 
                 "-z",
                 "auto",
                 "-o",
-                &t3x_out.display().to_string(),
+                &t3x_stage.display().to_string(),
                 &temp_png.display().to_string(),
             ])
             .status();
-        status.is_ok_and(|s| s.success() && t3x_out.is_file())
+        let bytes = if status.is_ok_and(|s| s.success() && t3x_stage.is_file()) {
+            fs::read(&t3x_stage).ok().filter(|b| !b.is_empty())
+        } else {
+            None
+        };
+        let _ = fs::remove_file(&t3x_stage);
+        bytes
     } else {
-        false
+        None
     };
     let _ = fs::remove_file(&temp_png);
 
-    if !compiled_t3x {
+    let compiled_t3x = if let Some(t3x_bytes) = staged_t3x_bytes {
+        write_validated_atomic(&t3x_out, &t3x_bytes, validate_non_empty)
+            .map_err(|e| format!("Failed writing 3DS texture {stem}.t3x: {e}"))?;
+        true
+    } else {
         // Clean raw RGB565 fallback when devkitPro tex3ds is not installed.
         let mut raw565 = Vec::with_capacity((w * h * 2) as usize);
         for px in scaled.rgba.chunks_exact(4) {
@@ -370,9 +415,13 @@ fn compile_3ds_face(img: &RgbaImage, w: u32, h: u32, dir: &Path, stem: &str) -> 
             let v = (r5 << 11) | (g6 << 5) | b5;
             raw565.extend_from_slice(&v.to_le_bytes());
         }
-        fs::write(dir.join(format!("{stem}.rgb565")), raw565)
-            .map_err(|e| format!("Failed writing raw RGB565 fallback: {e}"))?;
-    }
+        let expected_len = (w as usize) * (h as usize) * 2;
+        write_validated_atomic(&dir.join(format!("{stem}.rgb565")), &raw565, |b| {
+            b.len() == expected_len
+        })
+        .map_err(|e| format!("Failed writing raw RGB565 fallback: {e}"))?;
+        false
+    };
     Ok(compiled_t3x)
 }
 
@@ -390,13 +439,18 @@ fn compile_dual_target_art_images(
     let ds_dir = card_path.join("_pico/covers/nds");
     fs::create_dir_all(&ds_dir).map_err(|e| format!("Failed creating DS cover dir: {e}"))?;
     let ds_bmp_rel_path = format!("_pico/covers/nds/{code}.bmp");
-    fs::write(card_path.join(&ds_bmp_rel_path), &ds_bmp)
+    write_validated_atomic(&card_path.join(&ds_bmp_rel_path), &ds_bmp, validate_ds_bmp)
         .map_err(|e| format!("Failed writing DS BMP cover: {e}"))?;
 
     // Also mirror DS BMP into /_aura/covers/nds/ for Aura 3DS DS cover fallback.
     let aura_nds_dir = card_path.join("_aura/covers/nds");
     fs::create_dir_all(&aura_nds_dir).map_err(|e| format!("Failed creating Aura DS cover dir: {e}"))?;
-    let _ = fs::write(aura_nds_dir.join(format!("{code}.bmp")), &ds_bmp);
+    write_validated_atomic(
+        &aura_nds_dir.join(format!("{code}.bmp")),
+        &ds_bmp,
+        validate_ds_bmp,
+    )
+    .map_err(|e| format!("Failed writing Aura DS BMP cover mirror: {e}"))?;
 
     // 2. 3DS target: PICA200 .t3x (or RGB565 fallback) front + optional spine + back
     let ctr_dir_rel_path = format!("_aura/covers/3ds/{code}");
@@ -426,9 +480,12 @@ fn compile_dual_target_art_images(
         "hasBack": has_back,
         "dominantAccentRgb": accent,
     });
-    fs::write(
-        PathBuf::from(&ctr_dir).join("art_manifest.json"),
-        serde_json::to_string_pretty(&manifest).unwrap_or_default(),
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|e| format!("Failed serializing art manifest: {e}"))?;
+    write_validated_atomic(
+        &ctr_dir.join("art_manifest.json"),
+        &manifest_bytes,
+        validate_json_object,
     )
     .map_err(|e| format!("Failed writing art manifest: {e}"))?;
 
@@ -490,28 +547,33 @@ pub async fn compile_dual_target_art(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::atomic_fs::{bak_path_for, part_path_for, recover_atomic_file};
     use tempfile::TempDir;
+
+    fn make_test_rgba(r: u8, b: u8) -> RgbaImage {
+        let mut rgba = vec![0u8; 64 * 64 * 4];
+        for y in 0..64 {
+            for x in 0..64 {
+                let i = (y * 64 + x) * 4;
+                rgba[i] = r;
+                rgba[i + 1] = ((x * 4) % 256) as u8;
+                rgba[i + 2] = b;
+                rgba[i + 3] = 255;
+            }
+        }
+        RgbaImage {
+            width: 64,
+            height: 64,
+            rgba,
+        }
+    }
 
     #[test]
     fn compiles_synthetic_png_to_ds_bmp_and_3ds_t3x_or_manifest() {
         let tmp = TempDir::new().unwrap();
         let src_png = tmp.path().join("cover.png");
         let back_png = tmp.path().join("back.png");
-        let mut rgba = vec![0u8; 64 * 64 * 4];
-        for y in 0..64 {
-            for x in 0..64 {
-                let i = (y * 64 + x) * 4;
-                rgba[i] = 255;
-                rgba[i + 1] = ((x * 4) % 256) as u8;
-                rgba[i + 2] = 180;
-                rgba[i + 3] = 255;
-            }
-        }
-        let img = RgbaImage {
-            width: 64,
-            height: 64,
-            rgba,
-        };
+        let img = make_test_rgba(255, 180);
         write_png_rgba(&src_png, &img).unwrap();
         write_png_rgba(&back_png, &img).unwrap();
 
@@ -542,6 +604,14 @@ mod tests {
         assert_eq!(u32::from_le_bytes(bmp[30..34].try_into().unwrap()), 0);
         assert_eq!(bmp.len(), 0x436 + 128 * 96);
 
+        // Reopened mirror BMP matches primary DS BMP byte-for-byte and has no leftover temp files
+        let mirror_bmp_path = card.join("_aura/covers/nds/AENE.bmp");
+        assert_eq!(fs::read(&mirror_bmp_path).unwrap(), bmp);
+        assert!(!part_path_for(&card.join(&rep.ds_bmp_rel_path)).exists());
+        assert!(!bak_path_for(&card.join(&rep.ds_bmp_rel_path)).exists());
+        assert!(!part_path_for(&mirror_bmp_path).exists());
+        assert!(!bak_path_for(&mirror_bmp_path).exists());
+
         // Verify 3DS target exists (.t3x if tex3ds installed on Mac, else .rgb565 fallback) + manifest
         assert!(card.join("_aura/covers/3ds/AENE/art_manifest.json").is_file());
         if Path::new("/opt/devkitpro/tools/bin/tex3ds").is_file() {
@@ -549,5 +619,69 @@ mod tests {
             assert!(card.join("_aura/covers/3ds/AENE/front.t3x").is_file());
             assert!(card.join("_aura/covers/3ds/AENE/back.t3x").is_file());
         }
+    }
+
+    #[test]
+    fn corrupt_bmp_beside_valid_bak_restores_on_recovery_and_preserves_bak_on_write_failure() {
+        let tmp = TempDir::new().unwrap();
+        let bmp_path = tmp.path().join("_pico/covers/nds/AENE.bmp");
+        fs::create_dir_all(bmp_path.parent().unwrap()).unwrap();
+
+        let valid_v1 = encode_ds_indexed_bmp_128x96(&make_test_rgba(200, 50));
+        let valid_v2 = encode_ds_indexed_bmp_128x96(&make_test_rgba(20, 220));
+        assert!(validate_ds_bmp(&valid_v1));
+        assert_ne!(valid_v1, valid_v2);
+
+        // Truncated/corrupt dst beside valid .bak
+        fs::write(&bmp_path, b"BM\x00\x00truncated").unwrap();
+        fs::write(bak_path_for(&bmp_path), &valid_v1).unwrap();
+
+        // Force write failure by blocking .part with a directory; valid .bak must be preserved
+        fs::create_dir_all(part_path_for(&bmp_path)).unwrap();
+        let err = write_validated_atomic(&bmp_path, &valid_v2, validate_ds_bmp).unwrap_err();
+        assert!(!err.is_empty());
+        assert_eq!(fs::read(bak_path_for(&bmp_path)).unwrap(), valid_v1);
+        fs::remove_dir_all(part_path_for(&bmp_path)).unwrap();
+
+        // Recovery must select valid .bak over corrupt dst instead of deleting .bak
+        recover_atomic_file(&bmp_path, validate_ds_bmp).unwrap();
+        assert_eq!(fs::read(&bmp_path).unwrap(), valid_v1);
+        assert!(!bak_path_for(&bmp_path).exists());
+
+        // Subsequent validated atomic write replaces dst, verifies exact bytes, and cleans .bak
+        write_validated_atomic(&bmp_path, &valid_v2, validate_ds_bmp).unwrap();
+        assert_eq!(fs::read(&bmp_path).unwrap(), valid_v2);
+        assert!(!part_path_for(&bmp_path).exists());
+        assert!(!bak_path_for(&bmp_path).exists());
+    }
+
+    #[test]
+    fn artwork_mirror_write_failure_returns_err_and_preserves_valid_bak() {
+        let tmp = TempDir::new().unwrap();
+        let src_png = tmp.path().join("cover.png");
+        let img = make_test_rgba(120, 240);
+        write_png_rgba(&src_png, &img).unwrap();
+
+        let card = tmp.path().join("sd");
+        let mirror_path = card.join("_aura/covers/nds/AENE.bmp");
+        fs::create_dir_all(mirror_path.parent().unwrap()).unwrap();
+
+        let prior_valid_bmp = encode_ds_indexed_bmp_128x96(&make_test_rgba(40, 90));
+        fs::write(&mirror_path, b"BM_CORRUPT").unwrap();
+        fs::write(bak_path_for(&mirror_path), &prior_valid_bmp).unwrap();
+        // Block mirror .part creation so mirror write fails
+        fs::create_dir_all(part_path_for(&mirror_path)).unwrap();
+
+        let res = compile_dual_target_art_local(
+            &card,
+            &ArtCompileRequest {
+                game_code: "AENE".into(),
+                front_source: src_png.display().to_string(),
+                spine_source: None,
+                back_source: None,
+            },
+        );
+        assert!(res.is_err(), "mirror write failure must return Err instead of being ignored");
+        assert_eq!(fs::read(bak_path_for(&mirror_path)).unwrap(), prior_valid_bmp);
     }
 }

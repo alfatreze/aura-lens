@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod atomic_fs;
 pub mod artwork;
 pub mod executor;
 pub mod github;
