@@ -50,6 +50,9 @@ export interface ProposedPlan {
   title: string;
   subtitle: string;
   recommended: boolean;
+  isAuraSignature?: boolean;
+  signatureBadge?: string;
+  auraAction?: 'stage_aura_3ds' | 'open_switcher_aura_lite' | 'open_push_3ds';
   kernelKey?: string;
   isInstalled?: boolean;
   isSwitch?: boolean;
@@ -906,15 +909,105 @@ function makeAkmenuNextPlan(
   };
 }
 
+function makeAuraLiteSignaturePlan(sdSupport: string): ProposedPlan {
+  return {
+    id: 'aura-lite-signature',
+    title: 'Aura Lite + Lumen Switcher',
+    subtitle:
+      'Sakura-inspired 60 fps inertial DS shell with cover flow, multi-boot Lumen switcher & 10 Aura themes.',
+    recommended: true,
+    isAuraSignature: true,
+    signatureBadge: 'Aura Preferred · DS',
+    auraAction: 'open_switcher_aura_lite',
+    estimatedTime: '~2 min',
+    sdSwaps: '1 SD swap',
+    previewImage: '/previews/pico-launcher.svg',
+    previewCaption: 'Aura Lite touch UI powered by Pico-Loader + Lumen multi-boot',
+    bestFor: 'Best unified Aura visual experience & multi-shell testing on DS flashcarts',
+    uiStyle: 'Aura Sakura Touch UI',
+    sdSupport,
+    keyStrength: '60 fps kinetic touch drawer + side-by-side shell switching via Lumen',
+    tradeoffSummary: 'Staged and configured cleanly through the Lumen Switcher tab',
+    capabilities: [
+      { label: 'Aura Touch UI', status: 'yes' },
+      { label: 'Lumen Multi-Boot', status: 'yes' },
+      { label: '64 GB+ SDXC', status: sdSupport.includes('2 GB') ? 'no' : 'yes' },
+      { label: 'Custom Themes', status: 'yes' },
+    ],
+    features: [
+      {
+        title: 'Kinetic Sakura Touch Browser',
+        detail: 'Built atop Pico-Loader with smooth drag inertia, slide drawer, favorites & 10 Aura palettes.',
+      },
+      {
+        title: 'Zero-Clobber Lumen Bootloader',
+        detail: 'Boot straight into Aura Lite while keeping AKMenu-Next, Pico-Launcher, or YSMenu a button hold away.',
+      },
+    ],
+    whatsInstalled: ['/_picoboot.nds (Lumen)', '/_switcher/shells/aura-lite/', '/_pico/themes/'],
+    pros: [
+      'Signature Aura aesthetic across your DS flashcart and 3DS',
+      'Instantly switchable with community kernels without moving ROMs or saves',
+    ],
+    cons: ['Pico-Loader AP support applies (no in-game RTS on Pico backend)'],
+    steps: [],
+  };
+}
+
+function makeAura3dsSignaturePlan(): ProposedPlan {
+  return {
+    id: 'aura-3ds-signature',
+    title: 'Aura Launcher for Nintendo 3DS',
+    subtitle:
+      'Native stereoscopic 3D launcher, cover-tinted Glass Prism Hero, worker-thread CIA installer & paired Push v2.',
+    recommended: true,
+    isAuraSignature: true,
+    signatureBadge: 'Aura Preferred · 3DS',
+    auraAction: 'stage_aura_3ds',
+    estimatedTime: '~30 sec',
+    sdSwaps: '1 SD copy (or Wi-Fi)',
+    previewImage: '/previews/luma-3ds.svg',
+    previewCaption: 'Stereoscopic 400×240 Glass Prism UI + Hardened CIA/QR Installer',
+    bestFor: 'Your primary daily 3DS HOME replacement (>300 titles) + Mac wireless Push v2',
+    uiStyle: 'Aura 3D Glass Prism',
+    sdSupport: 'All FAT32 SD sizes',
+    keyStrength: 'Bypass 300-title limit + hardware SMDH icons + Push v2 & pinned QR installer',
+    tradeoffSummary: 'Stages /3ds/Aura/Aura.3dsx and /cias/Aura.cia directly with SHA-256 verification',
+    capabilities: [
+      { label: 'Glass Prism 3D UI', status: 'yes' },
+      { label: '>300 Titles', status: 'yes' },
+      { label: 'Worker CIA + Push v2', status: 'yes' },
+      { label: 'HTTPS Pinned QR', status: 'yes' },
+    ],
+    features: [
+      {
+        title: 'Cover-Tinted Glass Prism & SMDH GPU Cache',
+        detail: 'Dynamic Old 3DS (40-icon LRU) & New 3DS (804 MHz + C-Stick + 128-icon LRU) hardware scaling.',
+      },
+      {
+        title: 'Calm & Safe Built-In Installer',
+        detail: 'Background worker-thread CIA installs with sleep lock, low-battery gate, read-only orphan audit & paired Push v2.',
+      },
+    ],
+    whatsInstalled: ['/3ds/Aura/Aura.3dsx', '/cias/Aura.cia'],
+    pros: [
+      'Stages both Homebrew Launcher (.3dsx) and HOME Menu (.cia) packages in one click',
+      'Preserves all existing /Nintendo 3DS data, games, saves, and Luma3DS settings',
+    ],
+    cons: ['Requires Luma3DS CFW (use Phase 1–3 below first if stock/2016 CFW)'],
+    steps: [],
+  };
+}
+
 export function proposePlansForCard(report: CardReport): ProposedPlan[] {
   if (report.target === 'm3ds_real') {
-    return enrichPlanMigrationState(report, [
+    const m3Plans = enrichPlanMigrationState(report, [
       {
         id: 'm3-sakura-ysmenu-dual',
         title: 'M3 Sakura 1.49a + YSMenu 7.06 Dual-Boot',
         subtitle:
           'Rich native Sakura menu with Real-Time Save (RTS) as primary shell, paired with YSMenu.nds for post-2011 games.',
-        recommended: true,
+        recommended: false,
         kernelKey: 'M3 Sakura',
         estimatedTime: '~2 min',
         sdSwaps: '1 SD swap',
@@ -1019,10 +1112,11 @@ export function proposePlansForCard(report: CardReport): ProposedPlan[] {
         'm3_pico_launcher',
       ),
     ]);
+    return [makeAuraLiteSignaturePlan('Up to 128 GB+ FAT32'), ...m3Plans];
   }
 
   if (report.target === 'dspico_sd') {
-    return enrichPlanMigrationState(report, [
+    const dspicoPlans = enrichPlanMigrationState(report, [
       makePicoPlan(
         report,
         'dspico-sd-setup',
@@ -1030,7 +1124,7 @@ export function proposePlansForCard(report: CardReport): ProposedPlan[] {
         'Up to 2 TB FAT32 SDXC',
         ['/_picoboot.nds', '/_pico/themes/', '/_pico/picoLoader7.bin & 9.bin + DBs', '/roms/nds/'],
         'dspico_sd_setup',
-        true,
+        false,
       ),
       makeAkmenuNextPlan(
         report,
@@ -1040,6 +1134,7 @@ export function proposePlansForCard(report: CardReport): ProposedPlan[] {
         'dspico_akmenu_next',
       ),
     ]);
+    return [makeAuraLiteSignaturePlan('Up to 2 TB FAT32 SDXC'), ...dspicoPlans];
   }
 
   if (report.target === 'dspico_uf2') {
@@ -2022,6 +2117,7 @@ export function proposePlansForCard(report: CardReport): ProposedPlan[] {
 
   if (report.target === 'nintendo_3ds' && !report.is_3ds_card) {
     return [
+      makeAura3dsSignaturePlan(),
       {
         id: 'n3ds-prepare-fresh-sd',
         title: 'Prepare Fresh Luma3DS + GodMode9 SD Card',
@@ -2311,6 +2407,7 @@ export function proposePlansForCard(report: CardReport): ProposedPlan[] {
   const finalizeRecommended = report.recommended_track === 'finalize_pending';
   const cleanupCount = report.legacy_clutter.length;
   const plans: ProposedPlan[] = [
+    makeAura3dsSignaturePlan(),
     {
       id: 'finalize-refresh',
       title: cleanupCount > 0 ? 'Run Finalizing Setup & Clean Up' : 'Run Finalizing Setup',
@@ -2389,7 +2486,7 @@ export function proposePlansForCard(report: CardReport): ProposedPlan[] {
     },
   ];
 
-  plans.sort((a, b) => Number(b.recommended) - Number(a.recommended));
+  plans.sort((a, b) => Number(Boolean(b.isAuraSignature)) - Number(Boolean(a.isAuraSignature)) || Number(b.recommended) - Number(a.recommended));
 
   if (report.has_emunand_split) {
     plans.push({

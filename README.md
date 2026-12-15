@@ -23,9 +23,9 @@
 - **Nintendo 3DS CFW Wizard**: Auto-detects region, console model, EmuNAND/SysNAND splits, Luma3DS, A9LH, and legacy clutter (`menuhax`, `rxTools`, `ReiNAND`) and guides safe upgrades to modern **boot9strap + Luma3DS + GodMode9**.
 - **DSpico SD & USB UF2 Flashing**: Fetches `Pico_Loader_DSPICO.zip` and flashes **`DSpico_Hybrid_B9S-1.3_GCD.uf2`** directly onto mounted `RPI-RP2` RP2040 bootloader drives (with `UF2\n` header check + auto-reboot handling).
 - **M3 DS Real & Universal Flashcarts**: Stages M3 boot shims (`SYSTEM/g6dsload.*`), **AKMenu-Next**, **Pico-Launcher**, **Wood R4**, **TWiLight Menu++**, and **YSMenu** with **hard brick-risk guards** that refuse YSMenu installs on incompatible clones (`Ace3DS+`, `R4iLS`, `BL2CK`, `M3i Zero G003`, etc.).
-- **Built-In Lumen Switcher Manager**: One-click install of [Lumen](../lumen/README.md), side-by-side shell/version management, local `.nds` build import (such as [Aura Lite](../aura-lite/README.md) with themes), and startup hotkey assignment.
+- **Aura Preferred & Built-In Lumen Switcher**: Highlights **[Aura](../aura/README.md)** (3DS) and **[Aura Lite](../aura-lite/README.md)** (DS) as signature Aura setups with one-click verified SD staging (`/3ds/Aura/Aura.3dsx`, `/cias/Aura.cia`) plus [Lumen](../lumen/README.md) side-by-side shell switching.
 - **Resumable Streaming Backups & Integrity**: Atomic temp writes, SHA-256 read-back verification, AppleDouble (`._*`) FAT32 sweeps, and resumable full/essential card backups that refuse to write inside the source card.
-- **Wireless 3DS Push (`aura-lens push`)**: Streams `.cia`, `.nds`, `.json` themes, and `.bmp` covers straight over local Wi-Fi to [Aura](../aura/README.md) (`port 5000`) with CRC-32 verification and auto-install.
+- **Authenticated Wireless Push v2 (`aura-lens discover` / `push`)**: UDP LAN discovery (`5001`), 6-digit pairing code + `HMAC-SHA256` handshake, Tap-to-Accept confirmation on [Aura](../aura/README.md), and SHA-256 payload verification (`.cia`, `.nds`, `.json` themes, `.bmp` covers up to `4 GiB − 1`).
 
 ---
 
@@ -49,8 +49,9 @@ cargo run -p aura-lens-cli -- setup-switcher /Volumes/DSPICO dspico
 # Flash DSpico Hybrid UF2 firmware onto RP2040 BOOTSEL drive
 cargo run -p aura-lens-cli -- flash-uf2 /Volumes/RPI-RP2
 
-# Wirelessly push a .cia, .nds, cover, or theme pack straight to Aura on 3DS
-cargo run -p aura-lens-cli -- push 192.168.1.42 ./Game.cia
+# Discover open Aura 3DS Receive sheets on LAN, then push using its 6-digit Pairing Code
+cargo run -p aura-lens-cli -- discover
+cargo run -p aura-lens-cli -- push 192.168.1.42 ./Game.cia --code 482910
 ```
 
 ---

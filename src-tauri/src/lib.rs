@@ -16,7 +16,7 @@ use aura_lens_ops::github::{
     UpstreamCheckResult, check_and_fetch_upstream_for_target,
     stage_local_uf2 as host_stage_local_uf2,
 };
-use aura_lens_ops::push::{self, PushReport};
+use aura_lens_ops::push::{self, AuraStageReport, Discovered3ds, PushReport};
 use aura_lens_ops::switcher;
 use aura_lens_ops::volumes::{
     VolumeInfo, eject_volume as os_eject_volume, list_volumes as os_list_volumes,
@@ -400,14 +400,14 @@ async fn remove_shell(
 async fn push_file_to_3ds(
     app: AppHandle,
     host_port: String,
+    pairing_code: String,
     file_path: String,
-    auto_install_delete: bool,
 ) -> Result<PushReport, String> {
     let task = tauri::async_runtime::spawn_blocking(move || {
         push::push_file_to_3ds(
             &host_port,
+            &pairing_code,
             Path::new(&file_path),
-            auto_install_delete,
             |done, total| {
                 let _ = app.emit(
                     "aura-lens://progress",
@@ -427,10 +427,39 @@ async fn push_file_to_3ds(
             },
         )
     });
-    match tokio::time::timeout(Duration::from_secs(120), task).await {
+    match tokio::time::timeout(Duration::from_secs(180), task).await {
         Ok(Ok(res)) => res,
         Ok(Err(e)) => Err(format!("Push task panicked: {e}")),
         Err(_) => Err("Timed out pushing file to Aura on 3DS.".into()),
+    }
+}
+
+#[tauri::command]
+async fn discover_3ds_receivers() -> Result<Vec<Discovered3ds>, String> {
+    let task = tauri::async_runtime::spawn_blocking(|| {
+        push::discover_3ds_receivers(Duration::from_millis(1200))
+    });
+    match tokio::time::timeout(Duration::from_secs(5), task).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Err(format!("UDP discovery panicked: {e}")),
+        Err(_) => Err("Timed out scanning LAN for Aura 3DS receivers.".into()),
+    }
+}
+
+#[tauri::command]
+fn detect_local_aura_3ds_build() -> Option<(Option<String>, Option<String>)> {
+    push::detect_local_aura_3ds_build()
+}
+
+#[tauri::command]
+async fn stage_aura_3ds_to_sd(card_path: String) -> Result<AuraStageReport, String> {
+    let task = tauri::async_runtime::spawn_blocking(move || {
+        push::stage_aura_3ds_to_sd(Path::new(&card_path))
+    });
+    match tokio::time::timeout(Duration::from_secs(20), task).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Err(format!("Staging Aura 3DS panicked: {e}")),
+        Err(_) => Err("Timed out staging Aura 3DS onto SD card.".into()),
     }
 }
 
@@ -473,6 +502,9 @@ pub fn run() {
             save_switcher_config,
             remove_shell,
             push_file_to_3ds,
+            discover_3ds_receivers,
+            detect_local_aura_3ds_build,
+            stage_aura_3ds_to_sd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Aura Lens");

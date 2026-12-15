@@ -18,6 +18,7 @@
     runExecutePlan,
     runResumeBackupCard,
     saveConfigFile,
+    stageAura3dsToSd,
     stageLocalUf2,
   } from './lib/api';
   import type { ProposedPlan } from './lib/plans';
@@ -56,6 +57,9 @@
   let inspectError = $state<string | null>(null);
 
   let activeTab = $state<'overview' | 'switcher' | 'browse' | 'push3ds'>('overview');
+  let auraStageBusy = $state(false);
+  let auraStageNotice = $state<string | null>(null);
+  let auraStageError = $state<string | null>(null);
   let inventory = $state<CardInventory | null>(null);
   let browsing = $state(false);
   let browseError = $state<string | null>(null);
@@ -723,8 +727,34 @@
         {report}
         {targetOverride}
         {scanning}
+        auraBusy={auraStageBusy}
+        auraResultMessage={auraStageNotice}
+        auraResultError={auraStageError}
         onChangeTarget={(t) => selectedPath && selectCard(selectedPath, t)}
         onSelectPlan={handleSelectPlan}
+        onAuraAction={async (action) => {
+          if (action === 'open_switcher_aura_lite') {
+            activeTab = 'switcher';
+            scrollMainToTop();
+          } else if (action === 'open_push_3ds') {
+            activeTab = 'push3ds';
+            scrollMainToTop();
+          } else if (action === 'stage_aura_3ds' && selectedPath) {
+            auraStageBusy = true;
+            auraStageNotice = null;
+            auraStageError = null;
+            try {
+              const res = await stageAura3dsToSd(selectedPath);
+              const parts = [res.staged_3dsx_rel, res.staged_cia_rel].filter(Boolean);
+              auraStageNotice = `Staged ${parts.join(' and ')} (SHA-256 verified) — launch via Homebrew Launcher or install CIA on 3DS.`;
+              await selectCard(selectedPath, targetOverride);
+            } catch (err) {
+              auraStageError = err instanceof Error ? err.message : String(err);
+            } finally {
+              auraStageBusy = false;
+            }
+          }
+        }}
         onScrollTop={scrollMainToTop}
       />
     {:else}

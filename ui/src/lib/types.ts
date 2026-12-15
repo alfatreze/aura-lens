@@ -472,9 +472,23 @@ export interface PushReport {
   host_port: string;
   filename: string;
   kind: PushKind;
+  title_id: string | null;
   bytes_sent: number;
-  crc32: number;
+  sha256_hex: string;
   server_ack: string;
+}
+
+export interface Discovered3ds {
+  ip: string;
+  tcp_port: number;
+  model: string;
+}
+
+export interface AuraStageReport {
+  card_path: string;
+  staged_3dsx_rel: string | null;
+  staged_cia_rel: string | null;
+  sha256_verified: boolean;
 }
 
 export function formatBytes(bytes: number): string {

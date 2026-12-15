@@ -4,15 +4,24 @@
   import Button from '../ui/Button.svelte';
   import Icon from '../ui/Icon.svelte';
   import Spinner from '../ui/Spinner.svelte';
-  import { onProgress, pickPushFile, pushFileTo3ds } from '../api';
-  import { formatBytes, type ProgressEvent, type PushKind, type PushReport } from '../types';
+  import { discover3dsReceivers, onProgress, pickPushFile, pushFileTo3ds } from '../api';
+  import {
+    formatBytes,
+    type Discovered3ds,
+    type ProgressEvent,
+    type PushKind,
+    type PushReport,
+  } from '../types';
 
   const STORAGE_KEY_HOST = 'aura-lens:3ds-host-port';
 
   let hostPort = $state('192.168.1.42:5000');
+  let pairingCode = $state('');
   let filePath = $state('');
-  let autoInstallDelete = $state(true);
   let pushing = $state(false);
+  let scanningLan = $state(false);
+  let discovered = $state<Discovered3ds[]>([]);
+  let discoveryHint = $state<string | null>(null);
   let pushProgress = $state<ProgressEvent | null>(null);
   let pushError = $state<string | null>(null);
   let history = $state<PushReport[]>([]);
@@ -42,6 +51,10 @@
     const trimmed = raw.trim();
     if (!trimmed) return '';
     return trimmed.includes(':') ? trimmed : `${trimmed}:5000`;
+  }
+
+  function cleanPairingCode(raw: string): string {
+    return raw.replace(/\D+/g, '').slice(0, 6);
   }
 
   function inferKind(path: string): PushKind | null {
@@ -91,12 +104,32 @@
   let detectedKind = $derived(filePath.trim() ? inferKind(filePath) : null);
   let fileName = $derived(filePath.trim() ? filePath.split('/').pop() ?? filePath : '');
   let targetAddr = $derived(normalizedHostPort(hostPort));
-  let canPush = $derived(!pushing && targetAddr.length > 0 && detectedKind !== null);
+  let cleanCode = $derived(cleanPairingCode(pairingCode));
+  let codeValid = $derived(cleanCode.length === 6);
+  let canPush = $derived(!pushing && targetAddr.length > 0 && codeValid && detectedKind !== null);
   let progressPct = $derived(
     pushProgress && pushProgress.bytes_total > 0
       ? Math.min(100, Math.round((pushProgress.bytes_done / pushProgress.bytes_total) * 100))
       : 0,
   );
+
+  async function handleDiscover() {
+    scanningLan = true;
+    discoveryHint = null;
+    try {
+      const list = await discover3dsReceivers();
+      discovered = list;
+      if (list.length === 0) {
+        discoveryHint = 'No open Receive sheets responded on UDP 5001. Open Installer → Mac Push → Open Receive Sheet on your 3DS.';
+      } else if (list.length === 1) {
+        hostPort = `${list[0].ip}:${list[0].tcp_port}`;
+      }
+    } catch (err) {
+      discoveryHint = err instanceof Error ? err.message : String(err);
+    } finally {
+      scanningLan = false;
+    }
+  }
 
   async function handleBrowseFile() {
     pushError = null;
@@ -118,11 +151,7 @@
       } catch {
         // Ignore storage write errors.
       }
-      const report = await pushFileTo3ds(
-        addr,
-        filePath.trim(),
-        detectedKind === 'cia' ? autoInstallDelete : false,
-      );
+      const report = await pushFileTo3ds(addr, cleanCode, filePath.trim());
       history = [report, ...history].slice(0, 8);
     } catch (err) {
       pushError = err instanceof Error ? err.message : String(err);
@@ -135,25 +164,50 @@
 <div class="push-layout view-enter">
   <section class="card hero-card">
     <div class="hero-copy">
-      <div class="eyebrow">Aura Wi-Fi Transfer</div>
+      <div class="eyebrow">Aura Wi-Fi Push v2 · Paired &amp; Authenticated</div>
       <h2>Push Packages &amp; Themes to 3DS</h2>
       <p class="muted">
-        Send <span class="mono">.cia</span> installers, <span class="mono">.nds</span> ROMs, themes, or cover art straight to
-        Aura on your Nintendo 3DS over local Wi-Fi — no SD card removal required.
+        Uses UDP LAN discovery, a 6-digit Pairing Code with <span class="mono">HMAC-SHA256</span>, and Tap-to-Accept confirmation on your 3DS.
       </p>
     </div>
-    <div class="hero-hint">
-      <div class="hint-chip">
-        <Icon name="sparkles" size={14} />
-        <span>Open <strong>Installer → Mac Push</strong> on 3DS to see its IP</span>
-      </div>
+    <div class="hero-actions">
+      <Button variant="secondary" size="sm" loading={scanningLan} disabled={pushing} onclick={handleDiscover}>
+        {#if !scanningLan}
+          <Icon name="refresh" size={14} />
+        {/if}
+        {scanningLan ? 'Scanning LAN…' : 'Scan LAN for 3DS'}
+      </Button>
     </div>
   </section>
+
+  {#if discovered.length > 0 || discoveryHint}
+    <section class="card discovery-card">
+      {#if discovered.length > 0}
+        <div class="eyebrow">Active 3DS Receive Sheets</div>
+        <div class="discovered-row">
+          {#each discovered as d}
+            <button
+              type="button"
+              class={`disc-chip ${targetAddr === `${d.ip}:${d.tcp_port}` ? 'active' : ''}`}
+              onclick={() => (hostPort = `${d.ip}:${d.tcp_port}`)}
+            >
+              <Icon name="sparkles" size={13} />
+              <span><strong>{d.model}</strong></span>
+              <span class="mono">{d.ip}:{d.tcp_port}</span>
+            </button>
+          {/each}
+        </div>
+      {/if}
+      {#if discoveryHint}
+        <p class="muted" style="margin: 0; font-size: 12.5px;">{discoveryHint}</p>
+      {/if}
+    </section>
+  {/if}
 
   <section class="card form-card">
     <div class="form-grid">
       <div class="field-block">
-        <label class="field-label" for="push-host-port">3DS Address (IP or IP:Port)</label>
+        <label class="field-label" for="push-host-port">3DS Address (IP:Port)</label>
         <input
           id="push-host-port"
           class="input mono"
@@ -162,11 +216,26 @@
           placeholder="192.168.1.42:5000"
           disabled={pushing}
         />
-        <span class="field-help">Defaults to Aura port <span class="mono">5000</span> if omitted.</span>
+        <span class="field-help">TCP port <span class="mono">5000</span> (UDP discovery on <span class="mono">5001</span>).</span>
       </div>
 
       <div class="field-block">
-        <label class="field-label" for="push-file-path">File to Transfer</label>
+        <label class="field-label" for="push-pairing-code">6-Digit Pairing Code</label>
+        <input
+          id="push-pairing-code"
+          class="input mono code-input"
+          type="text"
+          inputmode="numeric"
+          maxlength={7}
+          bind:value={pairingCode}
+          placeholder="123456"
+          disabled={pushing}
+        />
+        <span class="field-help">Shown inside Aura → Installer → Mac Push when the Receive Sheet is open.</span>
+      </div>
+
+      <div class="field-block field-wide">
+        <label class="field-label" for="push-file-path">File to Transfer (up to 4 GiB − 1)</label>
         <div class="file-row">
           <input
             id="push-file-path"
@@ -192,17 +261,14 @@
       </div>
     </div>
 
-    {#if detectedKind === 'cia'}
-      <label class="toggle-row">
-        <input type="checkbox" bind:checked={autoInstallDelete} disabled={pushing} />
-        <div>
-          <strong>Auto-install on 3DS and remove temporary CIA</strong>
-          <div class="muted" style="font-size: 12px;">
-            Instructs Aura to queue immediate AM installation after CRC32 verification and clean up the staged <span class="mono">.cia</span>.
-          </div>
-        </div>
-      </label>
-    {/if}
+    <div class="notice info">
+      <div class="notice-row">
+        <span class="notice-icon"><Icon name="shield-check" size={16} /></span>
+        <span>
+          Your 3DS will prompt you to <strong>Accept</strong> (filename, Title ID &amp; size) before payload bytes stream, and lets you choose on-console whether to keep or delete temporary <span class="mono">.cia</span> files.
+        </span>
+      </div>
+    </div>
 
     {#if pushError}
       <div class="notice danger">
@@ -218,7 +284,9 @@
         <div class="progress-head">
           <span class="progress-title">
             <Spinner size={14} />
-            Sending {fileName} to <span class="mono">{targetAddr}</span>…
+            {pushProgress && pushProgress.bytes_total > 0
+              ? `Streaming ${fileName} to ${targetAddr}…`
+              : `Waiting for Tap-to-Accept on ${targetAddr}…`}
           </span>
           <span class="mono">{progressPct}%</span>
         </div>
@@ -238,7 +306,7 @@
         {#if !pushing}
           <Icon name="download" size={15} />
         {/if}
-        {pushing ? 'Transferring…' : `Push to ${targetAddr || '3DS'}`}
+        {pushing ? 'Transferring…' : codeValid ? `Authenticate & Push to ${targetAddr}` : 'Enter 6-Digit Code'}
       </Button>
     </div>
   </section>
@@ -246,7 +314,7 @@
   {#if history.length > 0}
     <section class="card">
       <div class="eyebrow">Session Transfers</div>
-      <h3>Completed Pushes</h3>
+      <h3>Verified Push v2 History</h3>
       <div class="history-list">
         {#each history as item}
           <div class="history-item">
@@ -255,9 +323,12 @@
                 <Icon name="check-circle" size={15} />
                 <strong>{item.filename}</strong>
                 <Badge tone={kindTone(item.kind)}>{kindLabel(item.kind)}</Badge>
+                {#if item.title_id}
+                  <Badge tone="neutral">{item.title_id}</Badge>
+                {/if}
               </div>
               <div class="history-sub mono muted">
-                {item.host_port} · {formatBytes(item.bytes_sent)} · CRC32 0x{item.crc32.toString(16).padStart(8, '0')}
+                {item.host_port} · {formatBytes(item.bytes_sent)} · SHA-256 {item.sha256_hex.slice(0, 12)}…
               </div>
             </div>
             <span class="ack-pill mono">{item.server_ack}</span>
@@ -284,22 +355,43 @@
   }
 
   .hero-copy {
-    max-width: 600px;
+    max-width: 580px;
   }
 
   .hero-copy h2 {
     margin: 4px 0 6px;
   }
 
-  .hint-chip {
+  .discovery-card {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .discovered-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .disc-chip {
     display: inline-flex;
     align-items: center;
     gap: 8px;
-    padding: 8px 12px;
+    padding: 7px 12px;
     border-radius: 999px;
-    background: var(--bg-soft, rgba(255, 255, 255, 0.05));
     border: 1px solid var(--border);
+    background: var(--bg-subtle);
+    color: var(--text);
+    font: inherit;
     font-size: 12.5px;
+    cursor: pointer;
+  }
+
+  .disc-chip.active {
+    border-color: var(--accent);
+    background: var(--accent-soft-bg);
+    color: var(--accent-soft-text);
   }
 
   .form-card {
@@ -310,12 +402,16 @@
 
   .form-grid {
     display: grid;
-    grid-template-columns: minmax(220px, 280px) minmax(0, 1fr);
+    grid-template-columns: minmax(200px, 1fr) minmax(180px, 220px);
     gap: 16px;
     align-items: start;
   }
 
-  @media (max-width: 760px) {
+  .field-wide {
+    grid-column: 1 / -1;
+  }
+
+  @media (max-width: 720px) {
     .form-grid {
       grid-template-columns: 1fr;
     }
@@ -334,7 +430,13 @@
 
   .field-help {
     font-size: 12px;
-    color: var(--text-muted, var(--muted));
+    color: var(--text-muted);
+  }
+
+  .code-input {
+    letter-spacing: 0.18em;
+    font-size: 15px;
+    font-weight: 650;
   }
 
   .file-row {
@@ -355,21 +457,6 @@
     font-size: 12px;
   }
 
-  .toggle-row {
-    display: flex;
-    align-items: flex-start;
-    gap: 10px;
-    padding: 10px 12px;
-    border-radius: 10px;
-    border: 1px solid var(--border);
-    background: var(--bg-soft, rgba(255, 255, 255, 0.03));
-    cursor: pointer;
-  }
-
-  .toggle-row input {
-    margin-top: 3px;
-  }
-
   .progress-panel {
     display: flex;
     flex-direction: column;
@@ -377,7 +464,7 @@
     padding: 12px;
     border-radius: 10px;
     border: 1px solid var(--border);
-    background: var(--bg-soft, rgba(255, 255, 255, 0.03));
+    background: var(--bg-subtle);
   }
 
   .progress-head {
@@ -444,6 +531,7 @@
     align-items: center;
     gap: 8px;
     font-size: 13.5px;
+    flex-wrap: wrap;
   }
 
   .history-sub {

@@ -16,6 +16,7 @@ import {
   mockShellCatalog,
 } from './mockApi';
 import type {
+  AuraStageReport,
   BackupMode,
   BackupReport,
   BootHotkey,
@@ -26,6 +27,7 @@ import type {
   ConsoleCheckInput,
   ConsoleModel,
   DeviceTarget,
+  Discovered3ds,
   ExecutionReport,
   MigrationPhaseId,
   MigrationPlan,
@@ -330,8 +332,8 @@ export async function pickPushFile(): Promise<string | null> {
 
 export async function pushFileTo3ds(
   hostPort: string,
+  pairingCode: string,
   filePath: string,
-  autoInstallDelete: boolean,
 ): Promise<PushReport> {
   const filename = filePath.split('/').pop() ?? filePath;
   if (!isTauriRuntime()) {
@@ -339,14 +341,39 @@ export async function pushFileTo3ds(
       host_port: hostPort,
       filename,
       kind: 'cia',
+      title_id: '000400000A0A0000',
       bytes_sent: 1048576,
-      crc32: 0x9e3779b9,
-      server_ack: 'OK (mock Aura Push)',
+      sha256_hex: '4f8d2b1c9e70a3126b44d19f22c8103a8b55d601e4a7f90c231b00aa12345678',
+      server_ack: 'OK (mock Push v2)',
     };
   }
   return invoke<PushReport>('push_file_to_3ds', {
     hostPort,
+    pairingCode,
     filePath,
-    autoInstallDelete,
   });
+}
+
+export async function discover3dsReceivers(): Promise<Discovered3ds[]> {
+  if (!isTauriRuntime()) {
+    return [{ ip: '192.168.1.42', tcp_port: 5000, model: 'New 3DS (Mock)' }];
+  }
+  return invoke<Discovered3ds[]>('discover_3ds_receivers');
+}
+
+export async function detectLocalAura3dsBuild(): Promise<[string | null, string | null] | null> {
+  if (!isTauriRuntime()) return ['/mock/Aura.3dsx', '/mock/Aura.cia'];
+  return invoke<[string | null, string | null] | null>('detect_local_aura_3ds_build');
+}
+
+export async function stageAura3dsToSd(cardPath: string): Promise<AuraStageReport> {
+  if (!isTauriRuntime()) {
+    return {
+      card_path: cardPath,
+      staged_3dsx_rel: '3ds/Aura/Aura.3dsx',
+      staged_cia_rel: 'cias/Aura.cia',
+      sha256_verified: true,
+    };
+  }
+  return invoke<AuraStageReport>('stage_aura_3ds_to_sd', { cardPath });
 }

@@ -19,8 +19,12 @@
     report: CardReport;
     targetOverride: DeviceTarget | null;
     scanning?: boolean;
+    auraBusy?: boolean;
+    auraResultMessage?: string | null;
+    auraResultError?: string | null;
     onChangeTarget: (target: DeviceTarget | null) => void;
     onSelectPlan: (plan: ProposedPlan) => void;
+    onAuraAction?: (action: NonNullable<ProposedPlan['auraAction']>, plan: ProposedPlan) => void;
     onScrollTop?: () => void;
   }
 
@@ -28,8 +32,12 @@
     report,
     targetOverride,
     scanning = false,
+    auraBusy = false,
+    auraResultMessage = null,
+    auraResultError = null,
     onChangeTarget,
     onSelectPlan,
+    onAuraAction,
     onScrollTop,
   }: Props = $props();
 
@@ -589,19 +597,41 @@
             {/if}
           </div>
 
+          {#if auraResultMessage}
+            <div class="notice info" style="margin-bottom: 12px;">
+              <div class="notice-row">
+                <span class="notice-icon"><Icon name="check-circle" size={16} /></span>
+                <span>{auraResultMessage}</span>
+              </div>
+            </div>
+          {/if}
+          {#if auraResultError}
+            <div class="notice danger" style="margin-bottom: 12px;">
+              <div class="notice-row">
+                <span class="notice-icon"><Icon name="warning" size={16} /></span>
+                <span>{auraResultError}</span>
+              </div>
+            </div>
+          {/if}
+
           {#if viewMode === 'cards' || plans.length < 2}
             <div class="plans-grid">
               {#each plans as plan}
-                <article class={`card plan-card ${plan.recommended ? 'recommended' : ''}`}>
+                <article class={`card plan-card ${plan.recommended ? 'recommended' : ''} ${plan.isAuraSignature ? 'aura-signature' : ''}`}>
                   <div class="plan-main">
-                    <figure class="plan-preview">
+                    <figure class={`plan-preview ${plan.isAuraSignature ? 'aura-preview' : ''}`}>
                       <img src={plan.previewImage} alt={plan.previewCaption} loading="lazy" />
                       <figcaption>{plan.previewCaption}</figcaption>
                     </figure>
 
                     <div class="plan-badges">
                       <div class="pill-row">
-                        {#if plan.isInstalled}
+                        {#if plan.isAuraSignature}
+                          <span class="aura-preferred-pill">
+                            <Icon name="sparkles" size={11} />
+                            <span>{plan.signatureBadge ?? 'Aura Preferred'}</span>
+                          </span>
+                        {:else if plan.isInstalled}
                           <Badge tone="accent">Installed · Update</Badge>
                         {:else if plan.isSwitch}
                           <Badge tone="info">Switch Kernel</Badge>
@@ -610,7 +640,7 @@
                         {:else}
                           <Badge>Alternative</Badge>
                         {/if}
-                        {#if plan.recommended && (plan.isInstalled || plan.isSwitch)}
+                        {#if plan.recommended && (plan.isInstalled || plan.isSwitch) && !plan.isAuraSignature}
                           <Badge tone="neutral">Default</Badge>
                         {/if}
                       </div>
@@ -693,16 +723,37 @@
                   </div>
 
                   <div class="plan-footer">
-                    <Button variant={plan.recommended ? 'primary' : 'secondary'} size="md" onclick={() => onSelectPlan(plan)}>
-                      {plan.isInstalled
-                        ? 'Update Current Kernel'
-                        : plan.isSwitch
-                          ? 'Migrate to This Kernel'
-                          : plan.recommended
-                            ? 'Start Recommended Option'
-                            : 'Choose This Option'}
-                      <Icon name="arrow-right" size={15} />
-                    </Button>
+                    {#if plan.isAuraSignature && plan.auraAction && onAuraAction}
+                      <button
+                        type="button"
+                        class="aura-cta-btn"
+                        disabled={auraBusy}
+                        onclick={() => onAuraAction(plan.auraAction!, plan)}
+                      >
+                        <Icon name="sparkles" size={15} />
+                        <span>
+                          {auraBusy
+                            ? 'Staging Aura…'
+                            : plan.auraAction === 'stage_aura_3ds'
+                              ? 'Install Aura on 3DS SD'
+                              : plan.auraAction === 'open_switcher_aura_lite'
+                                ? 'Open Aura Lite in Lumen'
+                                : 'Open Push to 3DS'}
+                        </span>
+                        <Icon name="arrow-right" size={15} />
+                      </button>
+                    {:else}
+                      <Button variant={plan.recommended ? 'primary' : 'secondary'} size="md" onclick={() => onSelectPlan(plan)}>
+                        {plan.isInstalled
+                          ? 'Update Current Kernel'
+                          : plan.isSwitch
+                            ? 'Migrate to This Kernel'
+                            : plan.recommended
+                              ? 'Start Recommended Option'
+                              : 'Choose This Option'}
+                        <Icon name="arrow-right" size={15} />
+                      </Button>
+                    {/if}
                   </div>
                 </article>
               {/each}
@@ -723,10 +774,15 @@
                   </thead>
                   <tbody>
                     {#each plans as plan}
-                      <tr class={plan.recommended ? 'row-rec' : ''}>
+                      <tr class={`${plan.recommended ? 'row-rec' : ''} ${plan.isAuraSignature ? 'row-aura' : ''}`}>
                         <td>
                           <div class="table-title">{plan.title}</div>
-                          {#if plan.isInstalled}
+                          {#if plan.isAuraSignature}
+                            <span class="aura-preferred-pill">
+                              <Icon name="sparkles" size={10} />
+                              <span>Aura Preferred</span>
+                            </span>
+                          {:else if plan.isInstalled}
                             <Badge tone="accent">Installed</Badge>
                           {:else if plan.isSwitch}
                             <Badge tone="info">Switch</Badge>
@@ -739,9 +795,20 @@
                         <td>{plan.keyStrength}</td>
                         <td class="muted">{plan.tradeoffSummary}</td>
                         <td class="table-cta">
-                          <Button variant={plan.recommended ? 'primary' : 'secondary'} size="sm" onclick={() => onSelectPlan(plan)}>
-                            {plan.isSwitch ? 'Migrate' : plan.isInstalled ? 'Update' : 'Select'}
-                          </Button>
+                          {#if plan.isAuraSignature && plan.auraAction && onAuraAction}
+                            <button
+                              type="button"
+                              class="aura-cta-btn aura-cta-sm"
+                              disabled={auraBusy}
+                              onclick={() => onAuraAction(plan.auraAction!, plan)}
+                            >
+                              {auraBusy ? 'Staging…' : 'Install Aura'}
+                            </button>
+                          {:else}
+                            <Button variant={plan.recommended ? 'primary' : 'secondary'} size="sm" onclick={() => onSelectPlan(plan)}>
+                              {plan.isSwitch ? 'Migrate' : plan.isInstalled ? 'Update' : 'Select'}
+                            </Button>
+                          {/if}
                         </td>
                       </tr>
                     {/each}
@@ -1290,6 +1357,86 @@
   .plan-card.recommended {
     border-color: var(--accent-soft-border);
     box-shadow: 0 2px 14px var(--shadow);
+  }
+
+  .plan-card.aura-signature {
+    position: relative;
+    overflow: hidden;
+    border: 1.5px solid rgba(255, 118, 178, 0.55);
+    background: linear-gradient(
+      145deg,
+      rgba(255, 118, 178, 0.11) 0%,
+      rgba(146, 114, 255, 0.08) 52%,
+      var(--bg-surface) 100%
+    );
+    box-shadow:
+      0 8px 26px rgba(255, 105, 175, 0.14),
+      inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  }
+
+  .plan-card.aura-signature::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 3px;
+    background: linear-gradient(90deg, #ff6fa8 0%, #b892ff 50%, #63dce8 100%);
+  }
+
+  .aura-preview {
+    border-color: rgba(255, 118, 178, 0.38);
+  }
+
+  .aura-preferred-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    color: #fff;
+    background: linear-gradient(135deg, #f45b9a 0%, #8b5cf6 100%);
+    box-shadow: 0 2px 8px rgba(244, 91, 154, 0.28);
+  }
+
+  .aura-cta-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    border: none;
+    border-radius: 9px;
+    padding: 9px 16px;
+    font: inherit;
+    font-size: 13.5px;
+    font-weight: 650;
+    color: #fff;
+    background: linear-gradient(135deg, #f45b9a 0%, #8b5cf6 100%);
+    box-shadow: 0 4px 14px rgba(244, 91, 154, 0.30);
+    cursor: pointer;
+    transition: transform 130ms ease, filter 130ms ease, opacity 130ms ease;
+  }
+
+  .aura-cta-btn:hover:not(:disabled) {
+    filter: brightness(1.06);
+    transform: translateY(-1px);
+  }
+
+  .aura-cta-btn:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+  }
+
+  .aura-cta-sm {
+    padding: 6px 12px;
+    font-size: 12px;
+  }
+
+  .row-aura {
+    background: rgba(255, 118, 178, 0.06);
   }
 
   .plan-preview {

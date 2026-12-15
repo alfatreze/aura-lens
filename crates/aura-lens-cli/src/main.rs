@@ -22,7 +22,8 @@ USAGE:
   aura-lens plan <card_path> --phase <phase1|phase2|phase3|update-luma> [--boots-to-home-menu] [--firmware <ver>] [--cleanup] [--json]
   aura-lens setup-switcher <card_path> <dspico|m3ds>
   aura-lens flash-uf2 <uf2_volume>
-  aura-lens push <3ds_ip[:5000]> <file_path> [--keep-cia]
+  aura-lens discover
+  aura-lens push <3ds_ip[:5000]> <file_path> --code <6-digits>
   aura-lens --help
 "
     );
@@ -396,21 +397,45 @@ fn main() {
                 process::exit(1);
             }
         }
+        "discover" => {
+            match push::discover_3ds_receivers(std::time::Duration::from_millis(1200)) {
+                Ok(found) if found.is_empty() => {
+                    println!("No open Aura 3DS Receive sheets responded on UDP 5001.");
+                }
+                Ok(found) => {
+                    for d in found {
+                        println!("{}:{} ({})", d.ip, d.tcp_port, d.model);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    process::exit(1);
+                }
+            }
+        }
         "push" => {
             let (Some(host_arg), Some(file_arg)) = (args.get(1), args.get(2)) else {
                 print_help();
                 process::exit(2);
             };
-            let keep_cia = args.iter().any(|a| a == "--keep-cia");
-            match push::push_file_to_3ds(host_arg, Path::new(file_arg), !keep_cia, |done, total| {
+            let code_arg = args
+                .windows(2)
+                .find(|w| w[0] == "--code")
+                .map(|w| w[1].as_str())
+                .unwrap_or("");
+            if !push::is_valid_pairing_code(code_arg) {
+                eprintln!("Error: Missing or invalid --code <6-digits> shown on the 3DS Receive sheet.");
+                process::exit(2);
+            }
+            match push::push_file_to_3ds(host_arg, code_arg, Path::new(file_arg), |done, total| {
                 if done == total {
-                    println!("Uploaded {done}/{total} bytes — waiting for Aura 3DS ACK...");
+                    println!("Uploaded {done}/{total} bytes — verifying SHA-256 on Aura 3DS...");
                 }
             }) {
                 Ok(rep) => {
                     println!(
-                        "Pushed {} ({:?}, {} bytes, crc32={:08X}) -> {} [{}]",
-                        rep.filename, rep.kind, rep.bytes_sent, rep.crc32, rep.host_port, rep.server_ack
+                        "Pushed {} ({:?}, {} bytes, sha256={}) -> {} [{}]",
+                        rep.filename, rep.kind, rep.bytes_sent, rep.sha256_hex, rep.host_port, rep.server_ack
                     );
                 }
                 Err(e) => {

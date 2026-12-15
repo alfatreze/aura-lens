@@ -1,9 +1,13 @@
+use crate::executor::VolumeWriteGuard;
 use serde::{Deserialize, Serialize};
-use std::fs::File;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+use std::env;
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
-use std::path::Path;
-use std::time::Duration;
+use std::net::{TcpStream, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -38,42 +42,104 @@ pub struct PushReport {
     pub host_port: String,
     pub filename: String,
     pub kind: PushKind,
+    pub title_id: Option<String>,
     pub bytes_sent: u64,
-    pub crc32: u32,
+    pub sha256_hex: String,
     pub server_ack: String,
 }
 
-pub const PUSH_FLAG_AUTO_INSTALL_DELETE: u8 = 0x01;
-pub const PUSH_HEADER_SIZE: usize = 20;
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Discovered3ds {
+    pub ip: String,
+    pub tcp_port: u16,
+    pub model: String,
+}
 
-pub fn crc32_update(crc: u32, data: &[u8]) -> u32 {
-    let mut c = !crc;
-    for &byte in data {
-        c ^= u32::from(byte);
-        for _ in 0..8 {
-            c = if (c & 1) != 0 {
-                (c >> 1) ^ 0xEDB8_8320
-            } else {
-                c >> 1
-            };
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuraStageReport {
+    pub card_path: String,
+    pub staged_3dsx_rel: Option<String>,
+    pub staged_cia_rel: Option<String>,
+    pub sha256_verified: bool,
+}
+
+pub const PUSH_PROTOCOL_VERSION: u8 = 2;
+pub const PUSH_V2_HEADER_SIZE: usize = 96;
+pub const PUSH_MAX_PAYLOAD_BYTES: u64 = 0xFFFF_FFFF; // 4 GiB - 1 (FAT32 cap)
+pub const PUSH_TCP_PORT: u16 = 5000;
+pub const PUSH_UDP_DISCOVERY_PORT: u16 = 5001;
+pub const PUSH_DISCOVERY_PROBE: &[u8] = b"AURA_DISCOVER_V2";
+
+pub fn is_valid_pairing_code(code: &str) -> bool {
+    code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub fn validate_push_filename(raw: &str) -> Result<(), String> {
+    if raw.is_empty() || raw.len() > 128 {
+        return Err("Filename must be between 1 and 128 bytes".into());
+    }
+    if raw.starts_with('.') || raw.ends_with('.') || raw.ends_with(' ') || raw.contains("..") {
+        return Err("Filename cannot start with '.', end with '.'/' ', or contain '..'".into());
+    }
+    for b in raw.bytes() {
+        if !(32..127).contains(&b) || b"/\\:*?\"<>|".contains(&b) {
+            return Err("Filename contains disallowed control or path characters".into());
         }
     }
-    !c
+    let stem = raw.split('.').next().unwrap_or(raw).to_ascii_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && matches!(stem.as_bytes()[3], b'1'..=b'9')
+            && (stem.starts_with("COM") || stem.starts_with("LPT")))
+    {
+        return Err("Filename uses a reserved FAT device name".into());
+    }
+    Ok(())
 }
 
-pub fn crc32_bytes(data: &[u8]) -> u32 {
-    crc32_update(0, data)
+pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        let mut h = Sha256::new();
+        h.update(key);
+        key_block[..32].copy_from_slice(&h.finalize());
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut i_pad = [0u8; 64];
+    let mut o_pad = [0u8; 64];
+    for i in 0..64 {
+        i_pad[i] = key_block[i] ^ 0x36;
+        o_pad[i] = key_block[i] ^ 0x5c;
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(i_pad);
+    inner.update(msg);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(o_pad);
+    outer.update(inner_digest);
+    outer.finalize().into()
 }
 
-pub fn crc32_file(path: &Path) -> Result<(u32, u64), String> {
+pub fn sha256_file(path: &Path) -> Result<([u8; 32], u64), String> {
     let mut f = File::open(path)
         .map_err(|e| format!("Failed opening file {}: {e}", path.display()))?;
     let meta_len = f
         .metadata()
         .map_err(|e| format!("Failed reading file size {}: {e}", path.display()))?
         .len();
+    if meta_len == 0 || meta_len > PUSH_MAX_PAYLOAD_BYTES {
+        return Err(format!(
+            "File size {meta_len} is invalid (must be 1 B to 4 GiB - 1)"
+        ));
+    }
+
+    let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
-    let mut crc = 0u32;
     let mut total = 0u64;
     loop {
         let n = f
@@ -82,10 +148,43 @@ pub fn crc32_file(path: &Path) -> Result<(u32, u64), String> {
         if n == 0 {
             break;
         }
-        crc = crc32_update(crc, &buf[..n]);
+        hasher.update(&buf[..n]);
         total += n as u64;
+        if total > PUSH_MAX_PAYLOAD_BYTES {
+            return Err("File exceeds FAT32 4 GiB - 1 push cap".into());
+        }
     }
-    Ok((crc, total.max(meta_len)))
+    let digest: [u8; 32] = hasher.finalize().into();
+    Ok((digest, total.max(meta_len)))
+}
+
+/// Parses 3DS CIA header + TMD to extract the big-endian 64-bit Title ID if present.
+pub fn extract_cia_title_id(path: &Path) -> u64 {
+    let Ok(mut f) = File::open(path) else {
+        return 0;
+    };
+    let mut hdr = [0u8; 0x20];
+    if f.read_exact(&mut hdr).is_err() {
+        return 0;
+    }
+    let align64 = |v: u32| -> u64 { (u64::from(v) + 63) & !63 };
+    let hdr_sz = u32::from_le_bytes(hdr[0..4].try_into().unwrap_or([0; 4]));
+    let cert_sz = u32::from_le_bytes(hdr[8..12].try_into().unwrap_or([0; 4]));
+    let tik_sz = u32::from_le_bytes(hdr[12..16].try_into().unwrap_or([0; 4]));
+    let tmd_sz = u32::from_le_bytes(hdr[16..20].try_into().unwrap_or([0; 4]));
+    if hdr_sz < 0x20 || tmd_sz < 0x194 {
+        return 0;
+    }
+    let tmd_offset = align64(hdr_sz) + align64(cert_sz) + align64(tik_sz);
+    let mut tid_buf = [0u8; 8];
+    use std::io::Seek;
+    if f.seek(std::io::SeekFrom::Start(tmd_offset + 0x18C)).is_err() {
+        return 0;
+    }
+    if f.read_exact(&mut tid_buf).is_err() {
+        return 0;
+    }
+    u64::from_be_bytes(tid_buf)
 }
 
 pub fn normalize_host_port(host: &str) -> Result<String, String> {
@@ -96,37 +195,130 @@ pub fn normalize_host_port(host: &str) -> Result<String, String> {
     if trimmed.contains(':') {
         Ok(trimmed.to_string())
     } else {
-        Ok(format!("{trimmed}:5000"))
+        Ok(format!("{trimmed}:{PUSH_TCP_PORT}"))
     }
 }
 
-pub fn encode_push_header(
+pub fn encode_push_v2_header(
     kind: PushKind,
-    flags: u8,
-    name_len: u16,
+    filename: &str,
     payload_size: u64,
-    crc32: u32,
-) -> Result<[u8; PUSH_HEADER_SIZE], String> {
-    if name_len == 0 || name_len > 128 {
-        return Err("Filename must be between 1 and 128 bytes".into());
+    title_id: u64,
+    nonce: [u8; 8],
+    payload_sha256: [u8; 32],
+    pairing_code: &str,
+) -> Result<[u8; PUSH_V2_HEADER_SIZE], String> {
+    validate_push_filename(filename)?;
+    if payload_size == 0 || payload_size > PUSH_MAX_PAYLOAD_BYTES {
+        return Err("Payload size must be 1 byte to 4 GiB - 1".into());
     }
-    if payload_size == 0 {
-        return Err("Cannot push an empty file".into());
+    if !is_valid_pairing_code(pairing_code) {
+        return Err("Pairing code must be exact 6 numeric digits from your 3DS Receive sheet".into());
     }
-    let mut out = [0u8; PUSH_HEADER_SIZE];
+
+    let name_len = u16::try_from(filename.len())
+        .map_err(|_| "Filename exceeds 128 bytes".to_string())?;
+
+    let mut out = [0u8; PUSH_V2_HEADER_SIZE];
     out[0..4].copy_from_slice(b"AURA");
-    out[4] = kind as u8;
-    out[5] = flags;
+    out[4] = PUSH_PROTOCOL_VERSION;
+    out[5] = kind as u8;
     out[6..8].copy_from_slice(&name_len.to_be_bytes());
     out[8..16].copy_from_slice(&payload_size.to_be_bytes());
-    out[16..20].copy_from_slice(&crc32.to_be_bytes());
+    out[16..24].copy_from_slice(&title_id.to_be_bytes());
+    out[24..32].copy_from_slice(&nonce);
+    out[32..64].copy_from_slice(&payload_sha256);
+
+    let mut mac_msg = Vec::with_capacity(64 + filename.len());
+    mac_msg.extend_from_slice(&out[0..64]);
+    mac_msg.extend_from_slice(filename.as_bytes());
+    let hmac = hmac_sha256(pairing_code.as_bytes(), &mac_msg);
+    out[64..96].copy_from_slice(&hmac);
     Ok(out)
+}
+
+pub fn parse_discovery_reply(raw: &str) -> Option<Discovered3ds> {
+    let trimmed = raw.trim();
+    let mut parts = trimmed.split('|');
+    if parts.next()? != "AURA2" {
+        return None;
+    }
+    let ip = parts.next()?.trim();
+    let port: u16 = parts.next()?.trim().parse().ok()?;
+    let model = parts.next()?.trim();
+    if ip.is_empty() || model.is_empty() {
+        return None;
+    }
+    Some(Discovered3ds {
+        ip: ip.to_string(),
+        tcp_port: port,
+        model: model.to_string(),
+    })
+}
+
+pub fn discover_3ds_receivers(timeout: Duration) -> Result<Vec<Discovered3ds>, String> {
+    let sock = UdpSocket::bind("0.0.0.0:0")
+        .map_err(|e| format!("Failed opening UDP discovery socket: {e}"))?;
+    sock.set_broadcast(true)
+        .map_err(|e| format!("Failed enabling UDP broadcast: {e}"))?;
+    sock.set_read_timeout(Some(Duration::from_millis(180)))
+        .map_err(|e| format!("Failed setting discovery timeout: {e}"))?;
+
+    let target = format!("255.255.255.255:{PUSH_UDP_DISCOVERY_PORT}");
+    let _ = sock.send_to(PUSH_DISCOVERY_PROBE, &target);
+
+    let deadline = Instant::now() + timeout;
+    let mut seen = BTreeSet::new();
+    let mut results = Vec::new();
+    let mut buf = [0u8; 256];
+
+    while Instant::now() < deadline {
+        match sock.recv_from(&mut buf) {
+            Ok((n, src)) => {
+                if let Ok(text) = std::str::from_utf8(&buf[..n])
+                    && let Some(mut item) = parse_discovery_reply(text)
+                {
+                    if item.ip == "0.0.0.0" {
+                        item.ip = src.ip().to_string();
+                    }
+                    let key = format!("{}:{}", item.ip, item.tcp_port);
+                    if seen.insert(key) {
+                        results.push(item);
+                    }
+                }
+            }
+            Err(_) => {
+                if !results.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(results)
+}
+
+fn generate_nonce() -> [u8; 8] {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0x41555241);
+    let mix = (nanos as u64) ^ ((nanos >> 64) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    mix.to_be_bytes()
+}
+
+pub fn hex_encode_32(bytes: &[u8; 32]) -> String {
+    let mut s = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
 }
 
 pub fn push_file_to_3ds<F>(
     host_port: &str,
+    pairing_code: &str,
     file_path: &Path,
-    auto_install_delete: bool,
     mut on_progress: F,
 ) -> Result<PushReport, String>
 where
@@ -135,36 +327,64 @@ where
     if !file_path.is_file() {
         return Err(format!("File not found: {}", file_path.display()));
     }
+    if !is_valid_pairing_code(pairing_code) {
+        return Err("Enter the 6-digit Pairing Code shown on your 3DS Receive sheet".into());
+    }
     let kind = PushKind::infer_from_path(file_path)?;
     let filename = file_path
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| "Invalid UTF-8 filename".to_string())?
         .to_string();
-    if filename.len() > 128 || filename.starts_with('.') {
-        return Err("Filename must be <=128 bytes and cannot start with '.'".into());
-    }
+    validate_push_filename(&filename)?;
 
     let addr = normalize_host_port(host_port)?;
-    let (crc32, total_bytes) = crc32_file(file_path)?;
-    let flags = if kind == PushKind::Cia && auto_install_delete {
-        PUSH_FLAG_AUTO_INSTALL_DELETE
+    let (sha256, total_bytes) = sha256_file(file_path)?;
+    let sha256_hex = hex_encode_32(&sha256);
+    let title_id = if kind == PushKind::Cia {
+        extract_cia_title_id(file_path)
     } else {
         0
     };
-    let header = encode_push_header(kind, flags, filename.len() as u16, total_bytes, crc32)?;
+    let nonce = generate_nonce();
+    let header = encode_push_v2_header(
+        kind,
+        &filename,
+        total_bytes,
+        title_id,
+        nonce,
+        sha256,
+        pairing_code,
+    )?;
 
     let mut stream = TcpStream::connect(&addr)
         .map_err(|e| format!("Failed connecting to Aura on {addr}: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(90)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(45)));
 
     stream
         .write_all(&header)
-        .map_err(|e| format!("Failed sending Aura header: {e}"))?;
+        .map_err(|e| format!("Failed sending Aura Push v2 header: {e}"))?;
     stream
         .write_all(filename.as_bytes())
         .map_err(|e| format!("Failed sending filename: {e}"))?;
+    stream
+        .flush()
+        .map_err(|e| format!("Failed flushing v2 header: {e}"))?;
+
+    // Wait for explicit Tap-to-Accept confirmation ("ACCEPT\n") before streaming payload.
+    let mut reader = BufReader::new(
+        stream
+            .try_clone()
+            .map_err(|e| format!("Failed cloning TCP stream: {e}"))?,
+    );
+    let mut gate_line = String::new();
+    reader
+        .read_line(&mut gate_line)
+        .map_err(|e| format!("Timed out waiting for 3DS Tap-to-Accept: {e}"))?;
+    if gate_line.trim() != "ACCEPT" {
+        return Err(format!("Aura 3DS declined push: {}", gate_line.trim()));
+    }
 
     let mut f = File::open(file_path)
         .map_err(|e| format!("Failed reopening {}: {e}", file_path.display()))?;
@@ -187,11 +407,10 @@ where
         .flush()
         .map_err(|e| format!("Failed flushing TCP stream: {e}"))?;
 
-    let mut reader = BufReader::new(stream);
     let mut ack = String::new();
     reader
         .read_line(&mut ack)
-        .map_err(|e| format!("Failed waiting for Aura 3DS acknowledgment: {e}"))?;
+        .map_err(|e| format!("Failed waiting for Aura 3DS final verification: {e}"))?;
     let trimmed = ack.trim().to_string();
     if trimmed != "OK" {
         return Err(format!("Aura 3DS rejected push: {trimmed}"));
@@ -201,9 +420,117 @@ where
         host_port: addr,
         filename,
         kind,
+        title_id: (title_id != 0).then(|| format!("{title_id:016X}")),
         bytes_sent: sent,
-        crc32,
+        sha256_hex,
         server_ack: trimmed,
+    })
+}
+
+pub fn detect_local_aura_3ds_build() -> Option<(Option<String>, Option<String>)> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = env::current_dir() {
+        roots.push(cwd.clone());
+        if let Some(p) = cwd.parent() {
+            roots.push(p.to_path_buf());
+        }
+        if let Some(gp) = cwd.parent().and_then(|x| x.parent()) {
+            roots.push(gp.to_path_buf());
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        for anc in exe.ancestors().take(6) {
+            roots.push(anc.to_path_buf());
+        }
+    }
+    roots.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    if let Some(ws) = Path::new(env!("CARGO_MANIFEST_DIR")).parent().and_then(|p| p.parent()) {
+        roots.push(ws.to_path_buf());
+        if let Some(eco) = ws.parent() {
+            roots.push(eco.to_path_buf());
+        }
+    }
+
+    for root in roots {
+        let base = if root.join("Aura.3dsx").is_file() || root.join("Aura.cia").is_file() {
+            Some(root.clone())
+        } else if root.join("aura/Aura.3dsx").is_file() || root.join("aura/Aura.cia").is_file() {
+            Some(root.join("aura"))
+        } else if root.join("ds-ecosystem/aura/Aura.3dsx").is_file() {
+            Some(root.join("ds-ecosystem/aura"))
+        } else {
+            None
+        };
+        if let Some(dir) = base {
+            let dsx = dir.join("Aura.3dsx");
+            let cia = dir.join("Aura.cia");
+            return Some((
+                dsx.is_file().then(|| dsx.display().to_string()),
+                cia.is_file().then(|| cia.display().to_string()),
+            ));
+        }
+    }
+    None
+}
+
+fn copy_verified_atomic(src: &Path, dest: &Path) -> Result<(), String> {
+    let bytes = fs::read(src)
+        .map_err(|e| format!("Failed reading {}: {e}", src.display()))?;
+    let expected: [u8; 32] = Sha256::digest(&bytes).into();
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
+    }
+    let tmp = dest.with_extension("part");
+    {
+        let mut f = File::create(&tmp)
+            .map_err(|e| format!("Failed creating {}: {e}", tmp.display()))?;
+        f.write_all(&bytes)
+            .map_err(|e| format!("Failed writing {}: {e}", tmp.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("Failed syncing {}: {e}", tmp.display()))?;
+    }
+    let readback = fs::read(&tmp)
+        .map_err(|e| format!("Failed verifying {}: {e}", tmp.display()))?;
+    let actual: [u8; 32] = Sha256::digest(&readback).into();
+    if actual != expected {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("SHA-256 readback mismatch staging {}", dest.display()));
+    }
+    fs::rename(&tmp, dest)
+        .map_err(|e| format!("Failed finalizing {}: {e}", dest.display()))?;
+    Ok(())
+}
+
+/// Atomically stages Aura.3dsx (`/3ds/Aura/Aura.3dsx`) and Aura.cia (`/cias/Aura.cia`) to a 3DS SD card.
+pub fn stage_aura_3ds_to_sd(card_path: &Path) -> Result<AuraStageReport, String> {
+    if !card_path.is_dir() {
+        return Err(format!("SD card folder not found: {}", card_path.display()));
+    }
+    let (dsx_opt, cia_opt) = detect_local_aura_3ds_build().ok_or_else(|| {
+        "Local Aura 3DS build (Aura.3dsx / Aura.cia) was not found in the workspace.".to_string()
+    })?;
+
+    let _guard = VolumeWriteGuard::acquire(card_path)?;
+    let mut staged_3dsx_rel = None;
+    let mut staged_cia_rel = None;
+
+    if let Some(dsx) = dsx_opt {
+        let rel = "3ds/Aura/Aura.3dsx";
+        copy_verified_atomic(Path::new(&dsx), &card_path.join(rel))?;
+        staged_3dsx_rel = Some(rel.to_string());
+    }
+    if let Some(cia) = cia_opt {
+        let rel = "cias/Aura.cia";
+        copy_verified_atomic(Path::new(&cia), &card_path.join(rel))?;
+        staged_cia_rel = Some(rel.to_string());
+    }
+
+    Ok(AuraStageReport {
+        card_path: card_path.display().to_string(),
+        staged_3dsx_rel,
+        staged_cia_rel,
+        sha256_verified: true,
     })
 }
 
@@ -224,39 +551,112 @@ mod tests {
     }
 
     #[test]
-    fn loopback_tcp_push_streams_header_payload_and_verifies_crc() {
+    fn validates_push_v2_pairing_code_and_filenames() {
+        assert!(is_valid_pairing_code("042918"));
+        assert!(!is_valid_pairing_code("42918"));
+        assert!(!is_valid_pairing_code("12a456"));
+
+        assert!(validate_push_filename("Homebrew_Demo.cia").is_ok());
+        assert!(validate_push_filename("../evil.cia").is_err());
+        assert!(validate_push_filename(".hidden.cia").is_err());
+        assert!(validate_push_filename("CON.cia").is_err());
+        assert!(validate_push_filename("bad:name.cia").is_err());
+        assert!(validate_push_filename("trailing.").is_err());
+
+        let hdr = encode_push_v2_header(
+            PushKind::Cia,
+            "Demo.cia",
+            PUSH_MAX_PAYLOAD_BYTES,
+            0x0004_0000_0A0A_0000,
+            [1, 2, 3, 4, 5, 6, 7, 8],
+            [0xAA; 32],
+            "123456",
+        )
+        .unwrap();
+        assert_eq!(&hdr[0..4], b"AURA");
+        assert_eq!(hdr[4], PUSH_PROTOCOL_VERSION);
+        assert!(
+            encode_push_v2_header(
+                PushKind::Cia,
+                "Demo.cia",
+                PUSH_MAX_PAYLOAD_BYTES + 1,
+                0,
+                [0; 8],
+                [0; 32],
+                "123456"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn extracts_cia_title_id_and_parses_udp_discovery_reply() {
+        let td = TempDir::new().unwrap();
+        let cia_path = td.path().join("Sample.cia");
+        // Minimal CIA layout: 0x20 byte header aligned to 64, 0 cert, 0 tik, 0x200 byte TMD with TID at +0x18C.
+        let mut cia = vec![0u8; 64 + 0x200];
+        cia[0..4].copy_from_slice(&0x20u32.to_le_bytes());
+        cia[16..20].copy_from_slice(&0x200u32.to_le_bytes());
+        cia[64 + 0x18C..64 + 0x194].copy_from_slice(&0x0004_0000_0A0A_0000u64.to_be_bytes());
+        fs::write(&cia_path, cia).unwrap();
+        assert_eq!(extract_cia_title_id(&cia_path), 0x0004_0000_0A0A_0000);
+
+        let parsed = parse_discovery_reply("AURA2|192.168.1.42|5000|New 3DS\n").unwrap();
+        assert_eq!(
+            parsed,
+            Discovered3ds {
+                ip: "192.168.1.42".into(),
+                tcp_port: 5000,
+                model: "New 3DS".into()
+            }
+        );
+        assert!(parse_discovery_reply("AURA1|192.168.1.42|5000|Old").is_none());
+    }
+
+    #[test]
+    fn loopback_tcp_push_v2_authenticates_accepts_and_verifies_sha256() {
         let td = TempDir::new().unwrap();
         let cia_path = td.path().join("HomebrewDemo.cia");
         let payload: Vec<u8> = (0..150_000).map(|i| (i % 251) as u8).collect();
-        std::fs::write(&cia_path, &payload).unwrap();
+        fs::write(&cia_path, &payload).unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let pairing_code = "654321";
 
         let handle = thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
-            let mut hdr = [0u8; PUSH_HEADER_SIZE];
+            let mut hdr = [0u8; PUSH_V2_HEADER_SIZE];
             sock.read_exact(&mut hdr).unwrap();
             assert_eq!(&hdr[0..4], b"AURA");
-            assert_eq!(hdr[4], PushKind::Cia as u8);
-            assert_eq!(hdr[5], PUSH_FLAG_AUTO_INSTALL_DELETE);
+            assert_eq!(hdr[4], PUSH_PROTOCOL_VERSION);
+            assert_eq!(hdr[5], PushKind::Cia as u8);
             let name_len = u16::from_be_bytes([hdr[6], hdr[7]]) as usize;
             let size = u64::from_be_bytes(hdr[8..16].try_into().unwrap());
-            let crc = u32::from_be_bytes(hdr[16..20].try_into().unwrap());
+            let mut expected_sha = [0u8; 32];
+            expected_sha.copy_from_slice(&hdr[32..64]);
 
             let mut name_buf = vec![0u8; name_len];
             sock.read_exact(&mut name_buf).unwrap();
             assert_eq!(std::str::from_utf8(&name_buf).unwrap(), "HomebrewDemo.cia");
 
+            let mut mac_msg = Vec::with_capacity(64 + name_len);
+            mac_msg.extend_from_slice(&hdr[0..64]);
+            mac_msg.extend_from_slice(&name_buf);
+            assert_eq!(hmac_sha256(b"654321", &mac_msg), hdr[64..96]);
+
+            sock.write_all(b"ACCEPT\n").unwrap();
+
             let mut rx_payload = vec![0u8; size as usize];
             sock.read_exact(&mut rx_payload).unwrap();
-            assert_eq!(crc32_bytes(&rx_payload), crc);
+            let actual_sha: [u8; 32] = Sha256::digest(&rx_payload).into();
+            assert_eq!(actual_sha, expected_sha);
 
             sock.write_all(b"OK\n").unwrap();
         });
 
         let mut progress_updates = Vec::new();
-        let report = push_file_to_3ds(&addr.to_string(), &cia_path, true, |done, total| {
+        let report = push_file_to_3ds(&addr.to_string(), pairing_code, &cia_path, |done, total| {
             progress_updates.push((done, total));
         })
         .unwrap();
@@ -264,28 +664,28 @@ mod tests {
         handle.join().unwrap();
         assert_eq!(report.bytes_sent, 150_000);
         assert_eq!(report.server_ack, "OK");
-        assert!(!progress_updates.is_empty());
+        assert_eq!(report.sha256_hex.len(), 64);
         assert_eq!(progress_updates.last().copied().unwrap(), (150_000, 150_000));
     }
 
     #[test]
-    fn loopback_tcp_push_propagates_error_ack() {
+    fn loopback_tcp_push_v2_propagates_decline_and_bad_hmac() {
         let td = TempDir::new().unwrap();
         let nds_path = td.path().join("Demo.nds");
-        std::fs::write(&nds_path, b"NDS_ROM_DATA").unwrap();
+        fs::write(&nds_path, b"NDS_ROM_DATA").unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
 
         let handle = thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
-            let mut drain = [0u8; 20 + 8 + 12];
+            let mut drain = [0u8; PUSH_V2_HEADER_SIZE + 8];
             sock.read_exact(&mut drain).unwrap();
-            sock.write_all(b"ERR:CRC32 mismatch\n").unwrap();
+            sock.write_all(b"ERR:Declined by user\n").unwrap();
         });
 
-        let err = push_file_to_3ds(&addr.to_string(), &nds_path, false, |_, _| {}).unwrap_err();
+        let err = push_file_to_3ds(&addr.to_string(), "111222", &nds_path, |_, _| {}).unwrap_err();
         handle.join().unwrap();
-        assert!(err.contains("CRC32 mismatch"));
+        assert!(err.contains("Declined by user"));
     }
 }

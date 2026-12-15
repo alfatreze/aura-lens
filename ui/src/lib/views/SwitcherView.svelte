@@ -640,18 +640,23 @@
       <div class="catalog-grid">
         {#each catalog as spec}
           {@const localReady = (spec.id === 'aura_lite' || spec.id === 'sakura_infinite') ? !!localSakuraPath : true}
-          <div class={`catalog-card ${!spec.compatible ? 'locked' : ''}`}>
+          {@const isAuraSpec = spec.id === 'aura_lite' || spec.id === 'sakura_infinite'}
+          <div class={`catalog-card ${!spec.compatible ? 'locked' : ''} ${isAuraSpec ? 'aura-signature' : ''}`}>
             <div class="catalog-head">
               <strong>{spec.name}</strong>
-              <Badge tone={spec.is_brick_risk ? 'danger' : spec.compatible ? 'accent' : 'warn'}>
-                {spec.is_brick_risk
-                  ? 'Brick Risk'
-                  : spec.source_kind === 'local_build'
-                    ? localSakuraPath
-                      ? 'Local Build Ready'
-                      : 'Needs .nds'
-                    : 'Online Release'}
-              </Badge>
+              {#if isAuraSpec}
+                <span class="aura-chip">✦ Aura Preferred</span>
+              {:else}
+                <Badge tone={spec.is_brick_risk ? 'danger' : spec.compatible ? 'accent' : 'warn'}>
+                  {spec.is_brick_risk
+                    ? 'Brick Risk'
+                    : spec.source_kind === 'local_build'
+                      ? localSakuraPath
+                        ? 'Local Build Ready'
+                        : 'Needs .nds'
+                      : 'Online Release'}
+                </Badge>
+              {/if}
             </div>
             <div class="catalog-tagline">{spec.tagline}</div>
             <p class="catalog-desc muted">{spec.description}</p>
@@ -1000,6 +1005,26 @@
 
   .catalog-card.locked {
     opacity: 0.72;
+  }
+
+  .catalog-card.aura-signature {
+    border: 1.5px solid rgba(255, 118, 178, 0.55);
+    background: linear-gradient(
+      145deg,
+      rgba(255, 118, 178, 0.12) 0%,
+      rgba(146, 114, 255, 0.08) 65%,
+      var(--bg-subtle) 100%
+    );
+    box-shadow: 0 4px 16px rgba(244, 91, 154, 0.12);
+  }
+
+  .aura-chip {
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 999px;
+    color: #fff;
+    background: linear-gradient(135deg, #f45b9a 0%, #8b5cf6 100%);
   }
 
   .catalog-head {
