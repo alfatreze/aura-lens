@@ -128,6 +128,7 @@ name = "aura-lens-ops"
 version = "0.1.0"
 dependencies = [
  "aura-lens-core",
+ "png",
  "reqwest 0.12.28",
  "serde",
  "serde_json",

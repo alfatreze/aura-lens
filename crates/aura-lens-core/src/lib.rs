@@ -5,6 +5,8 @@ pub mod error;
 pub mod inspect;
 pub mod pack;
 pub mod plan;
+pub mod saves;
+pub mod schema;
 pub mod switcher;
 pub mod verify;
 
@@ -24,6 +26,14 @@ pub use pack::{
 pub use plan::{
     BootWithoutSdResult, ConsoleCheckInput, MigrationPhaseId, MigrationPlan, PlanOp,
     ResolvedArtifact, build_migration_plan, soundhax_filename,
+};
+pub use saves::{
+    SaveArchiveKind, SaveBackupInventory, SavePreviewFile, SaveRestorePreview, SaveSnapshotInfo,
+    SaveTitleGroup, list_save_backups, preview_save_restore, validate_save_snapshot_rel_path,
+};
+pub use schema::{
+    AuraSettingsDoc, AuraThemeDoc, BacklogDoc, BacklogEntryDoc, BacklogRibbon, RgbColorDoc,
+    validate_backlog_doc, validate_settings_doc, validate_theme_doc,
 };
 pub use switcher::{
     AutobootMode, BootHotkey, CatalogShellSpec, InstalledShellStatus, ShellEntry, ShellFamily,

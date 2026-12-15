@@ -1,4 +1,10 @@
 <script lang="ts">
+  import {
+    exportSaveSnapshot,
+    listSaveBackups,
+    pickFolder,
+    previewSaveRestore,
+  } from '../api';
   import Badge from '../ui/Badge.svelte';
   import Button from '../ui/Button.svelte';
   import Icon from '../ui/Icon.svelte';
@@ -10,6 +16,9 @@
     type ConfigFileEntry,
     type ConfigSaveReport,
     type EditableSetting,
+    type SaveBackupInventory,
+    type SaveExportReport,
+    type SaveRestorePreview,
   } from '../types';
 
   type CategoryFilter = 'all' | 'configs' | 'games' | 'homebrew' | 'extras';
@@ -50,6 +59,55 @@
   let savingConfig = $state(false);
   let configError = $state<string | null>(null);
   let saveReport = $state<ConfigSaveReport | null>(null);
+
+  let saveInventory = $state<SaveBackupInventory | null>(null);
+  let previewOpen = $state(false);
+  let restorePreview = $state<SaveRestorePreview | null>(null);
+  let previewError = $state<string | null>(null);
+  let exportReport = $state<SaveExportReport | null>(null);
+  let saveBusy = $state(false);
+
+  $effect(() => {
+    const path = cardPath;
+    exportReport = null;
+    previewError = null;
+    listSaveBackups(path)
+      .then((res) => {
+        saveInventory = res;
+      })
+      .catch(() => {
+        saveInventory = null;
+      });
+  });
+
+  async function handleOpenSavePreview(relPath: string) {
+    saveBusy = true;
+    previewError = null;
+    exportReport = null;
+    restorePreview = null;
+    previewOpen = true;
+    try {
+      restorePreview = await previewSaveRestore(cardPath, relPath);
+    } catch (e) {
+      previewError = e instanceof Error ? e.message : String(e);
+    } finally {
+      saveBusy = false;
+    }
+  }
+
+  async function handleExportSnapshot(relPath: string) {
+    const dest = await pickFolder('Select Destination Folder on Mac for Save Export');
+    if (!dest) return;
+    saveBusy = true;
+    previewError = null;
+    try {
+      exportReport = await exportSaveSnapshot(cardPath, relPath, dest);
+    } catch (e) {
+      previewError = e instanceof Error ? e.message : String(e);
+    } finally {
+      saveBusy = false;
+    }
+  }
 
   function joinCardPath(rel: string): string {
     const cleanCard = cardPath.replace(/\/+$/, '');
@@ -566,9 +624,102 @@
           {/if}
         {/if}
       </section>
+
+      {#if saveInventory && saveInventory.groups.length > 0}
+        <section class="card">
+          <div class="section-head">
+            <h3 class="tnum">
+              Checkpoint &amp; Aura Save Backups ({saveInventory.total_snapshots} snapshots · {formatBytes(saveInventory.total_bytes)})
+            </h3>
+          </div>
+          {#if exportReport}
+            <div class="notice success" style="margin-bottom: 10px;">
+              Exported &amp; SHA-256 verified {exportReport.file_count} file(s) ({formatBytes(exportReport.total_bytes)}) → <span class="mono">{exportReport.export_dir}</span>
+            </div>
+          {/if}
+          {#if previewError && !previewOpen}
+            <div class="notice danger" style="margin-bottom: 10px;">{previewError}</div>
+          {/if}
+          <ul class="item-list">
+            {#each saveInventory.groups as grp}
+              {#each grp.snapshots as snap}
+                <li class="item-row">
+                  <span class="row-icon accent"><Icon name="save" size={15} /></span>
+                  <div class="item-main">
+                    <div class="item-title-row">
+                      <strong>{grp.title_label}</strong>
+                      <Badge tone={grp.kind === 'checkpoint_ext_data' ? 'info' : 'accent'}>
+                        {grp.kind === 'checkpoint_ext_data' ? 'ExtData' : grp.kind === 'aura_nds_save' ? 'DS Save' : 'User Save'}
+                      </Badge>
+                    </div>
+                    <div class="mono muted item-path tnum">
+                      {snap.snapshot_name} · {snap.file_count} file(s) · {formatBytes(snap.total_bytes)}
+                    </div>
+                  </div>
+                  <div style="display: flex; gap: 6px; flex-wrap: wrap;">
+                    <Button variant="secondary" size="xs" onclick={() => handleOpenSavePreview(snap.rel_path)}>
+                      Restore Preview
+                    </Button>
+                    <Button variant="ghost" size="xs" disabled={saveBusy} onclick={() => handleExportSnapshot(snap.rel_path)}>
+                      Export to Mac…
+                    </Button>
+                  </div>
+                </li>
+              {/each}
+            {/each}
+          </ul>
+        </section>
+      {/if}
     {/if}
   {/if}
 </div>
+
+<Modal
+  open={previewOpen}
+  title="Dry-Run Save Restore Preview"
+  onclose={() => (previewOpen = false)}
+>
+  {#if saveBusy}
+    <div class="activity-banner">
+      <Spinner size={15} />
+      <span>Hashing save snapshot files…</span>
+    </div>
+  {:else if previewError}
+    <div class="notice danger">{previewError}</div>
+  {:else if restorePreview}
+    <div class="editor-stack">
+      <div class="notice info">
+        Restoring on Aura 3DS automatically creates a <span class="mono">pre_restore_auto</span> Checkpoint safety backup of your current save before overwriting.
+      </div>
+      <div class="mono muted" style="font-size: 12px;">
+        {restorePreview.snapshot_rel_path} · {restorePreview.file_count} file(s) · {formatBytes(restorePreview.total_bytes)}
+      </div>
+      <ul class="item-list" style="max-height: 260px; overflow: auto;">
+        {#each restorePreview.files as f}
+          <li class="item-row">
+            <div class="item-main">
+              <strong class="mono" style="font-size: 12.5px;">{f.rel_path}</strong>
+              <div class="mono muted" style="font-size: 11px;">{formatBytes(f.size_bytes)} · SHA-256 {f.sha256.slice(0, 16)}…</div>
+            </div>
+          </li>
+        {/each}
+      </ul>
+      <div class="editor-actions">
+        <Button variant="secondary" size="sm" onclick={() => (previewOpen = false)}>Close</Button>
+        <Button
+          variant="primary"
+          size="sm"
+          onclick={() => {
+            previewOpen = false;
+            handleExportSnapshot(restorePreview!.snapshot_rel_path);
+          }}
+        >
+          Export Snapshot to Mac…
+        </Button>
+      </div>
+    </div>
+  {/if}
+</Modal>
 
 <Modal
   open={editorOpen}

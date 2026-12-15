@@ -10,10 +10,17 @@
     type HardwareSetupOption,
     type ProposedPlan,
   } from '../plans';
+  import { inspectCardHealth, sweepAppleDouble } from '../api';
   import Badge from '../ui/Badge.svelte';
   import Button from '../ui/Button.svelte';
   import Icon from '../ui/Icon.svelte';
-  import { formatBytes, type CardReport, type DeviceTarget } from '../types';
+  import {
+    formatBytes,
+    type AppleDoubleSweepReport,
+    type CardHealthReport,
+    type CardReport,
+    type DeviceTarget,
+  } from '../types';
 
   interface Props {
     report: CardReport;
@@ -46,6 +53,11 @@
   let searchQuery = $state('');
   let categoryFilter = $state<'all' | HardwareCategory>('all');
   let viewMode = $state<'cards' | 'compare'>('cards');
+  let healthReport = $state<CardHealthReport | null>(null);
+  let sweepPreview = $state<AppleDoubleSweepReport | null>(null);
+  let sweepResult = $state<AppleDoubleSweepReport | null>(null);
+  let sweepBusy = $state(false);
+  let healthError = $state<string | null>(null);
 
   const issues = $derived(summarizeCardIssues(report));
   const flaggedIssues = $derived(issues.filter((i) => i.severity !== 'info'));
@@ -60,15 +72,52 @@
   // Reset directory / confirmation state cleanly when inspecting a different SD card path
   let lastCardPath = $state<string | null>(null);
   $effect(() => {
-    if (report.card_path !== lastCardPath) {
-      lastCardPath = report.card_path;
+    const path = report.card_path;
+    if (path !== lastCardPath) {
+      lastCardPath = path;
       showDirectory = false;
       pendingConfirmTarget = null;
       searchQuery = '';
       categoryFilter = 'all';
       viewMode = 'cards';
+      sweepPreview = null;
+      sweepResult = null;
+      healthError = null;
+      inspectCardHealth(path)
+        .then((res) => {
+          if (lastCardPath === path) healthReport = res;
+        })
+        .catch((e) => {
+          if (lastCardPath === path) healthError = e instanceof Error ? e.message : String(e);
+        });
     }
   });
+
+  async function handlePreviewSweep() {
+    sweepBusy = true;
+    healthError = null;
+    try {
+      sweepPreview = await sweepAppleDouble(report.card_path, true);
+    } catch (e) {
+      healthError = e instanceof Error ? e.message : String(e);
+    } finally {
+      sweepBusy = false;
+    }
+  }
+
+  async function handleConfirmSweep() {
+    sweepBusy = true;
+    healthError = null;
+    try {
+      sweepResult = await sweepAppleDouble(report.card_path, false);
+      sweepPreview = null;
+      healthReport = await inspectCardHealth(report.card_path);
+    } catch (e) {
+      healthError = e instanceof Error ? e.message : String(e);
+    } finally {
+      sweepBusy = false;
+    }
+  }
 
   const directoryOpen = $derived(report.target === 'unknown' || showDirectory);
 
@@ -554,6 +603,58 @@
             {/if}
           </div>
         </details>
+
+        {#if healthReport || healthError}
+          <div style="margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border-subtle); display: flex; flex-direction: column; gap: 8px;">
+            <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;">
+              <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                <span class="eyebrow">FAT32 &amp; ._* Guard</span>
+                {#if healthReport}
+                  <Badge tone={healthReport.fat32_ok ? 'accent' : 'danger'}>
+                    {healthReport.filesystem_type}
+                  </Badge>
+                  {#if healthReport.allocation_block_bytes}
+                    <Badge tone={healthReport.cluster_size_ok ? 'info' : 'warn'}>
+                      {formatBytes(healthReport.allocation_block_bytes)} clusters
+                    </Badge>
+                  {/if}
+                  <Badge tone={healthReport.apple_double_count === 0 ? 'accent' : 'warn'}>
+                    {healthReport.apple_double_count} ._* clutter ({formatBytes(healthReport.apple_double_bytes)})
+                  </Badge>
+                {/if}
+              </div>
+              {#if healthReport && healthReport.apple_double_count > 0}
+                <div style="display: flex; gap: 6px; align-items: center;">
+                  {#if !sweepPreview}
+                    <Button variant="secondary" size="xs" loading={sweepBusy} onclick={handlePreviewSweep}>
+                      Preview ._* Sweep
+                    </Button>
+                  {:else}
+                    <Button variant="primary" size="xs" loading={sweepBusy} onclick={handleConfirmSweep}>
+                      Clean {sweepPreview.matched_count} Junk Files ({formatBytes(sweepPreview.reclaimed_bytes)})
+                    </Button>
+                    <Button variant="ghost" size="xs" disabled={sweepBusy} onclick={() => (sweepPreview = null)}>
+                      Cancel
+                    </Button>
+                  {/if}
+                </div>
+              {/if}
+            </div>
+            {#if healthError}
+              <div class="notice danger">{healthError}</div>
+            {/if}
+            {#if sweepResult}
+              <div class="notice success">
+                Removed {sweepResult.deleted_count} macOS AppleDouble / .DS_Store files ({formatBytes(sweepResult.reclaimed_bytes)} reclaimed). Games &amp; saves untouched.
+              </div>
+            {/if}
+            {#if healthReport && healthReport.warnings.length > 0}
+              {#each healthReport.warnings as w}
+                <div class="notice warn">{w}</div>
+              {/each}
+            {/if}
+          </div>
+        {/if}
       </section>
 
       <!-- Section 2: Available Setup, Upgrade & Migration Options (Cards / Compare Toggle) -->

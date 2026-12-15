@@ -4,14 +4,28 @@
   import Button from '../ui/Button.svelte';
   import Icon from '../ui/Icon.svelte';
   import Spinner from '../ui/Spinner.svelte';
-  import { discover3dsReceivers, onProgress, pickPushFile, pushFileTo3ds } from '../api';
+  import {
+    compileGameArt,
+    discover3dsReceivers,
+    onProgress,
+    pickImageFile,
+    pickPushFile,
+    pushFileTo3ds,
+  } from '../api';
   import {
     formatBytes,
+    type ArtCompileReport,
     type Discovered3ds,
     type ProgressEvent,
     type PushKind,
     type PushReport,
   } from '../types';
+
+  interface Props {
+    cardPath?: string | null;
+  }
+
+  let { cardPath = null }: Props = $props();
 
   const STORAGE_KEY_HOST = 'aura-lens:3ds-host-port';
 
@@ -25,6 +39,15 @@
   let pushProgress = $state<ProgressEvent | null>(null);
   let pushError = $state<string | null>(null);
   let history = $state<PushReport[]>([]);
+
+  // GameTDB / Local Dual-Target Box Art Compiler (DS 128x96 BMP + 3DS .t3x)
+  let artCode = $state('');
+  let artFront = $state('');
+  let artSpine = $state('');
+  let artBack = $state('');
+  let compilingArt = $state(false);
+  let artError = $state<string | null>(null);
+  let artReport = $state<ArtCompileReport | null>(null);
 
   onMount(() => {
     try {
@@ -157,6 +180,33 @@
       pushError = err instanceof Error ? err.message : String(err);
     } finally {
       pushing = false;
+    }
+  }
+
+  async function pickArtInto(slot: 'front' | 'spine' | 'back') {
+    const picked = await pickImageFile();
+    if (!picked) return;
+    if (slot === 'front') artFront = picked;
+    else if (slot === 'spine') artSpine = picked;
+    else artBack = picked;
+  }
+
+  async function handleCompileArt() {
+    if (!cardPath || !artCode.trim() || !artFront.trim()) return;
+    compilingArt = true;
+    artError = null;
+    artReport = null;
+    try {
+      artReport = await compileGameArt(cardPath, {
+        game_code: artCode.trim(),
+        front_source: artFront.trim(),
+        spine_source: artSpine.trim() || null,
+        back_source: artBack.trim() || null,
+      });
+    } catch (err) {
+      artError = err instanceof Error ? err.message : String(err);
+    } finally {
+      compilingArt = false;
     }
   }
 </script>
@@ -337,6 +387,86 @@
       </div>
     </section>
   {/if}
+
+  <section class="card form-card">
+    <div class="hero-copy" style="max-width: none;">
+      <div class="eyebrow">Aura Box Art Compiler · Per-User Only</div>
+      <h3 style="margin: 4px 0 4px;">Compile Box Art (DS 8-bit BMP + 3DS <span class="mono">.t3x</span>)</h3>
+      <p class="muted" style="margin: 0; font-size: 13px;">
+        Compiles local PNG/BMP art or a per-user <span class="mono">https://art.gametdb.com/...</span> URL into Aura Lite <span class="mono">128×96</span> 8-bit BMP and Aura 3DS PICA200 <span class="mono">.t3x</span> textures (front + optional spine &amp; back).
+      </p>
+    </div>
+
+    <div class="form-grid">
+      <div class="field-block">
+        <label class="field-label" for="art-code">Game / Product Code</label>
+        <input
+          id="art-code"
+          class="input mono"
+          type="text"
+          bind:value={artCode}
+          placeholder="e.g. AENE or CTR-P-BZLE"
+          disabled={compilingArt}
+        />
+      </div>
+
+      <div class="field-block">
+        <label class="field-label" for="art-front">Front Cover (PNG/BMP or https:// URL)</label>
+        <div class="file-row">
+          <input id="art-front" class="input mono" type="text" bind:value={artFront} placeholder="/path/front.png" disabled={compilingArt} />
+          <Button variant="secondary" size="sm" disabled={compilingArt} onclick={() => pickArtInto('front')}>
+            Browse
+          </Button>
+        </div>
+      </div>
+
+      <div class="field-block">
+        <label class="field-label" for="art-spine">Spine (Optional, 3DS)</label>
+        <div class="file-row">
+          <input id="art-spine" class="input mono" type="text" bind:value={artSpine} placeholder="Optional spine PNG…" disabled={compilingArt} />
+          <Button variant="secondary" size="sm" disabled={compilingArt} onclick={() => pickArtInto('spine')}>
+            Browse
+          </Button>
+        </div>
+      </div>
+
+      <div class="field-block">
+        <label class="field-label" for="art-back">Back Box Art (Optional, 3DS)</label>
+        <div class="file-row">
+          <input id="art-back" class="input mono" type="text" bind:value={artBack} placeholder="Optional back PNG…" disabled={compilingArt} />
+          <Button variant="secondary" size="sm" disabled={compilingArt} onclick={() => pickArtInto('back')}>
+            Browse
+          </Button>
+        </div>
+      </div>
+    </div>
+
+    {#if artError}
+      <div class="notice danger">{artError}</div>
+    {/if}
+    {#if artReport}
+      <div class="notice success" style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+        <span
+          style={`width: 14px; height: 14px; border-radius: 4px; background: rgb(${artReport.dominant_accent_rgb.join(',')}); display: inline-block;`}
+        ></span>
+        <span>
+          Compiled <span class="mono">{artReport.game_code}</span> → DS: <span class="mono">{artReport.ds_bmp_rel_path}</span> · 3DS: <span class="mono">{artReport.ctr_dir_rel_path}</span> ({artReport.ctr_t3x_compiled ? '.t3x compiled' : 'RGB565 fallback'})
+        </span>
+      </div>
+    {/if}
+
+    <div class="actions-row">
+      <Button
+        variant="secondary"
+        size="sm"
+        loading={compilingArt}
+        disabled={compilingArt || !cardPath || !artCode.trim() || !artFront.trim()}
+        onclick={handleCompileArt}
+      >
+        {cardPath ? 'Compile Box Art to SD' : 'Select an SD Card First'}
+      </Button>
+    </div>
+  </section>
 </div>
 
 <style>

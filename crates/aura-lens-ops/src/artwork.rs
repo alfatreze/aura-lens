@@ -1,0 +1,553 @@
+use aura_lens_core::sha256_hex;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtCompileRequest {
+    pub game_code: String,
+    pub front_source: String,
+    pub spine_source: Option<String>,
+    pub back_source: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtCompileReport {
+    pub game_code: String,
+    pub ds_bmp_rel_path: String,
+    pub ctr_dir_rel_path: String,
+    pub ctr_t3x_compiled: bool,
+    pub has_spine: bool,
+    pub has_back: bool,
+    pub dominant_accent_rgb: [u8; 3],
+}
+
+struct RgbaImage {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+fn sanitize_game_code(raw: &str) -> Result<String, String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if cleaned.len() < 3 || cleaned.len() > 24 {
+        return Err("Game code must be 3-24 alphanumeric characters (e.g. AENE or CTR-P-BZLE)".into());
+    }
+    Ok(cleaned)
+}
+
+fn decode_png_bytes(bytes: &[u8]) -> Result<RgbaImage, String> {
+    let decoder = png::Decoder::new(Cursor::new(bytes));
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| format!("Failed parsing PNG header: {e}"))?;
+    let mut buf = vec![0u8; reader.output_buffer_size().ok_or("PNG image buffer size overflow")?];
+    let info = reader
+        .next_frame(&mut buf)
+        .map_err(|e| format!("Failed decoding PNG frame: {e}"))?;
+    let raw = &buf[..info.buffer_size()];
+    let w = info.width;
+    let h = info.height;
+    let px_count = (w as usize) * (h as usize);
+    let mut rgba = vec![255u8; px_count * 4];
+
+    match info.color_type {
+        png::ColorType::Rgba => {
+            rgba.copy_from_slice(&raw[..px_count * 4]);
+        }
+        png::ColorType::Rgb => {
+            for i in 0..px_count {
+                rgba[i * 4] = raw[i * 3];
+                rgba[i * 4 + 1] = raw[i * 3 + 1];
+                rgba[i * 4 + 2] = raw[i * 3 + 2];
+                rgba[i * 4 + 3] = 255;
+            }
+        }
+        png::ColorType::Grayscale => {
+            for i in 0..px_count {
+                let g = raw[i];
+                rgba[i * 4] = g;
+                rgba[i * 4 + 1] = g;
+                rgba[i * 4 + 2] = g;
+                rgba[i * 4 + 3] = 255;
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for i in 0..px_count {
+                let g = raw[i * 2];
+                rgba[i * 4] = g;
+                rgba[i * 4 + 1] = g;
+                rgba[i * 4 + 2] = g;
+                rgba[i * 4 + 3] = raw[i * 2 + 1];
+            }
+        }
+        other => {
+            return Err(format!(
+                "Unsupported PNG color type {other:?} — convert image to RGB/RGBA PNG first"
+            ));
+        }
+    }
+
+    Ok(RgbaImage {
+        width: w,
+        height: h,
+        rgba,
+    })
+}
+
+fn decode_bmp_24_32(bytes: &[u8]) -> Result<RgbaImage, String> {
+    if bytes.len() < 54 || &bytes[0..2] != b"BM" {
+        return Err("Unsupported image file (expected PNG or 24/32-bit BMP)".into());
+    }
+    let data_off = u32::from_le_bytes(bytes[10..14].try_into().unwrap_or([0; 4])) as usize;
+    let w = i32::from_le_bytes(bytes[18..22].try_into().unwrap_or([0; 4]));
+    let h_signed = i32::from_le_bytes(bytes[22..26].try_into().unwrap_or([0; 4]));
+    let bpp = u16::from_le_bytes(bytes[28..30].try_into().unwrap_or([0; 2]));
+    let comp = u32::from_le_bytes(bytes[30..34].try_into().unwrap_or([0; 4]));
+    if w <= 0 || h_signed == 0 || comp != 0 || (bpp != 24 && bpp != 32) {
+        return Err("BMP must be uncompressed 24-bit or 32-bit".into());
+    }
+    let width = w as u32;
+    let height = h_signed.unsigned_abs();
+    let top_down = h_signed < 0;
+    let row_stride = (((width as usize) * (bpp as usize) + 31) / 32) * 4;
+    let mut rgba = vec![255u8; (width as usize) * (height as usize) * 4];
+    for y in 0..height as usize {
+        let src_y = if top_down { y } else { (height as usize) - 1 - y };
+        let row_start = data_off + src_y * row_stride;
+        for x in 0..width as usize {
+            let p = row_start + x * ((bpp as usize) / 8);
+            if p + (bpp as usize) / 8 > bytes.len() {
+                return Err("Truncated BMP pixel data".into());
+            }
+            let out_i = (y * (width as usize) + x) * 4;
+            rgba[out_i] = bytes[p + 2];
+            rgba[out_i + 1] = bytes[p + 1];
+            rgba[out_i + 2] = bytes[p];
+            rgba[out_i + 3] = if bpp == 32 { bytes[p + 3] } else { 255 };
+        }
+    }
+    Ok(RgbaImage { width, height, rgba })
+}
+
+fn load_local_image(trimmed: &str) -> Result<RgbaImage, String> {
+    let bytes = fs::read(trimmed).map_err(|e| format!("Failed reading artwork file {trimmed}: {e}"))?;
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        decode_png_bytes(&bytes)
+    } else {
+        decode_bmp_24_32(&bytes)
+    }
+}
+
+async fn load_image_from_source(src: &str) -> Result<RgbaImage, String> {
+    let trimmed = src.trim();
+    if trimmed.starts_with("https://") {
+        // Strictly per-user runtime fetch (e.g. user-specified GameTDB URL), never cached in git.
+        let client = reqwest::Client::builder()
+            .user_agent("AuraLens-ArtCompiler/0.3")
+            .build()
+            .map_err(|e| format!("Failed creating HTTP client: {e}"))?;
+        let resp = client
+            .get(trimmed)
+            .send()
+            .await
+            .map_err(|e| format!("Failed downloading artwork {trimmed}: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("Artwork download HTTP {}", resp.status()));
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("Failed reading artwork response: {e}"))?
+            .to_vec();
+        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            decode_png_bytes(&bytes)
+        } else {
+            decode_bmp_24_32(&bytes)
+        }
+    } else if trimmed.starts_with("http://") {
+        Err("Refusing insecure http:// artwork URL (use https:// or a local file)".into())
+    } else {
+        load_local_image(trimmed)
+    }
+}
+
+fn resize_bilinear(src: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImage {
+    let mut out = vec![255u8; (dst_w as usize) * (dst_h as usize) * 4];
+    for y in 0..dst_h {
+        let fy = if dst_h > 1 {
+            (y as f32) * ((src.height - 1) as f32) / ((dst_h - 1) as f32)
+        } else {
+            0.0
+        };
+        let y0 = (fy.floor() as u32).min(src.height - 1);
+        let y1 = (y0 + 1).min(src.height - 1);
+        let wy = fy - (y0 as f32);
+
+        for x in 0..dst_w {
+            let fx = if dst_w > 1 {
+                (x as f32) * ((src.width - 1) as f32) / ((dst_w - 1) as f32)
+            } else {
+                0.0
+            };
+            let x0 = (fx.floor() as u32).min(src.width - 1);
+            let x1 = (x0 + 1).min(src.width - 1);
+            let wx = fx - (x0 as f32);
+
+            let sample = |sx: u32, sy: u32, c: usize| -> f32 {
+                let idx = ((sy * src.width + sx) as usize) * 4 + c;
+                src.rgba[idx] as f32
+            };
+
+            for c in 0..4 {
+                let top = sample(x0, y0, c) * (1.0 - wx) + sample(x1, y0, c) * wx;
+                let bot = sample(x0, y1, c) * (1.0 - wx) + sample(x1, y1, c) * wx;
+                let v = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
+                out[((y * dst_w + x) as usize) * 4 + c] = v;
+            }
+        }
+    }
+    RgbaImage {
+        width: dst_w,
+        height: dst_h,
+        rgba: out,
+    }
+}
+
+/// Encodes an Aura Lite compatible 128x96 8-bit indexed uncompressed BMP matching `BmpHeader::Validate`.
+fn encode_ds_indexed_bmp_128x96(img: &RgbaImage) -> Vec<u8> {
+    let resized = resize_bilinear(img, 128, 96);
+    // Uniform RGB332-ish 256-entry palette (8x8x4 = 256 levels) weighted smoothly or frequency-mapped.
+    let mut freq: HashMap<(u8, u8, u8), usize> = HashMap::new();
+    for px in resized.rgba.chunks_exact(4) {
+        let qr = (px[0] >> 3) << 3;
+        let qg = (px[1] >> 3) << 3;
+        let qb = (px[2] >> 3) << 3;
+        *freq.entry((qr, qg, qb)).or_insert(0) += 1;
+    }
+    let mut ranked: Vec<((u8, u8, u8), usize)> = freq.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1));
+
+    let mut palette = Vec::with_capacity(256);
+    for (col, _) in ranked.into_iter().take(256) {
+        palette.push(col);
+    }
+    while palette.len() < 256 {
+        let i = palette.len();
+        let r = ((i >> 5) & 7) as u8 * 36;
+        let g = ((i >> 2) & 7) as u8 * 36;
+        let b = (i & 3) as u8 * 85;
+        palette.push((r, g, b));
+    }
+
+    let pixel_bytes = 128 * 96;
+    let data_offset: u32 = 14 + 40 + 256 * 4; // 0x436
+    let file_size: u32 = data_offset + (pixel_bytes as u32);
+
+    let mut out = Vec::with_capacity(file_size as usize);
+    // BITMAPFILEHEADER (14 bytes)
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&file_size.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&data_offset.to_le_bytes());
+    // BITMAPINFOHEADER (40 bytes)
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&128i32.to_le_bytes());
+    out.extend_from_slice(&96i32.to_le_bytes()); // bottom-up positive height
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&8u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB uncompressed
+    out.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
+    out.extend_from_slice(&2835i32.to_le_bytes());
+    out.extend_from_slice(&2835i32.to_le_bytes());
+    out.extend_from_slice(&256u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+
+    for &(r, g, b) in &palette {
+        out.extend_from_slice(&[b, g, r, 0]);
+    }
+
+    // Bottom-up BMP rows
+    for y in (0..96usize).rev() {
+        for x in 0..128usize {
+            let p = &resized.rgba[(y * 128 + x) * 4..][..4];
+            let (r, g, b) = (p[0] as i32, p[1] as i32, p[2] as i32);
+            let mut best_idx = 0u8;
+            let mut best_dist = i32::MAX;
+            for (idx, &(pr, pg, pb)) in palette.iter().enumerate() {
+                let dr = r - pr as i32;
+                let dg = g - pg as i32;
+                let db = b - pb as i32;
+                let d = dr * dr + dg * dg + db * db;
+                if d < best_dist {
+                    best_dist = d;
+                    best_idx = idx as u8;
+                    if d == 0 {
+                        break;
+                    }
+                }
+            }
+            out.push(best_idx);
+        }
+    }
+
+    out
+}
+
+fn write_png_rgba(path: &Path, img: &RgbaImage) -> Result<(), String> {
+    let f = File::create(path).map_err(|e| format!("Failed creating {}: {e}", path.display()))?;
+    let mut enc = png::Encoder::new(f, img.width, img.height);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut writer = enc
+        .write_header()
+        .map_err(|e| format!("Failed encoding PNG header: {e}"))?;
+    writer
+        .write_image_data(&img.rgba)
+        .map_err(|e| format!("Failed writing PNG data: {e}"))
+}
+
+fn dominant_accent(img: &RgbaImage) -> [u8; 3] {
+    let mut best = [255u8, 141u8, 184u8];
+    let mut best_score = 0i32;
+    for px in img.rgba.chunks_exact(4) {
+        let (r, g, b) = (px[0] as i32, px[1] as i32, px[2] as i32);
+        let maxc = r.max(g).max(b);
+        let minc = r.min(g).min(b);
+        if maxc < 36 {
+            continue;
+        }
+        let sat = maxc - minc;
+        let score = sat * 2 + maxc;
+        if score > best_score {
+            best_score = score;
+            best = [px[0], px[1], px[2]];
+        }
+    }
+    best
+}
+
+fn compile_3ds_face(img: &RgbaImage, w: u32, h: u32, dir: &Path, stem: &str) -> Result<bool, String> {
+    let scaled = resize_bilinear(img, w, h);
+    let temp_png = dir.join(format!("{stem}.tmp.png"));
+    write_png_rgba(&temp_png, &scaled)?;
+
+    let t3x_out = dir.join(format!("{stem}.t3x"));
+    let tex3ds_bin = Path::new("/opt/devkitpro/tools/bin/tex3ds");
+    let compiled_t3x = if tex3ds_bin.is_file() {
+        let status = Command::new(tex3ds_bin)
+            .args([
+                "-f",
+                "rgb565",
+                "-z",
+                "auto",
+                "-o",
+                &t3x_out.display().to_string(),
+                &temp_png.display().to_string(),
+            ])
+            .status();
+        status.is_ok_and(|s| s.success() && t3x_out.is_file())
+    } else {
+        false
+    };
+    let _ = fs::remove_file(&temp_png);
+
+    if !compiled_t3x {
+        // Clean raw RGB565 fallback when devkitPro tex3ds is not installed.
+        let mut raw565 = Vec::with_capacity((w * h * 2) as usize);
+        for px in scaled.rgba.chunks_exact(4) {
+            let r5 = (px[0] >> 3) as u16;
+            let g6 = (px[1] >> 2) as u16;
+            let b5 = (px[2] >> 3) as u16;
+            let v = (r5 << 11) | (g6 << 5) | b5;
+            raw565.extend_from_slice(&v.to_le_bytes());
+        }
+        fs::write(dir.join(format!("{stem}.rgb565")), raw565)
+            .map_err(|e| format!("Failed writing raw RGB565 fallback: {e}"))?;
+    }
+    Ok(compiled_t3x)
+}
+
+fn compile_dual_target_art_images(
+    card_path: &Path,
+    code: String,
+    front_img: RgbaImage,
+    spine_img: Option<RgbaImage>,
+    back_img: Option<RgbaImage>,
+) -> Result<ArtCompileReport, String> {
+    let accent = dominant_accent(&front_img);
+
+    // 1. DS target: 128x96 8-bit indexed BMP for Aura Lite (/_pico/covers/nds/<CODE>.bmp)
+    let ds_bmp = encode_ds_indexed_bmp_128x96(&front_img);
+    let ds_dir = card_path.join("_pico/covers/nds");
+    fs::create_dir_all(&ds_dir).map_err(|e| format!("Failed creating DS cover dir: {e}"))?;
+    let ds_bmp_rel_path = format!("_pico/covers/nds/{code}.bmp");
+    fs::write(card_path.join(&ds_bmp_rel_path), &ds_bmp)
+        .map_err(|e| format!("Failed writing DS BMP cover: {e}"))?;
+
+    // Also mirror DS BMP into /_aura/covers/nds/ for Aura 3DS DS cover fallback.
+    let aura_nds_dir = card_path.join("_aura/covers/nds");
+    fs::create_dir_all(&aura_nds_dir).map_err(|e| format!("Failed creating Aura DS cover dir: {e}"))?;
+    let _ = fs::write(aura_nds_dir.join(format!("{code}.bmp")), &ds_bmp);
+
+    // 2. 3DS target: PICA200 .t3x (or RGB565 fallback) front + optional spine + back
+    let ctr_dir_rel_path = format!("_aura/covers/3ds/{code}");
+    let ctr_dir = card_path.join(&ctr_dir_rel_path);
+    fs::create_dir_all(&ctr_dir).map_err(|e| format!("Failed creating 3DS cover dir: {e}"))?;
+    let ctr_t3x_compiled = compile_3ds_face(&front_img, 128, 128, &ctr_dir, "front")?;
+
+    let has_spine = if let Some(sp_img) = spine_img {
+        compile_3ds_face(&sp_img, 32, 128, &ctr_dir, "spine")?;
+        true
+    } else {
+        false
+    };
+    let has_back = if let Some(bk_img) = back_img {
+        compile_3ds_face(&bk_img, 128, 128, &ctr_dir, "back")?;
+        true
+    } else {
+        false
+    };
+
+    let manifest = serde_json::json!({
+        "gameCode": code,
+        "dsBmp": ds_bmp_rel_path,
+        "dsBmpSha256": sha256_hex(&ds_bmp),
+        "t3xCompiled": ctr_t3x_compiled,
+        "hasSpine": has_spine,
+        "hasBack": has_back,
+        "dominantAccentRgb": accent,
+    });
+    fs::write(
+        PathBuf::from(&ctr_dir).join("art_manifest.json"),
+        serde_json::to_string_pretty(&manifest).unwrap_or_default(),
+    )
+    .map_err(|e| format!("Failed writing art manifest: {e}"))?;
+
+    Ok(ArtCompileReport {
+        game_code: code,
+        ds_bmp_rel_path,
+        ctr_dir_rel_path,
+        ctr_t3x_compiled,
+        has_spine,
+        has_back,
+        dominant_accent_rgb: accent,
+    })
+}
+
+pub fn compile_dual_target_art_local(
+    card_path: &Path,
+    req: &ArtCompileRequest,
+) -> Result<ArtCompileReport, String> {
+    if !card_path.is_dir() {
+        return Err(format!("Card path does not exist: {}", card_path.display()));
+    }
+    let code = sanitize_game_code(&req.game_code)?;
+    let front_img = load_local_image(req.front_source.trim())?;
+    let spine_img = req
+        .spine_source
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| load_local_image(s.trim()))
+        .transpose()?;
+    let back_img = req
+        .back_source
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| load_local_image(s.trim()))
+        .transpose()?;
+    compile_dual_target_art_images(card_path, code, front_img, spine_img, back_img)
+}
+
+pub async fn compile_dual_target_art(
+    card_path: &Path,
+    req: &ArtCompileRequest,
+) -> Result<ArtCompileReport, String> {
+    if !card_path.is_dir() {
+        return Err(format!("Card path does not exist: {}", card_path.display()));
+    }
+    let code = sanitize_game_code(&req.game_code)?;
+    let front_img = load_image_from_source(&req.front_source).await?;
+    let spine_img = match req.spine_source.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(src) => Some(load_image_from_source(src).await?),
+        None => None,
+    };
+    let back_img = match req.back_source.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(src) => Some(load_image_from_source(src).await?),
+        None => None,
+    };
+    compile_dual_target_art_images(card_path, code, front_img, spine_img, back_img)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn compiles_synthetic_png_to_ds_bmp_and_3ds_t3x_or_manifest() {
+        let tmp = TempDir::new().unwrap();
+        let src_png = tmp.path().join("cover.png");
+        let back_png = tmp.path().join("back.png");
+        let mut rgba = vec![0u8; 64 * 64 * 4];
+        for y in 0..64 {
+            for x in 0..64 {
+                let i = (y * 64 + x) * 4;
+                rgba[i] = 255;
+                rgba[i + 1] = ((x * 4) % 256) as u8;
+                rgba[i + 2] = 180;
+                rgba[i + 3] = 255;
+            }
+        }
+        let img = RgbaImage {
+            width: 64,
+            height: 64,
+            rgba,
+        };
+        write_png_rgba(&src_png, &img).unwrap();
+        write_png_rgba(&back_png, &img).unwrap();
+
+        let card = tmp.path().join("sd");
+        fs::create_dir_all(&card).unwrap();
+
+        let rep = compile_dual_target_art_local(
+            &card,
+            &ArtCompileRequest {
+                game_code: "AENE".into(),
+                front_source: src_png.display().to_string(),
+                spine_source: None,
+                back_source: Some(back_png.display().to_string()),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(rep.game_code, "AENE");
+        assert!(rep.has_back && !rep.has_spine);
+
+        // Verify DS 128x96 8-bit BMP matches Aura Lite BmpHeader::Validate invariants exactly
+        let bmp = fs::read(card.join(&rep.ds_bmp_rel_path)).unwrap();
+        assert_eq!(&bmp[0..2], b"BM");
+        assert_eq!(u32::from_le_bytes(bmp[14..18].try_into().unwrap()), 40);
+        assert_eq!(i32::from_le_bytes(bmp[18..22].try_into().unwrap()), 128);
+        assert_eq!(i32::from_le_bytes(bmp[22..26].try_into().unwrap()), 96);
+        assert_eq!(u16::from_le_bytes(bmp[28..30].try_into().unwrap()), 8);
+        assert_eq!(u32::from_le_bytes(bmp[30..34].try_into().unwrap()), 0);
+        assert_eq!(bmp.len(), 0x436 + 128 * 96);
+
+        // Verify 3DS target exists (.t3x if tex3ds installed on Mac, else .rgb565 fallback) + manifest
+        assert!(card.join("_aura/covers/3ds/AENE/art_manifest.json").is_file());
+        if Path::new("/opt/devkitpro/tools/bin/tex3ds").is_file() {
+            assert!(rep.ctr_t3x_compiled);
+            assert!(card.join("_aura/covers/3ds/AENE/front.t3x").is_file());
+            assert!(card.join("_aura/covers/3ds/AENE/back.t3x").is_file());
+        }
+    }
+}

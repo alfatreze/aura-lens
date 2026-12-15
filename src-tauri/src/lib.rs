@@ -3,10 +3,13 @@
 use aura_lens_core::{
     BootHotkey, CardInventory, CardReport, CatalogShellSpec, ConsoleCheckInput, ConsoleModel,
     DeviceTarget, MigrationPhaseId, MigrationPlan, PackBundle, Region, ResolvedArtifact,
-    ShellFamily, SwitcherConfig, SwitcherStatus, browse_card as core_browse_card,
-    build_migration_plan as core_build_plan, builtin_3ds_pack, builtin_packs,
-    inspect_card_for_target as core_inspect_card_for_target, validate_editable_config_path,
+    SaveBackupInventory, SaveRestorePreview, ShellFamily, SwitcherConfig, SwitcherStatus,
+    browse_card as core_browse_card, build_migration_plan as core_build_plan, builtin_3ds_pack,
+    builtin_packs, inspect_card_for_target as core_inspect_card_for_target,
+    list_save_backups as core_list_save_backups, preview_save_restore as core_preview_save_restore,
+    validate_editable_config_path,
 };
+use aura_lens_ops::artwork::{ArtCompileReport, ArtCompileRequest, compile_dual_target_art};
 use aura_lens_ops::executor::{
     BackupMode, BackupReport, ConfigSaveReport, ExecuteConfirmation, ExecutionReport,
     ProgressEvent, backup_card, execute_plan, resume_backup_card,
@@ -15,6 +18,11 @@ use aura_lens_ops::executor::{
 use aura_lens_ops::github::{
     UpstreamCheckResult, check_and_fetch_upstream_for_target,
     stage_local_uf2 as host_stage_local_uf2,
+};
+use aura_lens_ops::health::{
+    AppleDoubleSweepReport, CardHealthReport, SaveExportReport,
+    export_save_snapshot as ops_export_save_snapshot,
+    inspect_card_health as ops_inspect_card_health, sweep_apple_double as ops_sweep_apple_double,
 };
 use aura_lens_ops::push::{self, AuraStageReport, Discovered3ds, PushReport};
 use aura_lens_ops::switcher;
@@ -464,6 +472,89 @@ async fn stage_aura_3ds_to_sd(card_path: String) -> Result<AuraStageReport, Stri
 }
 
 #[tauri::command]
+async fn inspect_card_health(card_path: String) -> Result<CardHealthReport, String> {
+    let task = tauri::async_runtime::spawn_blocking(move || {
+        ops_inspect_card_health(Path::new(&card_path))
+    });
+    match tokio::time::timeout(Duration::from_secs(15), task).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Err(format!("Card health check panicked: {e}")),
+        Err(_) => Err("Timed out inspecting SD card health.".into()),
+    }
+}
+
+#[tauri::command]
+async fn sweep_apple_double(card_path: String, dry_run: bool) -> Result<AppleDoubleSweepReport, String> {
+    let task = tauri::async_runtime::spawn_blocking(move || {
+        ops_sweep_apple_double(Path::new(&card_path), dry_run)
+    });
+    match tokio::time::timeout(Duration::from_secs(20), task).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Err(format!("AppleDouble sweep panicked: {e}")),
+        Err(_) => Err("Timed out sweeping ._* metadata files.".into()),
+    }
+}
+
+#[tauri::command]
+async fn list_save_backups(card_path: String) -> Result<SaveBackupInventory, String> {
+    let task = tauri::async_runtime::spawn_blocking(move || {
+        Ok::<_, String>(core_list_save_backups(Path::new(&card_path)))
+    });
+    match tokio::time::timeout(Duration::from_secs(15), task).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Err(format!("Save backup scan panicked: {e}")),
+        Err(_) => Err("Timed out scanning Checkpoint/Aura save backups.".into()),
+    }
+}
+
+#[tauri::command]
+async fn preview_save_restore(
+    card_path: String,
+    snapshot_rel_path: String,
+) -> Result<SaveRestorePreview, String> {
+    let task = tauri::async_runtime::spawn_blocking(move || {
+        core_preview_save_restore(Path::new(&card_path), &snapshot_rel_path)
+    });
+    match tokio::time::timeout(Duration::from_secs(15), task).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Err(format!("Save restore preview panicked: {e}")),
+        Err(_) => Err("Timed out building dry-run save restore preview.".into()),
+    }
+}
+
+#[tauri::command]
+async fn export_save_snapshot(
+    card_path: String,
+    snapshot_rel_path: String,
+    dest_dir: String,
+) -> Result<SaveExportReport, String> {
+    let task = tauri::async_runtime::spawn_blocking(move || {
+        ops_export_save_snapshot(Path::new(&card_path), &snapshot_rel_path, Path::new(&dest_dir))
+    });
+    match tokio::time::timeout(Duration::from_secs(20), task).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Err(format!("Save export panicked: {e}")),
+        Err(_) => Err("Timed out exporting save backup to Mac.".into()),
+    }
+}
+
+#[tauri::command]
+async fn compile_game_art(
+    card_path: String,
+    request: ArtCompileRequest,
+) -> Result<ArtCompileReport, String> {
+    match tokio::time::timeout(
+        Duration::from_secs(30),
+        compile_dual_target_art(Path::new(&card_path), &request),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err("Timed out compiling dual-target box art.".into()),
+    }
+}
+
+#[tauri::command]
 async fn reveal_in_finder(path: String) -> Result<(), String> {
     let task = tauri::async_runtime::spawn_blocking(move || os_reveal_in_finder(&path));
     match tokio::time::timeout(Duration::from_secs(5), task).await {
@@ -505,6 +596,12 @@ pub fn run() {
             discover_3ds_receivers,
             detect_local_aura_3ds_build,
             stage_aura_3ds_to_sd,
+            inspect_card_health,
+            sweep_apple_double,
+            list_save_backups,
+            preview_save_restore,
+            export_save_snapshot,
+            compile_game_art,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Aura Lens");

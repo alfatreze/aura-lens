@@ -688,4 +688,38 @@ mod tests {
         handle.join().unwrap();
         assert!(err.contains("Declined by user"));
     }
+
+    #[test]
+    fn golden_push_v2_header_matches_aura_core_fixture_byte_for_byte() {
+        let raw = include_str!("../../../../aura-core/schemas/golden/push_v2_golden.json");
+        let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let filename = v["filename"].as_str().unwrap();
+        let payload_size = v["payloadSize"].as_u64().unwrap();
+        let title_id = u64::from_str_radix(v["titleIdHex"].as_str().unwrap(), 16).unwrap();
+        let nonce_hex = v["nonceHex"].as_str().unwrap();
+        let mut nonce = [0u8; 8];
+        for i in 0..8 {
+            nonce[i] = u8::from_str_radix(&nonce_hex[i * 2..i * 2 + 2], 16).unwrap();
+        }
+        let sha_hex = v["payloadSha256Hex"].as_str().unwrap();
+        let mut payload_sha = [0u8; 32];
+        for i in 0..32 {
+            payload_sha[i] = u8::from_str_radix(&sha_hex[i * 2..i * 2 + 2], 16).unwrap();
+        }
+        let code = v["pairingCode"].as_str().unwrap();
+        let hdr = encode_push_v2_header(
+            PushKind::Cia,
+            filename,
+            payload_size,
+            title_id,
+            nonce,
+            payload_sha,
+            code,
+        )
+        .unwrap();
+        let got_hex: String = hdr.iter().map(|b| format!("{b:02x}")).collect();
+        let got_hmac: String = hdr[64..96].iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(got_hmac, v["headerHmacHex"].as_str().unwrap());
+        assert_eq!(got_hex, v["header96Hex"].as_str().unwrap());
+    }
 }

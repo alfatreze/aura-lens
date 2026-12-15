@@ -16,10 +16,14 @@ import {
   mockShellCatalog,
 } from './mockApi';
 import type {
+  AppleDoubleSweepReport,
+  ArtCompileReport,
+  ArtCompileRequest,
   AuraStageReport,
   BackupMode,
   BackupReport,
   BootHotkey,
+  CardHealthReport,
   CardInventory,
   CardReport,
   CatalogShellSpec,
@@ -36,6 +40,9 @@ import type {
   PushReport,
   Region,
   ResolvedArtifact,
+  SaveBackupInventory,
+  SaveExportReport,
+  SaveRestorePreview,
   ShellFamily,
   SwitcherConfig,
   SwitcherStatus,
@@ -376,4 +383,136 @@ export async function stageAura3dsToSd(cardPath: string): Promise<AuraStageRepor
     };
   }
   return invoke<AuraStageReport>('stage_aura_3ds_to_sd', { cardPath });
+}
+
+export async function inspectCardHealth(cardPath: string): Promise<CardHealthReport> {
+  if (!isTauriRuntime()) {
+    return {
+      card_path: cardPath,
+      filesystem_type: 'MS-DOS FAT32',
+      allocation_block_bytes: 32768,
+      total_bytes: 64 * 1024 * 1024 * 1024,
+      fat32_ok: true,
+      cluster_size_ok: true,
+      apple_double_count: 3,
+      apple_double_bytes: 12288,
+      apple_double_samples: ['roms/nds/._Chrono Trigger.nds', '.DS_Store'],
+      root_entry_count: 14,
+      warnings: ['Found 3 macOS AppleDouble (._* / .DS_Store) metadata files cluttering ROM/title folders.'],
+    };
+  }
+  return invoke<CardHealthReport>('inspect_card_health', { cardPath });
+}
+
+export async function sweepAppleDouble(
+  cardPath: string,
+  dryRun: boolean,
+): Promise<AppleDoubleSweepReport> {
+  if (!isTauriRuntime()) {
+    return {
+      card_path: cardPath,
+      dry_run: dryRun,
+      matched_count: 3,
+      deleted_count: dryRun ? 0 : 3,
+      reclaimed_bytes: 12288,
+      sample_paths: ['roms/nds/._Chrono Trigger.nds', '.DS_Store'],
+    };
+  }
+  return invoke<AppleDoubleSweepReport>('sweep_apple_double', { cardPath, dryRun });
+}
+
+export async function listSaveBackups(cardPath: string): Promise<SaveBackupInventory> {
+  if (!isTauriRuntime()) {
+    return {
+      card_path: cardPath,
+      total_snapshots: 1,
+      total_bytes: 65536,
+      groups: [
+        {
+          title_label: '0x000EC300 A Link Between Worlds',
+          kind: 'checkpoint_user_save',
+          snapshots: [
+            {
+              snapshot_name: '20261215_slot1',
+              rel_path: '3ds/Checkpoint/saves/0x000EC300 A Link Between Worlds/20261215_slot1',
+              kind: 'checkpoint_user_save',
+              file_count: 2,
+              total_bytes: 65536,
+            },
+          ],
+        },
+      ],
+    };
+  }
+  return invoke<SaveBackupInventory>('list_save_backups', { cardPath });
+}
+
+export async function previewSaveRestore(
+  cardPath: string,
+  snapshotRelPath: string,
+): Promise<SaveRestorePreview> {
+  if (!isTauriRuntime()) {
+    return {
+      valid: true,
+      snapshot_rel_path: snapshotRelPath,
+      file_count: 2,
+      total_bytes: 65536,
+      requires_safety_backup: true,
+      files: [
+        { rel_path: 'save00.bin', size_bytes: 32768, sha256: '4f8d2b1c9e70a3126b44d19f22c8103a8b55d601e4a7f90c231b00aa12345678' },
+        { rel_path: 'sysdata.bin', size_bytes: 32768, sha256: 'a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0' },
+      ],
+    };
+  }
+  return invoke<SaveRestorePreview>('preview_save_restore', { cardPath, snapshotRelPath });
+}
+
+export async function exportSaveSnapshot(
+  cardPath: string,
+  snapshotRelPath: string,
+  destDir: string,
+): Promise<SaveExportReport> {
+  if (!isTauriRuntime()) {
+    return {
+      snapshot_rel_path: snapshotRelPath,
+      export_dir: `${destDir}/20261215_slot1`,
+      file_count: 2,
+      total_bytes: 65536,
+    };
+  }
+  return invoke<SaveExportReport>('export_save_snapshot', {
+    cardPath,
+    snapshotRelPath,
+    destDir,
+  });
+}
+
+export async function pickImageFile(): Promise<string | null> {
+  if (!isTauriRuntime()) return '/Users/demo/cover.png';
+  const result = await open({
+    directory: false,
+    multiple: false,
+    title: 'Select Box Art Image (PNG or 24/32-bit BMP)',
+    filters: [{ name: 'Artwork Images', extensions: ['png', 'bmp'] }],
+  });
+  return typeof result === 'string' ? result : null;
+}
+
+export async function compileGameArt(
+  cardPath: string,
+  request: ArtCompileRequest,
+): Promise<ArtCompileReport> {
+  if (!isTauriRuntime()) {
+    const code = request.game_code.trim().toUpperCase() || 'AENE';
+    return {
+      game_code: code,
+      ds_bmp_rel_path: `_pico/covers/nds/${code}.bmp`,
+      ctr_dir_rel_path: `_aura/covers/3ds/${code}`,
+      ctr_t3x_compiled: true,
+      has_spine: Boolean(request.spine_source),
+      has_back: Boolean(request.back_source),
+      dominant_accent_rgb: [255, 141, 184],
+    };
+  }
+  return invoke<ArtCompileReport>('compile_game_art', { cardPath, request });
 }

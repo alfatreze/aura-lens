@@ -491,6 +491,91 @@ export interface AuraStageReport {
   sha256_verified: boolean;
 }
 
+export interface CardHealthReport {
+  card_path: string;
+  filesystem_type: string;
+  allocation_block_bytes: number | null;
+  total_bytes: number | null;
+  fat32_ok: boolean;
+  cluster_size_ok: boolean;
+  apple_double_count: number;
+  apple_double_bytes: number;
+  apple_double_samples: string[];
+  root_entry_count: number;
+  warnings: string[];
+}
+
+export interface AppleDoubleSweepReport {
+  card_path: string;
+  dry_run: boolean;
+  matched_count: number;
+  deleted_count: number;
+  reclaimed_bytes: number;
+  sample_paths: string[];
+}
+
+export type SaveArchiveKind = 'checkpoint_user_save' | 'checkpoint_ext_data' | 'aura_nds_save';
+
+export interface SaveSnapshotInfo {
+  snapshot_name: string;
+  rel_path: string;
+  kind: SaveArchiveKind;
+  file_count: number;
+  total_bytes: number;
+}
+
+export interface SaveTitleGroup {
+  title_label: string;
+  kind: SaveArchiveKind;
+  snapshots: SaveSnapshotInfo[];
+}
+
+export interface SaveBackupInventory {
+  card_path: string;
+  groups: SaveTitleGroup[];
+  total_snapshots: number;
+  total_bytes: number;
+}
+
+export interface SavePreviewFile {
+  rel_path: string;
+  size_bytes: number;
+  sha256: string;
+}
+
+export interface SaveRestorePreview {
+  valid: boolean;
+  snapshot_rel_path: string;
+  file_count: number;
+  total_bytes: number;
+  requires_safety_backup: boolean;
+  files: SavePreviewFile[];
+}
+
+export interface SaveExportReport {
+  snapshot_rel_path: string;
+  export_dir: string;
+  file_count: number;
+  total_bytes: number;
+}
+
+export interface ArtCompileRequest {
+  game_code: string;
+  front_source: string;
+  spine_source: string | null;
+  back_source: string | null;
+}
+
+export interface ArtCompileReport {
+  game_code: string;
+  ds_bmp_rel_path: string;
+  ctr_dir_rel_path: string;
+  ctr_t3x_compiled: boolean;
+  has_spine: boolean;
+  has_back: boolean;
+  dominant_accent_rgb: [number, number, number];
+}
+
 export function formatBytes(bytes: number): string {
   if (!bytes || bytes <= 0) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];

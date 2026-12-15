@@ -3,9 +3,9 @@
 use aura_lens_core::{
     BootHotkey, BootWithoutSdResult, ConsoleCheckInput, ConsoleModel, DeviceTarget,
     MigrationPhaseId, Region, ResolvedArtifact, ShellFamily, build_migration_plan, inspect_card,
-    inspect_card_for_target, inspect_switcher,
+    inspect_card_for_target, inspect_switcher, list_save_backups,
 };
-use aura_lens_ops::{executor, github, push, switcher};
+use aura_lens_ops::{artwork, executor, github, health, push, switcher};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -24,6 +24,9 @@ USAGE:
   aura-lens flash-uf2 <uf2_volume>
   aura-lens discover
   aura-lens push <3ds_ip[:5000]> <file_path> --code <6-digits>
+  aura-lens health <card_path> [--sweep] [--json]
+  aura-lens saves <card_path> [--json]
+  aura-lens compile-art <card_path> --code <GAMEID> --front <png_or_https_url> [--spine <path>] [--back <path>]
   aura-lens --help
 "
     );
@@ -436,6 +439,117 @@ fn main() {
                     println!(
                         "Pushed {} ({:?}, {} bytes, sha256={}) -> {} [{}]",
                         rep.filename, rep.kind, rep.bytes_sent, rep.sha256_hex, rep.host_port, rep.server_ack
+                    );
+                }
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    process::exit(1);
+                }
+            }
+        }
+        "health" => {
+            let Some(card_arg) = args.get(1) else {
+                print_help();
+                process::exit(2);
+            };
+            let do_sweep = args.iter().any(|a| a == "--sweep");
+            match health::inspect_card_health(Path::new(card_arg)) {
+                Ok(rep) => {
+                    if json && !do_sweep {
+                        println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                    } else {
+                        println!(
+                            "Health {}: fs={} block={:?} fat32_ok={} cluster_ok={} junk={} ({} B)",
+                            rep.card_path,
+                            rep.filesystem_type,
+                            rep.allocation_block_bytes,
+                            rep.fat32_ok,
+                            rep.cluster_size_ok,
+                            rep.apple_double_count,
+                            rep.apple_double_bytes
+                        );
+                        for w in &rep.warnings {
+                            println!("  warning: {w}");
+                        }
+                    }
+                    if do_sweep {
+                        match health::sweep_apple_double(Path::new(card_arg), false) {
+                            Ok(sw) => {
+                                if json {
+                                    println!("{}", serde_json::to_string_pretty(&sw).unwrap_or_default());
+                                } else {
+                                    println!(
+                                        "Swept {} AppleDouble/DS_Store files ({} bytes reclaimed).",
+                                        sw.deleted_count, sw.reclaimed_bytes
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("Error sweeping ._* files: {e}");
+                                process::exit(1);
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    process::exit(1);
+                }
+            }
+        }
+        "saves" => {
+            let Some(card_arg) = args.get(1) else {
+                print_help();
+                process::exit(2);
+            };
+            let inv = list_save_backups(Path::new(card_arg));
+            if json {
+                println!("{}", serde_json::to_string_pretty(&inv).unwrap_or_default());
+            } else {
+                println!(
+                    "Save Backups ({} snapshots, {} bytes total):",
+                    inv.total_snapshots, inv.total_bytes
+                );
+                for grp in &inv.groups {
+                    println!("  * {} ({:?})", grp.title_label, grp.kind);
+                    for snap in &grp.snapshots {
+                        println!(
+                            "      - {} ({} files, {} B) [{}]",
+                            snap.snapshot_name, snap.file_count, snap.total_bytes, snap.rel_path
+                        );
+                    }
+                }
+            }
+        }
+        "compile-art" => {
+            let Some(card_arg) = args.get(1) else {
+                print_help();
+                process::exit(2);
+            };
+            let flag_val = |flag: &str| -> Option<String> {
+                args.windows(2)
+                    .find(|w| w[0] == flag)
+                    .map(|w| w[1].clone())
+            };
+            let (Some(code), Some(front)) = (flag_val("--code"), flag_val("--front")) else {
+                eprintln!("Error: compile-art requires --code <GAMEID> and --front <png_or_https_url>");
+                process::exit(2);
+            };
+            let req = artwork::ArtCompileRequest {
+                game_code: code,
+                front_source: front,
+                spine_source: flag_val("--spine"),
+                back_source: flag_val("--back"),
+            };
+            let rt = tokio::runtime::Runtime::new().unwrap_or_else(|e| {
+                eprintln!("Failed starting async runtime: {e}");
+                process::exit(1);
+            });
+            match rt.block_on(artwork::compile_dual_target_art(Path::new(card_arg), &req)) {
+                Ok(rep) => {
+                    println!(
+                        "Compiled {} -> DS BMP: {} | 3DS dir: {} (tex3ds={})",
+                        rep.game_code, rep.ds_bmp_rel_path, rep.ctr_dir_rel_path, rep.ctr_t3x_compiled
                     );
                 }
                 Err(e) => {

@@ -661,7 +661,7 @@
     </header>
 
     {#if !selectedPlan && activeTab === 'push3ds'}
-      <Push3dsView />
+      <Push3dsView cardPath={selectedPath} />
     {:else if inspectError}
       <div class="notice danger" style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
         <div class="notice-row">
