@@ -1,0 +1,24 @@
+[package]
+name = "ds-doctor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Tauri 2 desktop host for DS Doctor."
+
+[dependencies]
+ds-doctor-core = { path = "../crates/ds-doctor-core" }
+ds-doctor-ops = { path = "../crates/ds-doctor-ops" }
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["sync", "time"] }
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

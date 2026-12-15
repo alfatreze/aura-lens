@@ -1,0 +1,276 @@
+{
+  "schema_version": 1,
+  "hardware": {
+    "schema_version": 1,
+    "id": "universal_ds_flashcarts",
+    "name": "Universal Nintendo DS Flashcart Catalog",
+    "short_name": "DS Flashcarts",
+    "manufacturer": "Multi-Vendor",
+    "summary": "Covers 15 DS flashcart families (Ace3DS+/R4iLS, DSTTi DEMON, DSTTi Clones, R4i Gold 3DS, Acekard 2i, BL2CK, Original R4, SuperCard DSONE/DSTWO, M3i Zero GMP-Z003, EZ-Flash Parallel, CycloDS/EDGE, Stargate 3DS) with brick-safe kernel switching.",
+    "topology": "system_or_cart",
+    "transports": ["sd_library"],
+    "platforms": ["nds"],
+    "revisions": [
+      {
+        "id": "ace3ds_r4ils",
+        "label": "Ace3DS+ / Ace3DS X / R4iLS (r4isdhc.hk 2020+, XXX-in-1)",
+        "visual_cue": "Red PCB flashcart or r4isdhc.hk / r4isdhc.com.cn / ace3ds.com label",
+        "incompatible_stacks": ["ysmenu_brick"],
+        "firmware_filename_override": "_DSMENU.DAT"
+      },
+      {
+        "id": "dstti_demon",
+        "label": "DSTTi DEMON-HW (r4isdhc.com 2014+, r4i-sdhc.com, r4i-gold.eu)",
+        "visual_cue": "White/Gold/Silver/Dual-Core carts using padded R4.dat",
+        "incompatible_stacks": [],
+        "firmware_filename_override": "R4.dat"
+      },
+      {
+        "id": "bl2ck_clone",
+        "label": "BL2CK Carts (r4i-sdhc.com pre-2013, r4igold.cc 3DS, r4itt.net)",
+        "visual_cue": "Acekard/R4iTT hardware clones using R4i.TP or _ds_menu.dat",
+        "incompatible_stacks": ["ysmenu_brick"],
+        "firmware_filename_override": "_ds_menu.dat"
+      }
+    ],
+    "firmware": {
+      "method": "sd_card_root",
+      "volume_markers": ["_DSMENU.DAT", "_ds_menu.dat", "R4.dat", "TTMenu.dat", "akmenu4.nds", "_dstwo", "_dsone", "EDGE.DAT", "ezds.dat", "sg_system"],
+      "filename": null,
+      "notes": "FAT32 formatted microSD (2 GB max for Original R4 / M3 Simply). Back up first and never mix incompatible YSMenu kernels onto Wood/Acekard/BL2CK carts."
+    },
+    "safety_notices": [
+      {
+        "id": "ysmenu_brick_warning",
+        "severity": "critical",
+        "when": "pre_install",
+        "title": "Brick Risk: Never run YSMenu on BL2CK, r4ids.cn, Ace3DS+, Acekard, DSTWO, or M3i Zero GMP-Z003",
+        "body": "YSMenu writes low-level hardware commands meant strictly for DSTT/DEMON/M3DS Real flashcarts. Installing it on BL2CK or Wood R4 carts permanently bricks the cartridge."
+      },
+      {
+        "id": "ezp_firmware_bug",
+        "severity": "critical",
+        "when": "pre_install",
+        "title": "EZ-Flash Parallel: Always run Kernel 1.06 or newer",
+        "body": "Stock EZ-Flash Parallel kernels older than 1.06 have a fatal save-patch bug that can brick the cartridge on certain games."
+      },
+      {
+        "id": "r4_original_2gb",
+        "severity": "warning",
+        "when": "pre_install",
+        "title": "Original R4 / M3 Simply: 2 GB non-SDHC microSD limit",
+        "body": "Original R4 hardware cannot read SDHC cards (4 GB or larger) — use a 2 GB or smaller standard microSD formatted as FAT16/FAT32."
+      }
+    ],
+    "compatible_stacks": ["pico_loader", "akmenu_next", "wood_r4", "ysmenu", "r4imenu", "akaio", "bl2ck", "eos", "twilight_menu"],
+    "boot_shims": [],
+    "detect_markers": ["_DSMENU.DAT", "_ds_menu.dat", "R4.dat", "TTMenu.dat", "akmenu4.nds", "__aio", "__rpg", "_dsone", "_dstwo", "R4iMenu", "EDGE.DAT", "ezds.dat", "sg_system"],
+    "default_enabled": false,
+    "native_driver": false
+  },
+  "stack": {
+    "schema_version": 1,
+    "id": "universal_ds_kernels",
+    "name": "Universal DS Flashcart Kernels",
+    "upstream_repo": "LNH-team/pico-loader",
+    "summary": "Safe, non-destructive kernel installation, upgrades, and kernel-to-kernel migration across all supported DS flashcarts.",
+    "rom_dirs": ["roms/nds", "Games"],
+    "required_loader_files": [],
+    "save_adapter": {
+      "extension": "sav",
+      "padding": "exact",
+      "location_mode": "adjacent",
+      "subdir_or_path": null,
+      "ini_probe_path": null,
+      "ini_key": null
+    },
+    "boxart": null,
+    "cheat_db_path": "_pico/usrcheat.dat",
+    "required_blobs": [],
+    "detect_markers": ["_pico", "_nds/akmenunext", "__rpg", "__aio", "TTMenu", "R4iMenu", "_dsone", "_dstwo"],
+    "provision_ops": []
+  },
+  "region_extdata": {},
+  "upstream_sources": [
+    {
+      "id": "akmenu_next",
+      "name": "AKMenu-Next",
+      "repo": "coderkei/akmenu-next",
+      "kind": "github_latest_release",
+      "asset_pattern": "akmenu-next-flashcart.zip",
+      "exclude_patterns": [],
+      "notes": "Wood R4 / AKAIO menu supporting Pico-Loader and nds-bootstrap across 25+ flashcarts"
+    },
+    {
+      "id": "pico_loader",
+      "name": "Pico-Loader",
+      "repo": "LNH-team/pico-loader",
+      "kind": "github_latest_release",
+      "asset_pattern": "Pico_Loader_*.zip",
+      "exclude_patterns": [],
+      "notes": "Modern ARM7/ARM9 DS loader runtime by LNH Team"
+    },
+    {
+      "id": "ysmenu_custom_packages",
+      "name": "Sanrax YSMenu & R4iMenu Packages",
+      "repo": "Sanrax/YSMenu-Custom-Packages",
+      "kind": "github_latest_release",
+      "asset_pattern": "DEMON_YSMenu_7.06.zip",
+      "exclude_patterns": [],
+      "notes": "Timebomb-free R4iMenu v4.3 / v1.87b and RetroGameFan YSMenu 7.06 packages"
+    },
+    {
+      "id": "flashcart_archive",
+      "name": "Flashcard Archive",
+      "repo": "archive.flashcarts.net",
+      "kind": "direct_zip",
+      "asset_pattern": "*.zip",
+      "exclude_patterns": [],
+      "notes": "Preserved official Wood R4, AKAIO 1.9.0, BL2CK 1.31.0, Evolution OS, CycloDS, EDGE, and Stargate kernels"
+    }
+  ],
+  "workflows": [
+    {
+      "id": "flashcart_pico_launcher",
+      "title": "Pico-Launcher + Pico-Loader",
+      "summary": "Install or switch to modern Material-style Pico-Launcher & LNH-team Pico-Loader.",
+      "guide_url": "https://sanrax.github.io/flashcart-guides/",
+      "console_steps": [
+        "Safely eject the FAT32 microSD card and insert it into your flashcart.",
+        "Place your .nds ROMs inside /roms/nds (or /Games) on the card.",
+        "Power on your DS/DSi/3DS and launch the cartridge — it boots straight into Pico-Launcher."
+      ]
+    },
+    {
+      "id": "flashcart_akmenu_next",
+      "title": "AKMenu-Next (Wood/AKAIO UI)",
+      "summary": "Install or switch to classic Wood R4 / AKAIO-style AKMenu-Next with animated icons, themes, and Pico-Loader / nds-bootstrap.",
+      "guide_url": "https://sanrax.github.io/flashcart-guides/",
+      "console_steps": [
+        "Safely eject the FAT32 microSD card and insert it into your flashcart.",
+        "Place your .nds ROMs inside /roms/nds (or /Games) on the card.",
+        "Power on your console — your cart boots into AKMenu-Next (on CycloDS/EDGE without autoboot, launch boot.nds)."
+      ]
+    },
+    {
+      "id": "flashcart_wood_r4",
+      "title": "Wood R4 Kernel (1.62 / 1.64)",
+      "summary": "Install classic Wood R4 with soft-reset, cheats, and RTS (on r4ids.cn 1.64).",
+      "guide_url": "https://sanrax.github.io/flashcart-guides/",
+      "console_steps": [
+        "Safely eject the FAT32 microSD card (2 GB or smaller on Original R4 / M3 Simply) and insert into your cart.",
+        "Put your .nds ROMs in /Games (or root) and launch the cartridge."
+      ]
+    },
+    {
+      "id": "flashcart_r4imenu_43",
+      "title": "R4iMenu v4.3 (r4isdhc.com, No Timebomb)",
+      "summary": "Install timebomb-removed R4iMenu v4.3 for r4isdhc.com DEMON carts with Real-Time Save (RTS) support.",
+      "guide_url": "https://sanrax.github.io/flashcart-guides/cart-guides/r4i-sdhc/",
+      "console_steps": [
+        "Safely eject the FAT32 microSD card and insert it into your r4isdhc.com flashcart.",
+        "Put your .nds ROMs in /Games and boot into R4iMenu (with RTS & soft-reset enabled, timebomb removed)."
+      ]
+    },
+    {
+      "id": "flashcart_r4imenu_187",
+      "title": "R4iMenu v1.87b (r4i-sdhc.com, No Timebomb)",
+      "summary": "Install timebomb-removed R4iMenu v1.87b for r4i-sdhc.com DEMON carts with Real-Time Save (RTS) support.",
+      "guide_url": "https://sanrax.github.io/flashcart-guides/cart-guides/r4i-sdhc/",
+      "console_steps": [
+        "Safely eject the FAT32 microSD card and insert it into your r4i-sdhc.com flashcart.",
+        "Put your .nds ROMs in /Games and boot into R4iMenu (timebomb removed)."
+      ]
+    },
+    {
+      "id": "flashcart_demon_ysmenu",
+      "title": "RetroGameFan YSMenu 7.06",
+      "summary": "Lightweight, timebomb-free YSMenu 7.06 for DSTTi and DEMON-HW carts.",
+      "guide_url": "https://sanrax.github.io/flashcart-guides/cart-guides/r4i-sdhc/",
+      "console_steps": [
+        "Safely eject the FAT32 microSD card and insert it into your DSTTi / DEMON flashcart.",
+        "Put your .nds ROMs in /Games and launch the cartridge to boot directly into YSMenu."
+      ]
+    },
+    {
+      "id": "flashcart_akaio",
+      "title": "AKAIO 1.9.0",
+      "summary": "Classic high-compatibility AKAIO 1.9.0 kernel with soft-reset and DMA for Acekard 2 / 2i.",
+      "guide_url": "https://sanrax.github.io/flashcart-guides/cart-guides/acekard/",
+      "console_steps": [
+        "Safely eject the FAT32 microSD card and insert it into your Acekard 2 / 2i.",
+        "Put your .nds ROMs in /Games (or root) and launch the cartridge."
+      ]
+    },
+    {
+      "id": "flashcart_bl2ck",
+      "title": "BL2CK OS 1.31.0 (Brick-Safe)",
+      "summary": "Safe Wood-based BL2CK 1.31.0 kernel for Acekard/R4iTT hardware clones.",
+      "guide_url": "https://sanrax.github.io/flashcart-guides/cart-guides/bl2ck/",
+      "console_steps": [
+        "Safely eject the FAT32 microSD card and insert it into your BL2CK-compatible flashcart.",
+        "Put your .nds ROMs in /Games (or root) and power on to launch BL2CK."
+      ]
+    },
+    {
+      "id": "flashcart_eos",
+      "title": "SuperCard Evolution OS (EOS)",
+      "summary": "Install official Evolution OS for DSONE (SP6 with RTS) or DSTWO (v1.14 with GBA/SNES plugins).",
+      "guide_url": "https://sanrax.github.io/flashcart-guides/cart-guides/dsone/",
+      "console_steps": [
+        "Safely eject the FAT32 microSD card and insert it into your SuperCard cartridge.",
+        "For DSTWO plugins (TempGBA / CATSFC), copy plugin folders into /_dstwoplug if needed."
+      ]
+    },
+    {
+      "id": "flashcart_m3_sakura_pico",
+      "title": "M3 Sakura 1.49a + Pico-Launcher (GMP-Z003)",
+      "summary": "Keep classic Sakura RTS for older titles and launch _picoboot.nds inside Sakura for late DS games.",
+      "guide_url": "https://sanrax.github.io/flashcart-guides/cart-guides/m3izero_g003/",
+      "console_steps": [
+        "Safely eject the microSD card and insert it into your M3i Zero [GMP-Z003].",
+        "Launch older games in Sakura for Real-Time Save, or tap _picoboot.nds inside Sakura for modern DS compatibility."
+      ]
+    },
+    {
+      "id": "flashcart_cyclo_edge",
+      "title": "Stock OS + AKMenu-Next / nds-bootstrap",
+      "summary": "Stage CycloDS Evolution 2.3 / EDGE OS 2.3 alongside AKMenu-Next + nds-bootstrap for late DS games.",
+      "guide_url": "https://sanrax.github.io/flashcart-guides/cart-guides/cyclods/",
+      "console_steps": [
+        "Safely eject the microSD card and insert it into your CycloDS Evolution or EDGE cartridge.",
+        "Boot your cartridge (on CycloDS hold nothing to autoboot AKMenu-Next; on EDGE launch BOOT.NDS inside EDGE OS)."
+      ]
+    },
+    {
+      "id": "flashcart_stargate",
+      "title": "Stargate 3DS DS-Mode Kernel 1.0",
+      "summary": "Install the official Stargate 3DS DS-mode menu and runtime onto the microSD card.",
+      "guide_url": "https://sanrax.github.io/flashcart-guides/cart-guides/stargate/",
+      "console_steps": [
+        "Safely eject the FAT32 microSD card and insert it into your Stargate 3DS.",
+        "On CFW 3DS consoles, install Stargate-launcher .cia; on stock 3DS, use the cartridge button to toggle DS mode."
+      ]
+    },
+    {
+      "id": "dspico_uf2_devkit",
+      "title": "Flash DSpico Devkit (Panda) UF2",
+      "summary": "Write the DSpico profi200 devkit firmware (.uf2) onto the mounted RPI-RP2 bootloader.",
+      "guide_url": "https://sanrax.github.io/flashcart-guides/cart-guides/dspico/",
+      "console_steps": [
+        "Once DS Doctor writes the devkit .uf2 file, RPI-RP2 auto-ejects and reboots.",
+        "Unplug USB and test on IS-NITRO / devkit hardware."
+      ]
+    },
+    {
+      "id": "dspico_uf2_custom",
+      "title": "Flash Custom Local .uf2 (WRFUxxed / R4-Mode)",
+      "summary": "Validate and flash a user-supplied local .uf2 binary (such as a self-built WRFUxxed or R4-mode UF2) onto RPI-RP2.",
+      "guide_url": "https://sanrax.github.io/flashcart-guides/cart-guides/dspico/",
+      "console_steps": [
+        "Once DS Doctor writes your custom .uf2 file, RPI-RP2 auto-ejects and reboots.",
+        "Unplug USB, insert your FAT32 microSD with Pico-Launcher or AKMenu-Next, and test on your console (stock DSi/3DS for WRFUxxed)."
+      ]
+    }
+  ]
+}

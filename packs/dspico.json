@@ -1,0 +1,178 @@
+{
+  "schema_version": 1,
+  "hardware": {
+    "schema_version": 1,
+    "id": "dspico",
+    "name": "DSpico",
+    "short_name": "DSpico",
+    "manufacturer": "LNH Team",
+    "summary": "Open-source RP2040 Nintendo DS/DSi flashcart pairing USB RPI-RP2 UF2 firmware with FAT32 SD loader stacks.",
+    "topology": "system_or_cart",
+    "transports": ["sd_library", "uf2_bootloader"],
+    "platforms": ["nds"],
+    "revisions": [
+      {
+        "id": "rp2040_std",
+        "label": "Standard RP2040 Cart",
+        "visual_cue": "RP2040 USB-C / Micro-USB + BOOTSEL pads",
+        "incompatible_stacks": [],
+        "firmware_filename_override": "DSpico.uf2"
+      }
+    ],
+    "firmware": {
+      "method": "usb_uf2",
+      "volume_markers": ["RPI-RP2"],
+      "filename": "DSpico.uf2",
+      "notes": "Eject microSD (or hold BOOTSEL) and plug USB to mount RPI-RP2, then flash the UF2 firmware."
+    },
+    "safety_notices": [
+      {
+        "id": "dspico_uf2_eject",
+        "severity": "info",
+        "when": "pre_firmware",
+        "title": "Eject microSD before UF2 flashing",
+        "body": "DSpico enters RP2040 RPI-RP2 bootloader mode when connected over USB without a microSD card (or with BOOTSEL held). The drive auto-ejects once flashing completes."
+      },
+      {
+        "id": "dspico_hybrid_vs_wrfuxxed",
+        "severity": "warning",
+        "when": "pre_firmware",
+        "title": "Hybrid Firmware vs WRFUxxed compatibility",
+        "body": "DSpico Hybrid Firmware works on DS, DS Lite, and modded DSi/3DS consoles (including ntrboot). Unmodified stock DSi/3DS consoles require a user-built WRFUxxed UF2."
+      }
+    ],
+    "compatible_stacks": ["pico_loader"],
+    "boot_shims": [
+      {
+        "stack_id": "pico_loader",
+        "source_rel": "LAUNCHER.nds",
+        "dest_rel": "_picoboot.nds",
+        "notes": "Pico Launcher must sit at /_picoboot.nds on the microSD root."
+      },
+      {
+        "stack_id": "pico_loader",
+        "source_rel": "picoLoader9_DSPICO.bin",
+        "dest_rel": "_pico/picoLoader9.bin",
+        "notes": "DSpico requires the DSpico-specific ARM9 payload at _pico/picoLoader9.bin."
+      }
+    ],
+    "detect_markers": ["_picoboot.nds", "_pico/picoLoader7.bin", "_pico/picoLoader9.bin", "_pico/aplist.bin"],
+    "default_enabled": false,
+    "native_driver": false
+  },
+  "stack": {
+    "schema_version": 1,
+    "id": "pico_loader",
+    "name": "Pico Loader + Pico Launcher",
+    "upstream_repo": "LNH-team/pico-loader",
+    "summary": "Native DSpico ARM7/ARM9 loader, Pico Launcher menu, AP patch list & cheat DB support.",
+    "rom_dirs": ["roms/nds", "games/nds"],
+    "required_loader_files": [
+      "_picoboot.nds",
+      "_pico/picoLoader7.bin",
+      "_pico/picoLoader9.bin",
+      "_pico/aplist.bin",
+      "_pico/savelist.bin"
+    ],
+    "save_adapter": {
+      "extension": "sav",
+      "padding": "exact",
+      "location_mode": "adjacent",
+      "subdir_or_path": null,
+      "ini_probe_path": null,
+      "ini_key": null
+    },
+    "boxart": null,
+    "cheat_db_path": "_pico/usrcheat.dat",
+    "required_blobs": [
+      {
+        "name": "Nintendo DS ARM7 BIOS (optional)",
+        "dest_path": "_pico/biosnds7.rom",
+        "sha256": null,
+        "required": false,
+        "note": "Optional user-supplied ARM7 BIOS dump for DSiWare or encrypted ROM boot support."
+      }
+    ],
+    "detect_markers": ["_picoboot.nds", "_pico/picoLoader7.bin", "_pico/picoLoader9.bin"],
+    "provision_ops": [
+      { "op": "mkdir", "rel_path": "_pico" },
+      { "op": "mkdir", "rel_path": "roms/nds" }
+    ]
+  },
+  "region_extdata": {},
+  "upstream_sources": [
+    {
+      "id": "pico_launcher",
+      "name": "Pico Launcher",
+      "repo": "LNH-team/pico-launcher",
+      "kind": "github_latest_release",
+      "asset_pattern": "Pico_Launcher.zip",
+      "exclude_patterns": [],
+      "notes": "Provides LAUNCHER.nds (staged as _picoboot.nds) and _pico/themes"
+    },
+    {
+      "id": "pico_loader_dspico",
+      "name": "Pico Loader (DSpico)",
+      "repo": "LNH-team/pico-loader",
+      "kind": "github_latest_release",
+      "asset_pattern": "Pico_Loader_DSPICO.zip",
+      "exclude_patterns": [],
+      "notes": "Provides picoLoader7.bin, picoLoader9.bin, aplist.bin, patchlist.bin, and savelist.bin"
+    },
+    {
+      "id": "dspico_hybrid_fw",
+      "name": "DSpico Hybrid Firmware (UF2)",
+      "repo": "coderkei/dspico-hybrid-fw",
+      "kind": "github_latest_release",
+      "asset_pattern": "DSpico_Hybrid_B9S-1.3_GCD.uf2",
+      "exclude_patterns": [],
+      "notes": "Prebuilt UF2 firmware for DS, DS Lite, and modded DSi/3DS consoles"
+    },
+    {
+      "id": "akmenu_next",
+      "name": "AKMenu-Next",
+      "repo": "coderkei/akmenu-next",
+      "kind": "github_latest_release",
+      "asset_pattern": "akmenu-next-flashcart.zip",
+      "exclude_patterns": [],
+      "notes": "Provides boot.nds (staged as _picoboot.nds) and /_nds/akmenunext"
+    }
+  ],
+  "workflows": [
+    {
+      "id": "dspico_sd_setup",
+      "title": "DSpico microSD Setup (Pico-Launcher + Pico-Loader)",
+      "summary": "Install or update Pico Launcher (_picoboot.nds) and the DSpico Pico-Loader runtime (/_pico/) on a FAT32 microSD card.",
+      "guide_url": "https://sanrax.github.io/flashcart-guides/cart-guides/dspico/",
+      "console_steps": [
+        "Safely eject the FAT32 microSD card and insert it into your DSpico cartridge.",
+        "Make sure the DSpico has firmware flashed (either Hybrid Firmware via USB RPI-RP2 or stock WRFUxxed).",
+        "Place your .nds ROMs in /roms/nds on the microSD card.",
+        "Insert the DSpico into your DS/DSi/3DS and power on to launch Pico-Launcher."
+      ]
+    },
+    {
+      "id": "dspico_uf2_flash",
+      "title": "Flash DSpico Hybrid Firmware (USB UF2)",
+      "summary": "Write the DSpico Hybrid UF2 firmware directly onto the mounted RPI-RP2 RP2040 bootloader drive.",
+      "guide_url": "https://sanrax.github.io/flashcart-guides/cart-guides/dspico/",
+      "console_steps": [
+        "Once DS Doctor writes the .uf2 file, the RPI-RP2 drive will automatically eject and reboot your DSpico — this means flashing succeeded.",
+        "Unplug the USB cable from your DSpico.",
+        "Insert your FAT32 microSD card prepared with Pico-Launcher (_picoboot.nds) and /_pico/ into the DSpico, then test it on your DS, DS Lite, or modded DSi/3DS."
+      ]
+    },
+    {
+      "id": "dspico_akmenu_next",
+      "title": "DSpico microSD Setup (AKMenu-Next + Pico-Loader)",
+      "summary": "Install classic Wood R4 / AKAIO-style AKMenu-Next (_picoboot.nds) paired with DSpico Pico-Loader (/_pico/).",
+      "guide_url": "https://sanrax.github.io/flashcart-guides/cart-guides/dspico/",
+      "console_steps": [
+        "Safely eject the FAT32 microSD card and insert it into your DSpico cartridge.",
+        "Make sure the DSpico has firmware flashed (either Hybrid Firmware via USB RPI-RP2 or stock WRFUxxed).",
+        "Place your .nds ROMs in /roms/nds on the microSD card.",
+        "Insert the DSpico into your DS/DSi/3DS and power on to launch AKMenu-Next with built-in DSpico themes."
+      ]
+    }
+  ]
+}

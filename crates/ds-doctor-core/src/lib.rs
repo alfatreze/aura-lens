@@ -1,0 +1,34 @@
+#![forbid(unsafe_code)]
+
+pub mod browse;
+pub mod error;
+pub mod inspect;
+pub mod pack;
+pub mod plan;
+pub mod switcher;
+pub mod verify;
+
+pub use browse::{
+    CardInventory, ConfigFileEntry, EditableSetting, ExtraFeatureItem, GameEntry, HomebrewItem,
+    SettingKind, apply_ini_updates, browse_card, validate_editable_config_path,
+};
+pub use error::{CoreError, ErrorCode};
+pub use inspect::{
+    AppCategory, CardReport, CfwKind, ConsoleModel, DeviceTarget, HomebrewApp, Id0Entry,
+    LegacyClutterItem, NandRole, RecommendedTrack, Region, inspect_card, inspect_card_for_target,
+};
+pub use pack::{
+    PackBundle, builtin_3ds_pack, builtin_dspico_pack, builtin_m3ds_pack, builtin_packs,
+    builtin_universal_ds_pack,
+};
+pub use plan::{
+    BootWithoutSdResult, ConsoleCheckInput, MigrationPhaseId, MigrationPlan, PlanOp,
+    ResolvedArtifact, build_migration_plan, soundhax_filename,
+};
+pub use switcher::{
+    AutobootMode, BootHotkey, CatalogShellSpec, InstalledShellStatus, ShellEntry, ShellFamily,
+    SwitcherConfig, SwitcherStatus, boot_entry_rel_path, builtin_shell_catalog,
+    contains_switcher_marker, inspect_switcher, is_ysmenu_brick_risk, normalize_nds_sd_path,
+    sanitize_shell_id, validate_switcher_config,
+};
+pub use verify::{sha256_hex, validate_rel_path, validate_safe_delete_path};

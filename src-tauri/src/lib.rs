@@ -1,0 +1,439 @@
+#![forbid(unsafe_code)]
+
+use ds_doctor_core::{
+    BootHotkey, CardInventory, CardReport, CatalogShellSpec, ConsoleCheckInput, ConsoleModel,
+    DeviceTarget, MigrationPhaseId, MigrationPlan, PackBundle, Region, ResolvedArtifact,
+    ShellFamily, SwitcherConfig, SwitcherStatus, browse_card as core_browse_card,
+    build_migration_plan as core_build_plan, builtin_3ds_pack, builtin_packs,
+    inspect_card_for_target as core_inspect_card_for_target, validate_editable_config_path,
+};
+use ds_doctor_ops::executor::{
+    BackupMode, BackupReport, ConfigSaveReport, ExecuteConfirmation, ExecutionReport,
+    ProgressEvent, backup_card, execute_plan, resume_backup_card,
+    save_config_file as executor_save_config,
+};
+use ds_doctor_ops::github::{
+    UpstreamCheckResult, check_and_fetch_upstream_for_target,
+    stage_local_uf2 as host_stage_local_uf2,
+};
+use ds_doctor_ops::switcher;
+use ds_doctor_ops::volumes::{
+    VolumeInfo, eject_volume as os_eject_volume, list_volumes as os_list_volumes,
+    reveal_in_finder as os_reveal_in_finder,
+};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tauri::{AppHandle, Emitter, Manager};
+
+fn app_cache_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| format!("Failed resolving app cache dir: {e}"))?
+        .join("downloads");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Failed creating cache directory: {e}"))?;
+    Ok(dir)
+}
+
+fn app_journal_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Failed resolving app data dir: {e}"))?
+        .join("journals");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Failed creating journal directory: {e}"))?;
+    Ok(dir)
+}
+
+#[tauri::command]
+fn get_builtin_pack() -> PackBundle {
+    builtin_3ds_pack()
+}
+
+#[tauri::command]
+fn get_builtin_packs() -> Vec<PackBundle> {
+    builtin_packs()
+}
+
+#[tauri::command]
+async fn list_volumes() -> Result<Vec<VolumeInfo>, String> {
+    let task = tauri::async_runtime::spawn_blocking(os_list_volumes);
+    match tokio::time::timeout(Duration::from_secs(10), task).await {
+        Ok(Ok(volumes)) => Ok(volumes),
+        Ok(Err(e)) => Err(format!("Volume scan task panicked: {e}")),
+        Err(_) => Err(
+            "Timed out listing mounted volumes — an SD card or external drive may be unresponsive in macOS. Try unplugging and re-inserting the SD card, then click Refresh."
+                .into(),
+        ),
+    }
+}
+
+#[tauri::command]
+async fn inspect_card(
+    card_path: String,
+    target_override: Option<DeviceTarget>,
+) -> Result<CardReport, String> {
+    let path_for_err = card_path.clone();
+    let task = tauri::async_runtime::spawn_blocking(move || {
+        core_inspect_card_for_target(Path::new(&card_path), target_override).map_err(|e| e.message)
+    });
+    match tokio::time::timeout(Duration::from_secs(15), task).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Err(format!("Card inspection task panicked: {e}")),
+        Err(_) => Err(format!(
+            "Timed out scanning '{path_for_err}' — the SD card reader may be stalled or unresponsive. Try unplugging and re-inserting the SD card, then click Re-scan."
+        )),
+    }
+}
+
+#[tauri::command]
+async fn check_upstream_releases(
+    app: AppHandle,
+    target: Option<DeviceTarget>,
+    phase: Option<MigrationPhaseId>,
+    region: Region,
+    model: ConsoleModel,
+    firmware: Option<String>,
+) -> Result<UpstreamCheckResult, String> {
+    let cache = app_cache_dir(&app)?;
+    check_and_fetch_upstream_for_target(
+        &cache,
+        target.unwrap_or(DeviceTarget::Nintendo3ds),
+        phase,
+        region,
+        model,
+        firmware.as_deref(),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn stage_local_uf2(app: AppHandle, local_path: String) -> Result<ResolvedArtifact, String> {
+    let cache = app_cache_dir(&app)?;
+    let task = tauri::async_runtime::spawn_blocking(move || {
+        host_stage_local_uf2(&cache, Path::new(&local_path))
+    });
+    match tokio::time::timeout(Duration::from_secs(10), task).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Err(format!("UF2 staging task panicked: {e}")),
+        Err(_) => Err("Timed out validating local UF2 file.".into()),
+    }
+}
+
+#[tauri::command]
+fn build_migration_plan(
+    report: CardReport,
+    console_check: ConsoleCheckInput,
+    phase: MigrationPhaseId,
+    artifacts: BTreeMap<String, ResolvedArtifact>,
+    include_cleanup: bool,
+) -> Result<MigrationPlan, String> {
+    core_build_plan(&report, &console_check, phase, &artifacts, include_cleanup)
+        .map_err(|e| e.message)
+}
+
+#[tauri::command]
+async fn run_backup_card(
+    app: AppHandle,
+    card_path: String,
+    dest_dir: String,
+    mode: BackupMode,
+) -> Result<BackupReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        backup_card(
+            Path::new(&card_path),
+            Path::new(&dest_dir),
+            mode,
+            |ev: ProgressEvent| {
+                let _ = app.emit("ds-doctor://progress", ev);
+            },
+        )
+    })
+    .await
+    .map_err(|e| format!("Backup task panicked: {e}"))?
+}
+
+#[tauri::command]
+async fn run_resume_backup_card(
+    app: AppHandle,
+    card_path: String,
+    backup_dir: String,
+    mode: BackupMode,
+) -> Result<BackupReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        resume_backup_card(
+            Path::new(&card_path),
+            Path::new(&backup_dir),
+            mode,
+            |ev: ProgressEvent| {
+                let _ = app.emit("ds-doctor://progress", ev);
+            },
+        )
+    })
+    .await
+    .map_err(|e| format!("Resume backup task panicked: {e}"))?
+}
+
+#[tauri::command]
+async fn run_execute_plan(
+    app: AppHandle,
+    card_path: String,
+    plan: MigrationPlan,
+    artifacts: BTreeMap<String, ResolvedArtifact>,
+    confirm_writes: bool,
+    confirm_deletes: bool,
+) -> Result<ExecutionReport, String> {
+    let cache = app_cache_dir(&app)?;
+    let journal = app_journal_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        execute_plan(
+            Path::new(&card_path),
+            &plan,
+            &artifacts,
+            &cache,
+            &journal,
+            ExecuteConfirmation {
+                confirm_writes,
+                confirm_deletes,
+            },
+            |ev: ProgressEvent| {
+                let _ = app.emit("ds-doctor://progress", ev);
+            },
+        )
+    })
+    .await
+    .map_err(|e| format!("Execution task panicked: {e}"))?
+}
+
+#[tauri::command]
+async fn eject_volume(path: String) -> Result<String, String> {
+    let path_for_err = path.clone();
+    let task = tauri::async_runtime::spawn_blocking(move || os_eject_volume(&path));
+    match tokio::time::timeout(Duration::from_secs(20), task).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Err(format!("Eject task panicked: {e}")),
+        Err(_) => Err(format!(
+            "Timed out waiting for macOS to eject '{path_for_err}'. Check if Finder or another app is still using the SD card."
+        )),
+    }
+}
+
+#[tauri::command]
+async fn browse_card(card_path: String) -> Result<CardInventory, String> {
+    let path_for_err = card_path.clone();
+    let task = tauri::async_runtime::spawn_blocking(move || {
+        core_browse_card(Path::new(&card_path)).map_err(|e| e.message)
+    });
+    match tokio::time::timeout(Duration::from_secs(15), task).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Err(format!("Browse task panicked: {e}")),
+        Err(_) => Err(format!(
+            "Timed out browsing '{path_for_err}' — the SD card reader may be stalled."
+        )),
+    }
+}
+
+#[tauri::command]
+async fn read_config_file(card_path: String, rel_path: String) -> Result<String, String> {
+    let task = tauri::async_runtime::spawn_blocking(move || {
+        validate_editable_config_path(&rel_path).map_err(|e| e.message)?;
+        let path = Path::new(&card_path).join(&rel_path);
+        let meta = std::fs::metadata(&path)
+            .map_err(|e| format!("Failed reading config {rel_path}: {e}"))?;
+        if meta.len() > 256 * 1024 {
+            return Err(format!("Config file {rel_path} exceeds 256 KiB limit."));
+        }
+        std::fs::read_to_string(&path)
+            .map_err(|e| format!("Failed reading UTF-8 config {rel_path}: {e}"))
+    });
+    match tokio::time::timeout(Duration::from_secs(10), task).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Err(format!("Read config task panicked: {e}")),
+        Err(_) => Err("Timed out reading config file from SD card.".into()),
+    }
+}
+
+#[tauri::command]
+async fn save_config_file(
+    app: AppHandle,
+    card_path: String,
+    rel_path: String,
+    content: String,
+) -> Result<ConfigSaveReport, String> {
+    let journal = app_journal_dir(&app)?;
+    let task = tauri::async_runtime::spawn_blocking(move || {
+        executor_save_config(Path::new(&card_path), &rel_path, &content, &journal)
+    });
+    match tokio::time::timeout(Duration::from_secs(15), task).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Err(format!("Save config task panicked: {e}")),
+        Err(_) => Err("Timed out saving config file to SD card.".into()),
+    }
+}
+
+#[tauri::command]
+async fn inspect_switcher(card_path: String, target: DeviceTarget) -> Result<SwitcherStatus, String> {
+    let task = tauri::async_runtime::spawn_blocking(move || {
+        switcher::inspect_switcher(Path::new(&card_path), target)
+    });
+    match tokio::time::timeout(Duration::from_secs(15), task).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Err(format!("Switcher inspect task panicked: {e}")),
+        Err(_) => Err("Timed out inspecting multi-shell switcher on SD card.".into()),
+    }
+}
+
+#[tauri::command]
+fn get_shell_catalog(target: DeviceTarget) -> Vec<CatalogShellSpec> {
+    switcher::get_shell_catalog(target)
+}
+
+#[tauri::command]
+fn detect_local_sakura_build() -> Option<String> {
+    switcher::detect_local_sakura_build()
+}
+
+#[tauri::command]
+async fn install_switcher_bootloader(
+    app: AppHandle,
+    card_path: String,
+    target: DeviceTarget,
+    ensure_pico_loader: bool,
+) -> Result<SwitcherStatus, String> {
+    let cache = app_cache_dir(&app)?;
+    switcher::install_switcher_bootloader(&cache, Path::new(&card_path), target, ensure_pico_loader)
+        .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn add_community_shell(
+    app: AppHandle,
+    card_path: String,
+    target: DeviceTarget,
+    catalog_id: String,
+    custom_version: Option<String>,
+    hotkey: BootHotkey,
+    set_default: bool,
+) -> Result<SwitcherStatus, String> {
+    let cache = app_cache_dir(&app)?;
+    switcher::add_community_shell(
+        &cache,
+        Path::new(&card_path),
+        target,
+        catalog_id,
+        custom_version,
+        hotkey,
+        set_default,
+    )
+    .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn add_local_shell(
+    card_path: String,
+    target: DeviceTarget,
+    local_nds_path: String,
+    name: String,
+    version: String,
+    family: ShellFamily,
+    loader_dir: String,
+    hotkey: BootHotkey,
+    set_default: bool,
+) -> Result<SwitcherStatus, String> {
+    let task = tauri::async_runtime::spawn_blocking(move || {
+        switcher::add_local_shell(
+            Path::new(&card_path),
+            target,
+            Path::new(&local_nds_path),
+            name,
+            version,
+            family,
+            loader_dir,
+            hotkey,
+            set_default,
+        )
+    });
+    match tokio::time::timeout(Duration::from_secs(30), task).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Err(format!("Add local shell task panicked: {e}")),
+        Err(_) => Err("Timed out copying shell binary to SD card.".into()),
+    }
+}
+
+#[tauri::command]
+async fn save_switcher_config(
+    card_path: String,
+    target: DeviceTarget,
+    config: SwitcherConfig,
+) -> Result<SwitcherStatus, String> {
+    let task = tauri::async_runtime::spawn_blocking(move || {
+        switcher::save_switcher_config(Path::new(&card_path), target, config)
+    });
+    match tokio::time::timeout(Duration::from_secs(10), task).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Err(format!("Save switcher config task panicked: {e}")),
+        Err(_) => Err("Timed out saving switcher config.".into()),
+    }
+}
+
+#[tauri::command]
+async fn remove_shell(
+    card_path: String,
+    target: DeviceTarget,
+    shell_id: String,
+) -> Result<SwitcherStatus, String> {
+    let task = tauri::async_runtime::spawn_blocking(move || {
+        switcher::remove_shell(Path::new(&card_path), target, &shell_id)
+    });
+    match tokio::time::timeout(Duration::from_secs(15), task).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Err(format!("Remove shell task panicked: {e}")),
+        Err(_) => Err("Timed out removing shell from SD card.".into()),
+    }
+}
+
+#[tauri::command]
+async fn reveal_in_finder(path: String) -> Result<(), String> {
+    let task = tauri::async_runtime::spawn_blocking(move || os_reveal_in_finder(&path));
+    match tokio::time::timeout(Duration::from_secs(5), task).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Err(format!("Reveal task panicked: {e}")),
+        Err(_) => Err("Timed out revealing item in Finder.".into()),
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .invoke_handler(tauri::generate_handler![
+            get_builtin_pack,
+            get_builtin_packs,
+            list_volumes,
+            inspect_card,
+            check_upstream_releases,
+            stage_local_uf2,
+            build_migration_plan,
+            run_backup_card,
+            run_resume_backup_card,
+            run_execute_plan,
+            eject_volume,
+            browse_card,
+            read_config_file,
+            save_config_file,
+            reveal_in_finder,
+            inspect_switcher,
+            get_shell_catalog,
+            detect_local_sakura_build,
+            install_switcher_bootloader,
+            add_community_shell,
+            add_local_shell,
+            save_switcher_config,
+            remove_shell,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running DS Doctor");
+}

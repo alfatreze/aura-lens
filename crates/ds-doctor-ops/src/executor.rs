@@ -1,0 +1,1711 @@
+use crate::github::cached_artifact_path;
+use ds_doctor_core::{
+    MigrationPlan, PlanOp, ResolvedArtifact, sha256_hex, validate_editable_config_path,
+    validate_rel_path, validate_safe_delete_path,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use sysinfo::Disks;
+use zip::ZipArchive;
+
+static VOLUME_LOCKS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
+pub(crate) struct VolumeWriteGuard {
+    canon_path: PathBuf,
+}
+
+impl VolumeWriteGuard {
+    pub(crate) fn acquire(card_path: &Path) -> Result<Self, String> {
+        let canon = fs::canonicalize(card_path)
+            .map_err(|e| format!("Cannot resolve card path {}: {e}", card_path.display()))?;
+        let locks = VOLUME_LOCKS.get_or_init(|| Mutex::new(HashSet::new()));
+        let mut set = locks
+            .lock()
+            .map_err(|_| "Volume lock poisoned".to_string())?;
+        if !set.insert(canon.clone()) {
+            return Err(format!(
+                "Another operation is already writing to {}",
+                card_path.display()
+            ));
+        }
+        Ok(Self { canon_path: canon })
+    }
+}
+
+impl Drop for VolumeWriteGuard {
+    fn drop(&mut self) {
+        if let Some(locks) = VOLUME_LOCKS.get()
+            && let Ok(mut set) = locks.lock()
+        {
+            set.remove(&self.canon_path);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupMode {
+    #[default]
+    Full,
+    Essential,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProgressEvent {
+    pub kind: String,
+    pub current: u64,
+    pub total: u64,
+    pub label: String,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub file_bytes_done: u64,
+    pub file_bytes_total: u64,
+    pub speed_bytes_per_sec: u64,
+    pub eta_seconds: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupReport {
+    pub backup_dir: String,
+    pub backup_mode: BackupMode,
+    pub files_copied: u64,
+    pub files_skipped: u64,
+    pub files_total: u64,
+    pub bytes_copied: u64,
+    pub bytes_total: u64,
+    pub completed: bool,
+    pub resumed: bool,
+    pub manifest_path: Option<String>,
+    pub paused_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpStatus {
+    Verified,
+    Deleted,
+    Skipped,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecutedOpRecord {
+    pub label: String,
+    pub status: OpStatus,
+    pub dest_rel: String,
+    pub verified_sha256: Option<String>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecutionReport {
+    pub plan_id: String,
+    pub card_path: String,
+    pub journal_path: String,
+    pub records: Vec<ExecutedOpRecord>,
+    pub warnings: Vec<String>,
+}
+
+fn unix_timestamp() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn should_skip_backup_entry(name: &str) -> bool {
+    matches!(
+        name,
+        ".fseventsd" | ".Spotlight-V100" | ".Trashes" | "System Volume Information"
+    ) || name.starts_with("._")
+}
+
+fn collect_files(
+    root: &Path,
+    base: &Path,
+    out: &mut Vec<(PathBuf, PathBuf, u64)>,
+) -> Result<(), String> {
+    let entries =
+        fs::read_dir(root).map_err(|e| format!("Failed reading {}: {e}", root.display()))?;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if should_skip_backup_entry(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("Failed reading metadata for {}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_files(&path, base, out)?;
+        } else if meta.is_file() {
+            let rel = path
+                .strip_prefix(base)
+                .map_err(|e| format!("Path prefix error: {e}"))?
+                .to_path_buf();
+            out.push((path, rel, meta.len()));
+        }
+    }
+    Ok(())
+}
+
+const BACKUP_SPACE_MARGIN_BYTES: u64 = 128 * 1024 * 1024;
+
+fn format_gb(bytes: u64) -> String {
+    format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+}
+
+/// Finds available disk space for `path` by matching the longest mount-point prefix.
+pub fn available_space_for_path(path: &Path) -> Option<u64> {
+    let canon_target = fs::canonicalize(path).ok()?;
+    let disks = Disks::new_with_refreshed_list();
+    let mut best: Option<(usize, u64)> = None;
+    for disk in &disks {
+        let mount = disk.mount_point();
+        let canon_mount = fs::canonicalize(mount).unwrap_or_else(|_| mount.to_path_buf());
+        if canon_target.starts_with(&canon_mount) {
+            let depth = canon_mount.components().count();
+            if best.is_none_or(|(best_depth, _)| depth > best_depth) {
+                best = Some((depth, disk.available_space()));
+            }
+        }
+    }
+    best.map(|(_, avail)| avail)
+}
+
+/// Checks whether `available_bytes` can fit `bytes_needed` plus a 128 MiB safety margin.
+pub fn check_space(bytes_needed: u64, available_bytes: u64) -> Result<(), String> {
+    if bytes_needed == 0 {
+        return Ok(());
+    }
+    let required = bytes_needed.saturating_add(BACKUP_SPACE_MARGIN_BYTES);
+    if available_bytes < required {
+        return Err(format!(
+            "Not enough free space on destination drive: need {} (including 128 MB margin), but only {} is available. Free up space or choose another drive and resume.",
+            format_gb(required),
+            format_gb(available_bytes)
+        ));
+    }
+    Ok(())
+}
+
+fn sweep_backup_temps(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&p) {
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                sweep_backup_temps(&p);
+            } else if meta.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".dsdoc.tmp"))
+            {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+}
+
+const STREAM_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(150);
+
+/// Returns `true` only for large installed game content binaries under
+/// `Nintendo 3DS/<id0>/<id1>/title/.../content/*.app`. Never skips saves, extdata, dbs, or CFW.
+pub fn is_large_game_binary(rel: &Path) -> bool {
+    let comps: Vec<String> = rel
+        .components()
+        .filter_map(|c| c.as_os_str().to_str().map(|s| s.to_ascii_lowercase()))
+        .collect();
+    if comps.len() < 7 || comps[0] != "nintendo 3ds" {
+        return false;
+    }
+    let is_hex32 = |s: &str| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if !is_hex32(&comps[1]) || !is_hex32(&comps[2]) {
+        return false;
+    }
+    let has_title = comps[3] == "title";
+    let has_content = comps[4..comps.len() - 1].iter().any(|s| s == "content");
+    let is_app = comps.last().is_some_and(|name| name.ends_with(".app"));
+    has_title && has_content && is_app
+}
+
+struct PausedSnapshot {
+    backup_mode: BackupMode,
+    files_copied: u64,
+    files_skipped: u64,
+    files_total: u64,
+    bytes_copied: u64,
+    bytes_total: u64,
+    resumed: bool,
+}
+
+fn save_paused_report(
+    backup_dir: &Path,
+    card_path: &Path,
+    snap: PausedSnapshot,
+    paused_reason: String,
+) -> BackupReport {
+    let report = BackupReport {
+        backup_dir: backup_dir.display().to_string(),
+        backup_mode: snap.backup_mode,
+        files_copied: snap.files_copied,
+        files_skipped: snap.files_skipped,
+        files_total: snap.files_total,
+        bytes_copied: snap.bytes_copied,
+        bytes_total: snap.bytes_total,
+        completed: false,
+        resumed: snap.resumed,
+        manifest_path: None,
+        paused_reason: Some(paused_reason),
+    };
+    let state_path = backup_dir.join("backup-state.json");
+    if let Ok(bytes) = serde_json::to_vec_pretty(&serde_json::json!({
+        "source_card": card_path.display().to_string(),
+        "updated_unix": unix_timestamp(),
+        "report": report,
+    })) {
+        let _ = fs::write(state_path, bytes);
+    }
+    report
+}
+
+struct StreamTracker<'a, F> {
+    start: Instant,
+    last_emit: Instant,
+    bytes_written_this_run: u64,
+    bytes_done_before_file: u64,
+    bytes_total: u64,
+    file_index_one_based: u64,
+    files_total: u64,
+    label: String,
+    on_progress: &'a mut F,
+}
+
+impl<F: FnMut(ProgressEvent)> StreamTracker<'_, F> {
+    fn emit(&mut self, file_bytes_done: u64, file_bytes_total: u64) {
+        let bytes_done = self.bytes_done_before_file.saturating_add(file_bytes_done);
+        let elapsed = self.start.elapsed().as_secs_f64();
+        let speed = if elapsed >= 0.05 && self.bytes_written_this_run > 0 {
+            (self.bytes_written_this_run as f64 / elapsed) as u64
+        } else {
+            0
+        };
+        let remaining = self.bytes_total.saturating_sub(bytes_done);
+        let eta_seconds = remaining.checked_div(speed);
+        (self.on_progress)(ProgressEvent {
+            kind: "backup".into(),
+            current: self.file_index_one_based,
+            total: self.files_total,
+            label: self.label.clone(),
+            bytes_done,
+            bytes_total: self.bytes_total,
+            file_bytes_done,
+            file_bytes_total,
+            speed_bytes_per_sec: speed,
+            eta_seconds,
+        });
+    }
+}
+
+fn stream_copy_file<F: FnMut(ProgressEvent)>(
+    src: &Path,
+    tmp_dest: &Path,
+    dest: &Path,
+    file_size: u64,
+    buf: &mut [u8],
+    tracker: &mut StreamTracker<'_, F>,
+) -> std::io::Result<()> {
+    tracker.emit(0, file_size);
+
+    let mut reader = File::open(src)?;
+    let mut writer = File::create(tmp_dest)?;
+    let mut file_done = 0u64;
+
+    loop {
+        let n = reader.read(buf)?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n])?;
+        file_done = file_done.saturating_add(n as u64);
+        tracker.bytes_written_this_run = tracker.bytes_written_this_run.saturating_add(n as u64);
+
+        if tracker.last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+            tracker.last_emit = Instant::now();
+            tracker.emit(file_done.min(file_size), file_size);
+        }
+    }
+
+    writer.flush()?;
+    drop(writer);
+    fs::rename(tmp_dest, dest)?;
+    tracker.emit(file_size, file_size);
+    Ok(())
+}
+
+fn backup_or_resume_card<F>(
+    card_path: &Path,
+    dest_dir_or_parent: &Path,
+    mode: BackupMode,
+    resume_existing: bool,
+    mut on_progress: F,
+) -> Result<BackupReport, String>
+where
+    F: FnMut(ProgressEvent),
+{
+    if !card_path.is_dir() {
+        return Err(format!("Card path does not exist: {}", card_path.display()));
+    }
+    if !dest_dir_or_parent.is_dir() {
+        return Err(format!(
+            "Backup destination does not exist: {}",
+            dest_dir_or_parent.display()
+        ));
+    }
+
+    let canon_card =
+        fs::canonicalize(card_path).map_err(|e| format!("Failed resolving card path: {e}"))?;
+    let canon_dest = fs::canonicalize(dest_dir_or_parent)
+        .map_err(|e| format!("Failed resolving backup path: {e}"))?;
+
+    if canon_dest.starts_with(&canon_card) {
+        return Err("Backup destination cannot be inside the SD card itself.".into());
+    }
+
+    let mut all_files = Vec::new();
+    collect_files(&canon_card, &canon_card, &mut all_files)?;
+    let files: Vec<_> = match mode {
+        BackupMode::Full => all_files,
+        BackupMode::Essential => all_files
+            .into_iter()
+            .filter(|(_, rel, _)| !is_large_game_binary(rel))
+            .collect(),
+    };
+
+    let backup_dir = if resume_existing {
+        sweep_backup_temps(&canon_dest);
+        canon_dest.clone()
+    } else {
+        canon_dest.join(format!("ds-doctor-backup-{}", unix_timestamp()))
+    };
+
+    let files_total = files.len() as u64;
+    let bytes_total: u64 = files.iter().map(|(_, _, sz)| *sz).sum();
+
+    let mut completed_bytes_existing = 0u64;
+    let mut bytes_remaining = 0u64;
+    let mut files_skipped = 0u64;
+    let mut manifest_entries = Vec::new();
+    let mut pending_indices = Vec::new();
+
+    for (idx, (_, rel, size)) in files.iter().enumerate() {
+        let dest = backup_dir.join(rel);
+        let already_ok = if resume_existing {
+            fs::symlink_metadata(&dest)
+                .map(|m| m.is_file() && m.len() == *size)
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if already_ok {
+            files_skipped += 1;
+            completed_bytes_existing = completed_bytes_existing.saturating_add(*size);
+            manifest_entries.push(serde_json::json!({
+                "rel_path": rel.display().to_string(),
+                "size_bytes": size,
+            }));
+        } else {
+            bytes_remaining = bytes_remaining.saturating_add(*size);
+            pending_indices.push(idx);
+        }
+    }
+
+    if let Some(avail) = available_space_for_path(&canon_dest)
+        && let Err(space_err) = check_space(bytes_remaining, avail)
+    {
+        if resume_existing {
+            return Ok(save_paused_report(
+                &backup_dir,
+                card_path,
+                PausedSnapshot {
+                    backup_mode: mode,
+                    files_copied: 0,
+                    files_skipped,
+                    files_total,
+                    bytes_copied: completed_bytes_existing,
+                    bytes_total,
+                    resumed: true,
+                },
+                space_err,
+            ));
+        }
+        return Err(space_err);
+    }
+
+    if !resume_existing {
+        fs::create_dir_all(&backup_dir)
+            .map_err(|e| format!("Failed creating backup folder: {e}"))?;
+    }
+
+    let mut files_copied = 0u64;
+    let mut bytes_copied = completed_bytes_existing;
+    let run_start = Instant::now();
+    let mut bytes_written_this_run = 0u64;
+    let mut buf = vec![0u8; STREAM_BUFFER_BYTES];
+
+    if files_skipped > 0 {
+        on_progress(ProgressEvent {
+            kind: "backup".into(),
+            current: files_skipped,
+            total: files_total,
+            label: format!("Resuming: {files_skipped} existing files verified"),
+            bytes_done: completed_bytes_existing,
+            bytes_total,
+            file_bytes_done: 0,
+            file_bytes_total: 0,
+            speed_bytes_per_sec: 0,
+            eta_seconds: None,
+        });
+    }
+
+    for (offset, idx) in pending_indices.into_iter().enumerate() {
+        let (src, rel, size) = &files[idx];
+        let dest = backup_dir.join(rel);
+        if let Some(parent) = dest.parent()
+            && let Err(e) = fs::create_dir_all(parent)
+        {
+            let reason = format!("Paused while creating folder for {}: {e}", rel.display());
+            return Ok(save_paused_report(
+                &backup_dir,
+                card_path,
+                PausedSnapshot {
+                    backup_mode: mode,
+                    files_copied,
+                    files_skipped,
+                    files_total,
+                    bytes_copied,
+                    bytes_total,
+                    resumed: resume_existing,
+                },
+                reason,
+            ));
+        }
+
+        let tmp_name = format!(
+            ".{}.dsdoc.tmp",
+            dest.file_name().and_then(|n| n.to_str()).unwrap_or("file")
+        );
+        let tmp_dest = dest
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(tmp_name);
+
+        let mut tracker = StreamTracker {
+            start: run_start,
+            last_emit: Instant::now(),
+            bytes_written_this_run,
+            bytes_done_before_file: bytes_copied,
+            bytes_total,
+            file_index_one_based: files_skipped + offset as u64 + 1,
+            files_total,
+            label: rel.display().to_string(),
+            on_progress: &mut on_progress,
+        };
+
+        if let Err(e) = stream_copy_file(src, &tmp_dest, &dest, *size, &mut buf, &mut tracker) {
+            let _ = fs::remove_file(&tmp_dest);
+            let reason = format!(
+                "Backup paused on {} ({e}). Free up space if needed and click Resume Backup.",
+                rel.display()
+            );
+            return Ok(save_paused_report(
+                &backup_dir,
+                card_path,
+                PausedSnapshot {
+                    backup_mode: mode,
+                    files_copied,
+                    files_skipped,
+                    files_total,
+                    bytes_copied,
+                    bytes_total,
+                    resumed: resume_existing,
+                },
+                reason,
+            ));
+        }
+        bytes_written_this_run = tracker.bytes_written_this_run;
+
+        files_copied += 1;
+        bytes_copied = bytes_copied.saturating_add(*size);
+        manifest_entries.push(serde_json::json!({
+            "rel_path": rel.display().to_string(),
+            "size_bytes": size,
+        }));
+    }
+
+    let manifest_path = backup_dir.join("backup-manifest.json");
+    let manifest_json = serde_json::to_vec_pretty(&serde_json::json!({
+        "source_card": card_path.display().to_string(),
+        "backup_mode": mode,
+        "created_unix": unix_timestamp(),
+        "files_copied": files_copied,
+        "files_skipped": files_skipped,
+        "files_total": files_total,
+        "bytes_copied": bytes_copied,
+        "files": manifest_entries,
+    }))
+    .map_err(|e| format!("Failed serializing backup manifest: {e}"))?;
+    fs::write(&manifest_path, manifest_json)
+        .map_err(|e| format!("Failed writing backup manifest: {e}"))?;
+
+    let state_path = backup_dir.join("backup-state.json");
+    if state_path.exists() {
+        let _ = fs::remove_file(state_path);
+    }
+
+    Ok(BackupReport {
+        backup_dir: backup_dir.display().to_string(),
+        backup_mode: mode,
+        files_copied,
+        files_skipped,
+        files_total,
+        bytes_copied,
+        bytes_total,
+        completed: true,
+        resumed: resume_existing,
+        manifest_path: Some(manifest_path.display().to_string()),
+        paused_reason: None,
+    })
+}
+
+/// Creates a full or essential outside-the-card backup of the SD card's files (with space pre-flight).
+pub fn backup_card<F>(
+    card_path: &Path,
+    dest_parent: &Path,
+    mode: BackupMode,
+    on_progress: F,
+) -> Result<BackupReport, String>
+where
+    F: FnMut(ProgressEvent),
+{
+    backup_or_resume_card(card_path, dest_parent, mode, false, on_progress)
+}
+
+/// Resumes or incrementally updates an existing DS Doctor backup folder.
+pub fn resume_backup_card<F>(
+    card_path: &Path,
+    existing_backup_dir: &Path,
+    mode: BackupMode,
+    on_progress: F,
+) -> Result<BackupReport, String>
+where
+    F: FnMut(ProgressEvent),
+{
+    backup_or_resume_card(card_path, existing_backup_dir, mode, true, on_progress)
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("Failed creating {}: {e}", dst.display()))?;
+    let entries =
+        fs::read_dir(src).map_err(|e| format!("Failed reading {}: {e}", src.display()))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("Failed reading metadata {}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let target = dst.join(entry.file_name());
+        if meta.is_dir() {
+            copy_dir_recursive(&path, &target)?;
+        } else if meta.is_file() {
+            fs::copy(&path, &target)
+                .map_err(|e| format!("Failed backing up {}: {e}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Writes `bytes` to a temporary file beside `dest`, flushes with `sync_all()`,
+/// reads back and verifies SHA-256 matches `expected_sha256`, and atomically renames into place.
+fn write_verified_file(dest: &Path, bytes: &[u8], expected_sha256: &str) -> Result<String, String> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating parent dir {}: {e}", parent.display()))?;
+    }
+    let tmp_name = format!(
+        ".{}.dsdoc.tmp.{}",
+        dest.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+        std::process::id()
+    );
+    let tmp_path = dest
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(tmp_name);
+
+    {
+        let mut f = File::create(&tmp_path)
+            .map_err(|e| format!("Failed creating temp file {}: {e}", tmp_path.display()))?;
+        f.write_all(bytes)
+            .map_err(|e| format!("Failed writing temp file {}: {e}", tmp_path.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("Failed syncing temp file {}: {e}", tmp_path.display()))?;
+    }
+
+    let read_back = fs::read(&tmp_path)
+        .map_err(|e| format!("Failed reading back temp file {}: {e}", tmp_path.display()))?;
+    let actual_sha = sha256_hex(&read_back);
+    if actual_sha != expected_sha256 {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Read-back SHA-256 mismatch for {}: expected {expected_sha256}, got {actual_sha}",
+            dest.display()
+        ));
+    }
+
+    fs::rename(&tmp_path, dest)
+        .map_err(|e| format!("Failed moving verified file into {}: {e}", dest.display()))?;
+    Ok(actual_sha)
+}
+
+fn sweep_appledouble(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("._") {
+            let p = entry.path();
+            if let Ok(meta) = fs::symlink_metadata(&p)
+                && meta.is_file()
+                && meta.len() <= 8192
+            {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ExecuteConfirmation {
+    pub confirm_writes: bool,
+    pub confirm_deletes: bool,
+}
+
+/// Executes a reviewed `MigrationPlan` against `card_path` with explicit confirmation flags,
+/// rollback backup for deletions, and SHA-256 read-back verification for every file written.
+pub fn execute_plan<F>(
+    card_path: &Path,
+    plan: &MigrationPlan,
+    artifacts: &BTreeMap<String, ResolvedArtifact>,
+    cache_dir: &Path,
+    journal_root: &Path,
+    confirmation: ExecuteConfirmation,
+    mut on_progress: F,
+) -> Result<ExecutionReport, String>
+where
+    F: FnMut(ProgressEvent),
+{
+    if !confirmation.confirm_writes {
+        return Err("Execution refused: explicit write confirmation is required.".into());
+    }
+    if plan.has_deletions && !confirmation.confirm_deletes {
+        return Err(
+            "Execution refused: this plan includes deletions and requires delete confirmation."
+                .into(),
+        );
+    }
+    if !card_path.is_dir() {
+        return Err(format!("Card path does not exist: {}", card_path.display()));
+    }
+
+    let _guard = VolumeWriteGuard::acquire(card_path)?;
+
+    // Pre-validate every path in the plan before performing any disk write or delete.
+    for op in &plan.operations {
+        match op {
+            PlanOp::Mkdir { rel_path } => validate_rel_path(rel_path).map_err(|e| e.message)?,
+            PlanOp::StageArtifact { dest_rel, .. } => {
+                validate_rel_path(dest_rel).map_err(|e| e.message)?
+            }
+            PlanOp::ExtractArchiveEntry {
+                archive_path,
+                dest_rel,
+                ..
+            } => {
+                validate_rel_path(archive_path).map_err(|e| e.message)?;
+                validate_rel_path(dest_rel).map_err(|e| e.message)?;
+            }
+            PlanOp::ExtractArchiveDir {
+                archive_prefix,
+                dest_rel,
+                ..
+            } => {
+                validate_rel_path(archive_prefix).map_err(|e| e.message)?;
+                validate_rel_path(dest_rel).map_err(|e| e.message)?;
+            }
+            PlanOp::ExtractArchiveRoot { .. } => {}
+            PlanOp::CopyRelPath {
+                from_rel, to_rel, ..
+            } => {
+                validate_rel_path(from_rel).map_err(|e| e.message)?;
+                validate_rel_path(to_rel).map_err(|e| e.message)?;
+            }
+            PlanOp::DeleteRelPath { rel_path, .. } => {
+                validate_safe_delete_path(rel_path).map_err(|e| e.message)?
+            }
+        }
+    }
+
+    let plan_journal_dir = journal_root.join(format!("{}-{}", plan.plan_id, unix_timestamp()));
+    fs::create_dir_all(&plan_journal_dir)
+        .map_err(|e| format!("Failed creating journal dir: {e}"))?;
+
+    let mut records = Vec::new();
+    let mut warnings = Vec::new();
+    let mut touched_dirs = HashSet::new();
+    touched_dirs.insert(card_path.to_path_buf());
+
+    let total = plan.operations.len() as u64;
+
+    for (idx, op) in plan.operations.iter().enumerate() {
+        match op {
+            PlanOp::Mkdir { rel_path } => {
+                let dest = card_path.join(rel_path);
+                fs::create_dir_all(&dest)
+                    .map_err(|e| format!("Failed creating directory {rel_path}: {e}"))?;
+                touched_dirs.insert(dest);
+                records.push(ExecutedOpRecord {
+                    label: format!("Create folder /{rel_path}"),
+                    status: OpStatus::Verified,
+                    dest_rel: rel_path.clone(),
+                    verified_sha256: None,
+                    detail: "Directory ready".into(),
+                });
+            }
+            PlanOp::StageArtifact {
+                artifact_id,
+                dest_rel,
+                expected_sha256,
+                description,
+                ..
+            } => {
+                let art = artifacts
+                    .get(artifact_id)
+                    .ok_or_else(|| format!("Missing artifact metadata for '{artifact_id}'"))?;
+                let cached =
+                    cached_artifact_path(cache_dir, &art.id, &art.version_tag, &art.filename);
+                let bytes = fs::read(&cached)
+                    .map_err(|e| format!("Missing cached file {}: {e}", cached.display()))?;
+                let src_sha = sha256_hex(&bytes);
+                if &src_sha != expected_sha256 {
+                    return Err(format!(
+                        "Cached artifact '{}' failed SHA-256 check before writing.",
+                        art.filename
+                    ));
+                }
+                let dest = card_path.join(dest_rel);
+                if plan.phase.is_uf2_phase()
+                    || (dest_rel.to_ascii_lowercase().ends_with(".uf2")
+                        && card_path.join("INFO_UF2.TXT").is_file())
+                {
+                    if bytes.len() < 512 || &bytes[0..4] != b"UF2\n" {
+                        return Err(format!(
+                            "Artifact '{}' does not have a valid UF2 header.",
+                            art.filename
+                        ));
+                    }
+                    // RPI-RP2 virtual USB drives auto-eject the moment the final UF2 block is
+                    // written, so write directly without rename/read-back or AppleDouble sweeps.
+                    let write_res = fs::write(&dest, &bytes);
+                    let detail = match write_res {
+                        Ok(()) => format!(
+                            "Flashed UF2 directly to RPI-RP2 ({} bytes; device auto-reboots)",
+                            bytes.len()
+                        ),
+                        Err(e) if !card_path.exists() => format!(
+                            "Flashed UF2 to RPI-RP2 and device auto-ejected ({} bytes; {e})",
+                            bytes.len()
+                        ),
+                        Err(e) => {
+                            return Err(format!("Failed writing UF2 to {}: {e}", dest.display()));
+                        }
+                    };
+                    records.push(ExecutedOpRecord {
+                        label: description.clone(),
+                        status: OpStatus::Verified,
+                        dest_rel: dest_rel.clone(),
+                        verified_sha256: Some(src_sha),
+                        detail,
+                    });
+                } else {
+                    if let Some(p) = dest.parent() {
+                        touched_dirs.insert(p.to_path_buf());
+                    }
+                    let verified = write_verified_file(&dest, &bytes, &src_sha)?;
+                    records.push(ExecutedOpRecord {
+                        label: description.clone(),
+                        status: OpStatus::Verified,
+                        dest_rel: dest_rel.clone(),
+                        verified_sha256: Some(verified),
+                        detail: format!("Written & verified ({} bytes)", bytes.len()),
+                    });
+                }
+            }
+            PlanOp::ExtractArchiveEntry {
+                artifact_id,
+                archive_path,
+                dest_rel,
+                description,
+            } => {
+                let art = artifacts
+                    .get(artifact_id)
+                    .ok_or_else(|| format!("Missing artifact metadata for '{artifact_id}'"))?;
+                let cached =
+                    cached_artifact_path(cache_dir, &art.id, &art.version_tag, &art.filename);
+                let file = File::open(&cached)
+                    .map_err(|e| format!("Failed opening archive {}: {e}", cached.display()))?;
+                let mut archive = ZipArchive::new(file)
+                    .map_err(|e| format!("Invalid zip archive {}: {e}", art.filename))?;
+
+                let mut entry_bytes = None;
+                for i in 0..archive.len() {
+                    let mut entry = archive
+                        .by_index(i)
+                        .map_err(|e| format!("Zip entry read error: {e}"))?;
+                    let Some(enclosed) = entry.enclosed_name() else {
+                        continue;
+                    };
+                    if enclosed == Path::new(archive_path) {
+                        let mut buf = Vec::new();
+                        entry
+                            .read_to_end(&mut buf)
+                            .map_err(|e| format!("Failed reading {archive_path} from zip: {e}"))?;
+                        entry_bytes = Some(buf);
+                        break;
+                    }
+                }
+                let bytes = entry_bytes.ok_or_else(|| {
+                    format!(
+                        "Archive '{}' did not contain expected entry '{archive_path}'",
+                        art.filename
+                    )
+                })?;
+                let expected = sha256_hex(&bytes);
+                let dest = card_path.join(dest_rel);
+                if let Some(p) = dest.parent() {
+                    touched_dirs.insert(p.to_path_buf());
+                }
+                let verified = write_verified_file(&dest, &bytes, &expected)?;
+                records.push(ExecutedOpRecord {
+                    label: description.clone(),
+                    status: OpStatus::Verified,
+                    dest_rel: dest_rel.clone(),
+                    verified_sha256: Some(verified),
+                    detail: format!("Extracted & verified ({} bytes)", bytes.len()),
+                });
+            }
+            PlanOp::ExtractArchiveDir {
+                artifact_id,
+                archive_prefix,
+                dest_rel,
+                description,
+            } => {
+                let art = artifacts
+                    .get(artifact_id)
+                    .ok_or_else(|| format!("Missing artifact metadata for '{artifact_id}'"))?;
+                let cached =
+                    cached_artifact_path(cache_dir, &art.id, &art.version_tag, &art.filename);
+                let file = File::open(&cached)
+                    .map_err(|e| format!("Failed opening archive {}: {e}", cached.display()))?;
+                let mut archive = ZipArchive::new(file)
+                    .map_err(|e| format!("Invalid zip archive {}: {e}", art.filename))?;
+
+                let mut count = 0usize;
+                for i in 0..archive.len() {
+                    let mut entry = archive
+                        .by_index(i)
+                        .map_err(|e| format!("Zip entry read error: {e}"))?;
+                    let Some(enclosed) = entry.enclosed_name() else {
+                        continue;
+                    };
+                    let Ok(sub_rel) = enclosed.strip_prefix(archive_prefix) else {
+                        continue;
+                    };
+                    if sub_rel.as_os_str().is_empty() {
+                        continue;
+                    }
+                    let target_rel = Path::new(dest_rel).join(sub_rel);
+                    let target_path = card_path.join(&target_rel);
+                    if entry.is_dir() {
+                        fs::create_dir_all(&target_path).map_err(|e| {
+                            format!("Failed creating dir {}: {e}", target_path.display())
+                        })?;
+                        touched_dirs.insert(target_path);
+                    } else {
+                        let mut buf = Vec::new();
+                        entry
+                            .read_to_end(&mut buf)
+                            .map_err(|e| format!("Failed reading archive file: {e}"))?;
+                        let expected = sha256_hex(&buf);
+                        if let Some(p) = target_path.parent() {
+                            touched_dirs.insert(p.to_path_buf());
+                        }
+                        write_verified_file(&target_path, &buf, &expected)?;
+                        count += 1;
+                    }
+                }
+                if count == 0 {
+                    warnings.push(format!(
+                        "No files found under '{archive_prefix}/' inside '{}'",
+                        art.filename
+                    ));
+                }
+                records.push(ExecutedOpRecord {
+                    label: description.clone(),
+                    status: if count > 0 {
+                        OpStatus::Verified
+                    } else {
+                        OpStatus::Skipped
+                    },
+                    dest_rel: dest_rel.clone(),
+                    verified_sha256: None,
+                    detail: format!("Extracted & verified {count} files"),
+                });
+            }
+            PlanOp::ExtractArchiveRoot {
+                artifact_id,
+                description,
+            } => {
+                let art = artifacts
+                    .get(artifact_id)
+                    .ok_or_else(|| format!("Missing artifact metadata for '{artifact_id}'"))?;
+                let cached =
+                    cached_artifact_path(cache_dir, &art.id, &art.version_tag, &art.filename);
+                let file = File::open(&cached)
+                    .map_err(|e| format!("Failed opening archive {}: {e}", cached.display()))?;
+                let mut archive = ZipArchive::new(file)
+                    .map_err(|e| format!("Invalid zip archive {}: {e}", art.filename))?;
+
+                let mut count = 0usize;
+                for i in 0..archive.len() {
+                    let mut entry = archive
+                        .by_index(i)
+                        .map_err(|e| format!("Zip entry read error: {e}"))?;
+                    let Some(enclosed) = entry.enclosed_name() else {
+                        continue;
+                    };
+                    let rel_str = enclosed.to_string_lossy().replace('\\', "/");
+                    let trimmed = rel_str.trim_matches('/');
+                    if trimmed.is_empty()
+                        || trimmed.starts_with("__MACOSX/")
+                        || trimmed == "__MACOSX"
+                        || trimmed
+                            .rsplit('/')
+                            .next()
+                            .is_some_and(|name| name == ".DS_Store" || name.starts_with("._"))
+                    {
+                        continue;
+                    }
+                    validate_rel_path(trimmed).map_err(|e| e.message)?;
+                    let target_path = card_path.join(trimmed);
+                    if entry.is_dir() {
+                        fs::create_dir_all(&target_path).map_err(|e| {
+                            format!("Failed creating dir {}: {e}", target_path.display())
+                        })?;
+                        touched_dirs.insert(target_path);
+                    } else {
+                        let mut buf = Vec::new();
+                        entry
+                            .read_to_end(&mut buf)
+                            .map_err(|e| format!("Failed reading archive file: {e}"))?;
+                        let expected = sha256_hex(&buf);
+                        if let Some(p) = target_path.parent() {
+                            touched_dirs.insert(p.to_path_buf());
+                        }
+                        write_verified_file(&target_path, &buf, &expected)?;
+                        count += 1;
+                    }
+                }
+                records.push(ExecutedOpRecord {
+                    label: description.clone(),
+                    status: if count > 0 {
+                        OpStatus::Verified
+                    } else {
+                        OpStatus::Skipped
+                    },
+                    dest_rel: "/".into(),
+                    verified_sha256: None,
+                    detail: format!("Extracted & verified {count} files"),
+                });
+            }
+            PlanOp::CopyRelPath {
+                from_rel,
+                to_rel,
+                description,
+            } => {
+                let src = card_path.join(from_rel);
+                if !src.is_file() {
+                    records.push(ExecutedOpRecord {
+                        label: description.clone(),
+                        status: OpStatus::Skipped,
+                        dest_rel: to_rel.clone(),
+                        verified_sha256: None,
+                        detail: format!("Source /{from_rel} not present on card"),
+                    });
+                } else {
+                    let bytes =
+                        fs::read(&src).map_err(|e| format!("Failed reading /{from_rel}: {e}"))?;
+                    let expected = sha256_hex(&bytes);
+                    let dest = card_path.join(to_rel);
+                    if let Some(p) = dest.parent() {
+                        touched_dirs.insert(p.to_path_buf());
+                    }
+                    let verified = write_verified_file(&dest, &bytes, &expected)?;
+                    records.push(ExecutedOpRecord {
+                        label: description.clone(),
+                        status: OpStatus::Verified,
+                        dest_rel: to_rel.clone(),
+                        verified_sha256: Some(verified),
+                        detail: format!("Copied & verified ({} bytes)", bytes.len()),
+                    });
+                }
+            }
+            PlanOp::DeleteRelPath {
+                rel_path, reason, ..
+            } => {
+                let target = card_path.join(rel_path);
+                if !target.exists() {
+                    records.push(ExecutedOpRecord {
+                        label: format!("Remove /{rel_path}"),
+                        status: OpStatus::Skipped,
+                        dest_rel: rel_path.clone(),
+                        verified_sha256: None,
+                        detail: "Already absent".into(),
+                    });
+                } else {
+                    let backup_target = plan_journal_dir.join("deleted").join(rel_path);
+                    if target.is_dir() {
+                        copy_dir_recursive(&target, &backup_target)?;
+                        fs::remove_dir_all(&target)
+                            .map_err(|e| format!("Failed removing dir {rel_path}: {e}"))?;
+                    } else {
+                        if let Some(p) = backup_target.parent() {
+                            fs::create_dir_all(p)
+                                .map_err(|e| format!("Failed creating rollback dir: {e}"))?;
+                        }
+                        fs::copy(&target, &backup_target)
+                            .map_err(|e| format!("Failed backing up {rel_path}: {e}"))?;
+                        fs::remove_file(&target)
+                            .map_err(|e| format!("Failed removing file {rel_path}: {e}"))?;
+                    }
+                    records.push(ExecutedOpRecord {
+                        label: format!("Remove /{rel_path}"),
+                        status: OpStatus::Deleted,
+                        dest_rel: rel_path.clone(),
+                        verified_sha256: None,
+                        detail: format!("{reason} (backed up in rollback journal)"),
+                    });
+                }
+            }
+        }
+
+        on_progress(ProgressEvent {
+            kind: "execute".into(),
+            current: (idx + 1) as u64,
+            total,
+            label: records.last().map(|r| r.label.clone()).unwrap_or_default(),
+            bytes_done: 0,
+            bytes_total: 0,
+            file_bytes_done: 0,
+            file_bytes_total: 0,
+            speed_bytes_per_sec: 0,
+            eta_seconds: None,
+        });
+    }
+
+    if !plan.phase.is_uf2_phase() {
+        for dir in touched_dirs {
+            sweep_appledouble(&dir);
+        }
+    }
+
+    let journal_path = plan_journal_dir.join("journal.json");
+    let journal_bytes = serde_json::to_vec_pretty(&serde_json::json!({
+        "plan_id": plan.plan_id,
+        "phase": plan.phase,
+        "card_path": card_path.display().to_string(),
+        "executed_unix": unix_timestamp(),
+        "records": records,
+        "warnings": warnings,
+    }))
+    .map_err(|e| format!("Failed serializing journal: {e}"))?;
+    fs::write(&journal_path, journal_bytes).map_err(|e| format!("Failed writing journal: {e}"))?;
+
+    Ok(ExecutionReport {
+        plan_id: plan.plan_id.clone(),
+        card_path: card_path.display().to_string(),
+        journal_path: journal_path.display().to_string(),
+        records,
+        warnings,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigSaveReport {
+    pub rel_path: String,
+    pub verified_sha256: String,
+    pub backup_path: String,
+    pub size_bytes: u64,
+}
+
+/// Safely saves an edited config/text file on the card after validating its path, creating a
+/// rollback backup in `journal_root`, and verifying the write with SHA-256 read-back.
+pub fn save_config_file(
+    card_path: &Path,
+    rel_path: &str,
+    content: &str,
+    journal_root: &Path,
+) -> Result<ConfigSaveReport, String> {
+    if !card_path.is_dir() {
+        return Err(format!("Card path does not exist: {}", card_path.display()));
+    }
+    validate_editable_config_path(rel_path).map_err(|e| e.message)?;
+    let bytes = content.as_bytes();
+    if bytes.len() > 256 * 1024 {
+        return Err("Config file exceeds the 256 KiB safety limit.".into());
+    }
+
+    let _guard = VolumeWriteGuard::acquire(card_path)?;
+    let dest = card_path.join(rel_path);
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating config parent dir: {e}"))?;
+    }
+
+    let sanitized_name: String = rel_path
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let backup_dir = journal_root.join("config-backups");
+    fs::create_dir_all(&backup_dir)
+        .map_err(|e| format!("Failed creating config backup dir: {e}"))?;
+    let backup_path = backup_dir.join(format!("{}-{sanitized_name}", unix_timestamp()));
+    if dest.is_file() {
+        fs::copy(&dest, &backup_path)
+            .map_err(|e| format!("Failed backing up existing {rel_path}: {e}"))?;
+    }
+
+    let expected = sha256_hex(bytes);
+    let verified = write_verified_file(&dest, bytes, &expected)?;
+    if let Some(parent) = dest.parent() {
+        sweep_appledouble(parent);
+    }
+
+    Ok(ConfigSaveReport {
+        rel_path: rel_path.into(),
+        verified_sha256: verified,
+        backup_path: backup_path.display().to_string(),
+        size_bytes: bytes.len() as u64,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ds_doctor_core::{
+        BootWithoutSdResult, ConsoleCheckInput, MigrationPhaseId, build_migration_plan,
+        inspect_card,
+    };
+    use tempfile::tempdir;
+    use zip::write::SimpleFileOptions;
+
+    fn make_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        if let Some(p) = path.parent() {
+            fs::create_dir_all(p).unwrap();
+        }
+        let file = File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        for (name, data) in entries {
+            zip.start_file(*name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn backup_refuses_destination_inside_card() {
+        let card = tempdir().unwrap();
+        fs::create_dir_all(card.path().join("sub")).unwrap();
+        let err = backup_card(
+            card.path(),
+            &card.path().join("sub"),
+            BackupMode::Full,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.contains("inside the SD card"));
+    }
+
+    #[test]
+    fn execute_plan_stages_verifies_and_journals_menuhax_deletion() {
+        let root = tempdir().unwrap();
+        let card = root.path().join("card");
+        let cache = root.path().join("cache");
+        let journal = root.path().join("journal");
+        let backup = root.path().join("backup");
+        fs::create_dir_all(&card).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir_all(&journal).unwrap();
+        fs::create_dir_all(&backup).unwrap();
+
+        // Populate fake 2016 EUR N3DS card
+        let sys_id0 = "a9def58231467d96fef0909d6ea9986d";
+        let emu_id0 = "b99e56cebafd3b20234cf74e835d32d9";
+        let id1 = "0123456789abcdef0123456789abcdef";
+        let ext_dir = card.join(format!(
+            "Nintendo 3DS/{sys_id0}/{id1}/extdata/00000000/00000098"
+        ));
+        fs::create_dir_all(&ext_dir).unwrap();
+        fs::write(ext_dir.join("00000001"), b"menuhax-payload").unwrap();
+        fs::create_dir_all(card.join(format!("Nintendo 3DS/{emu_id0}/{id1}/title"))).unwrap();
+        fs::write(
+            card.join(format!("Nintendo 3DS/{emu_id0}/{id1}/title/game.app")),
+            vec![7u8; 4096],
+        )
+        .unwrap();
+        fs::write(card.join("ReiNand.dat"), b"reinand").unwrap();
+        fs::write(
+            card.join("ropbinpayload_menuhax_EUR12288_new3ds.bin"),
+            vec![0u8; 32],
+        )
+        .unwrap();
+
+        // Prepare fake cached artifacts
+        let sh_bytes = b"soundhax-m4a-data";
+        let sh_path = cached_artifact_path(&cache, "soundhax", "master", "soundhax-eur-n3ds.m4a");
+        fs::create_dir_all(sh_path.parent().unwrap()).unwrap();
+        fs::write(&sh_path, sh_bytes).unwrap();
+
+        let oa_bytes = b"otherapp-bin-data";
+        let oa_path = cached_artifact_path(&cache, "otherapp", "v1.4.0", "otherapp.bin");
+        fs::create_dir_all(oa_path.parent().unwrap()).unwrap();
+        fs::write(&oa_path, oa_bytes).unwrap();
+
+        let safe_zip =
+            cached_artifact_path(&cache, "safeb9sinstaller", "v0.0.7", "SafeB9SInstaller.zip");
+        make_zip(&safe_zip, &[("SafeB9SInstaller.bin", b"safeb9s-bin")]);
+
+        let b9s_zip = cached_artifact_path(&cache, "boot9strap", "1.4", "boot9strap-1.4.zip");
+        make_zip(
+            &b9s_zip,
+            &[
+                ("boot9strap.firm", b"b9s-firm"),
+                ("boot9strap.firm.sha", b"b9s-sha"),
+            ],
+        );
+
+        let luma_zip = cached_artifact_path(&cache, "luma3ds", "v13.5", "Luma3DSv13.5.zip");
+        make_zip(
+            &luma_zip,
+            &[
+                ("boot.firm", b"Luma3DS v13.5\x00"),
+                ("boot.3dsx", b"hbl-3dsx"),
+            ],
+        );
+
+        let mut artifacts = BTreeMap::new();
+        artifacts.insert(
+            "soundhax".into(),
+            ResolvedArtifact {
+                id: "soundhax".into(),
+                version_tag: "master".into(),
+                filename: "soundhax-eur-n3ds.m4a".into(),
+                sha256: sha256_hex(sh_bytes),
+                size_bytes: sh_bytes.len() as u64,
+                download_url: "https://raw.githubusercontent.com/nedwill/soundhax/master/soundhax-eur-n3ds.m4a".into(),
+            },
+        );
+        artifacts.insert(
+            "otherapp".into(),
+            ResolvedArtifact {
+                id: "otherapp".into(),
+                version_tag: "v1.4.0".into(),
+                filename: "otherapp.bin".into(),
+                sha256: sha256_hex(oa_bytes),
+                size_bytes: oa_bytes.len() as u64,
+                download_url: "https://github.com/TuxSH/universal-otherapp".into(),
+            },
+        );
+        for (id, tag, file) in [
+            ("safeb9sinstaller", "v0.0.7", "SafeB9SInstaller.zip"),
+            ("boot9strap", "1.4", "boot9strap-1.4.zip"),
+            ("luma3ds", "v13.5", "Luma3DSv13.5.zip"),
+        ] {
+            artifacts.insert(
+                id.into(),
+                ResolvedArtifact {
+                    id: id.into(),
+                    version_tag: tag.into(),
+                    filename: file.into(),
+                    sha256: "zip".into(),
+                    size_bytes: 100,
+                    download_url: "https://github.com/example".into(),
+                },
+            );
+        }
+
+        // Backup works
+        let bk = backup_card(&card, &backup, BackupMode::Full, |_| {}).unwrap();
+        assert!(bk.completed);
+        assert!(bk.files_copied >= 4);
+
+        let report = inspect_card(&card).unwrap();
+        let plan = build_migration_plan(
+            &report,
+            &ConsoleCheckInput {
+                boot_without_sd: BootWithoutSdResult::BootsToHomeMenu,
+                firmware_version: Some("9.2.0-20E".into()),
+                ..Default::default()
+            },
+            MigrationPhaseId::Phase1InstallB9s,
+            &artifacts,
+            false,
+        )
+        .unwrap();
+
+        // Refuses without confirmations
+        assert!(
+            execute_plan(
+                &card,
+                &plan,
+                &artifacts,
+                &cache,
+                &journal,
+                ExecuteConfirmation {
+                    confirm_writes: false,
+                    confirm_deletes: true,
+                },
+                |_| {}
+            )
+            .is_err()
+        );
+        assert!(
+            execute_plan(
+                &card,
+                &plan,
+                &artifacts,
+                &cache,
+                &journal,
+                ExecuteConfirmation {
+                    confirm_writes: true,
+                    confirm_deletes: false,
+                },
+                |_| {}
+            )
+            .is_err()
+        );
+
+        let exec = execute_plan(
+            &card,
+            &plan,
+            &artifacts,
+            &cache,
+            &journal,
+            ExecuteConfirmation {
+                confirm_writes: true,
+                confirm_deletes: true,
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert!(Path::new(&exec.journal_path).is_file());
+        assert!(!ext_dir.exists());
+        assert!(
+            card.join(format!("Nintendo 3DS/{emu_id0}/{id1}/title/game.app"))
+                .is_file()
+        );
+        assert!(card.join("boot.firm").is_file());
+        assert!(card.join("boot9strap/boot9strap.firm").is_file());
+        assert!(card.join("soundhax-eur-n3ds.m4a").is_file());
+    }
+
+    #[test]
+    fn check_space_rejects_when_insufficient() {
+        assert!(check_space(1024, 200 * 1024 * 1024).is_ok());
+        let err = check_space(2 * 1024 * 1024 * 1024, 1024 * 1024 * 1024).unwrap_err();
+        assert!(err.contains("Not enough free space"));
+    }
+
+    #[test]
+    fn resume_backup_skips_completed_files_and_cleans_tmp_files() {
+        let root = tempdir().unwrap();
+        let card = root.path().join("card");
+        let partial = root.path().join("partial_backup");
+        fs::create_dir_all(card.join("Nintendo 3DS")).unwrap();
+        fs::create_dir_all(&partial).unwrap();
+
+        fs::write(card.join("a.bin"), b"alpha-12345").unwrap();
+        fs::write(card.join("b.bin"), b"bravo-67890").unwrap();
+
+        // Simulate partial backup: a.bin finished, b.bin left a .dsdoc.tmp
+        fs::write(partial.join("a.bin"), b"alpha-12345").unwrap();
+        fs::write(partial.join(".b.bin.dsdoc.tmp"), b"half").unwrap();
+
+        let report = resume_backup_card(&card, &partial, BackupMode::Full, |_| {}).unwrap();
+        assert!(report.completed);
+        assert!(report.resumed);
+        assert_eq!(report.files_skipped, 1);
+        assert_eq!(report.files_copied, 1);
+        assert_eq!(report.files_total, 2);
+        assert!(partial.join("b.bin").is_file());
+        assert!(!partial.join(".b.bin.dsdoc.tmp").exists());
+        assert!(report.manifest_path.is_some());
+    }
+
+    #[test]
+    fn essential_backup_skips_game_app_but_keeps_saves_and_cfw() {
+        let root = tempdir().unwrap();
+        let card = root.path().join("card");
+        let backup = root.path().join("backup");
+        let id0 = "b99e56cebafd3b20234cf74e835d32d9";
+        let id1 = "0123456789abcdef0123456789abcdef";
+
+        fs::create_dir_all(card.join(format!(
+            "Nintendo 3DS/{id0}/{id1}/title/00040000/00149f00/content"
+        )))
+        .unwrap();
+        fs::create_dir_all(card.join(format!(
+            "Nintendo 3DS/{id0}/{id1}/title/00040000/00149f00/data"
+        )))
+        .unwrap();
+        fs::create_dir_all(card.join(format!(
+            "Nintendo 3DS/{id0}/{id1}/extdata/00000000/00000098"
+        )))
+        .unwrap();
+        fs::create_dir_all(&backup).unwrap();
+
+        fs::write(card.join("boot.firm"), b"luma").unwrap();
+        fs::write(
+            card.join(format!(
+                "Nintendo 3DS/{id0}/{id1}/title/00040000/00149f00/content/00000000.app"
+            )),
+            vec![1u8; 4096],
+        )
+        .unwrap();
+        fs::write(
+            card.join(format!(
+                "Nintendo 3DS/{id0}/{id1}/title/00040000/00149f00/content/00000000.tmd"
+            )),
+            b"tmd",
+        )
+        .unwrap();
+        fs::write(
+            card.join(format!(
+                "Nintendo 3DS/{id0}/{id1}/title/00040000/00149f00/data/00000001.sav"
+            )),
+            b"save-data",
+        )
+        .unwrap();
+        fs::write(
+            card.join(format!(
+                "Nintendo 3DS/{id0}/{id1}/extdata/00000000/00000098/00000001"
+            )),
+            b"ext",
+        )
+        .unwrap();
+
+        let report = backup_card(&card, &backup, BackupMode::Essential, |_| {}).unwrap();
+        assert!(report.completed);
+        assert_eq!(report.backup_mode, BackupMode::Essential);
+        // boot.firm + .tmd + .sav + extdata = 4 files (.app skipped)
+        assert_eq!(report.files_total, 4);
+        let bk_dir = Path::new(&report.backup_dir);
+        assert!(bk_dir.join("boot.firm").is_file());
+        assert!(
+            bk_dir
+                .join(format!(
+                    "Nintendo 3DS/{id0}/{id1}/title/00040000/00149f00/data/00000001.sav"
+                ))
+                .is_file()
+        );
+        assert!(
+            !bk_dir
+                .join(format!(
+                    "Nintendo 3DS/{id0}/{id1}/title/00040000/00149f00/content/00000000.app"
+                ))
+                .exists()
+        );
+    }
+
+    #[test]
+    fn streaming_backup_reports_byte_and_file_progress() {
+        let root = tempdir().unwrap();
+        let card = root.path().join("card");
+        let backup = root.path().join("backup");
+        fs::create_dir_all(&card).unwrap();
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(card.join("big.bin"), vec![9u8; 64 * 1024]).unwrap();
+
+        let mut events = Vec::new();
+        let report = backup_card(&card, &backup, BackupMode::Full, |ev| events.push(ev)).unwrap();
+        assert!(report.completed);
+        assert!(events.len() >= 2);
+        assert_eq!(events.first().unwrap().file_bytes_done, 0);
+        assert_eq!(events.last().unwrap().file_bytes_done, 64 * 1024);
+        assert_eq!(events.last().unwrap().bytes_done, 64 * 1024);
+    }
+
+    #[test]
+    fn save_config_file_backs_up_verifies_and_blocks_protected_paths() {
+        let root = tempdir().unwrap();
+        let card = root.path().join("card");
+        let journal = root.path().join("journal");
+        fs::create_dir_all(card.join("luma")).unwrap();
+        fs::write(card.join("luma/config.ini"), b"autoboot_emunand = 1\n").unwrap();
+
+        let report =
+            save_config_file(&card, "luma/config.ini", "autoboot_emunand = 0\n", &journal).unwrap();
+        assert_eq!(
+            fs::read_to_string(card.join("luma/config.ini")).unwrap(),
+            "autoboot_emunand = 0\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&report.backup_path).unwrap(),
+            "autoboot_emunand = 1\n"
+        );
+
+        assert!(save_config_file(&card, "Nintendo 3DS/bad.ini", "x", &journal).is_err());
+        assert!(save_config_file(&card, "boot.firm", "x", &journal).is_err());
+    }
+
+    #[test]
+    fn executes_extract_archive_root_copy_and_kernel_migration() {
+        let root = tempdir().unwrap();
+        let card = root.path().join("card");
+        let cache = root.path().join("cache");
+        let journal = root.path().join("journal");
+        fs::create_dir_all(card.join("Games")).unwrap();
+        fs::create_dir_all(card.join("TTMenu")).unwrap();
+        fs::write(card.join("Games/Mario.nds"), b"rom").unwrap();
+        fs::write(card.join("Games/Mario.0"), b"save0").unwrap();
+        fs::write(card.join("TTMenu/usrcheat.dat"), b"cheatdb").unwrap();
+        fs::write(card.join("YSMenu.nds"), b"ysmenu").unwrap();
+
+        let pkg_dir = cache.join("ace_wood").join("1.62");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        let zip_path = pkg_dir.join("Ace3DS+_R4iLS_Wood_R4_1.62.zip");
+        {
+            let file = File::create(&zip_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("_DSMENU.DAT", opts).unwrap();
+            zip.write_all(b"wood-dat").unwrap();
+            zip.start_file("__rpg/globalsettings.ini", opts).unwrap();
+            zip.write_all(b"[system]\n").unwrap();
+            zip.start_file("__MACOSX/._junk", opts).unwrap();
+            zip.write_all(b"junk").unwrap();
+            zip.finish().unwrap();
+        }
+        let zip_bytes = fs::read(&zip_path).unwrap();
+        let mut artifacts = BTreeMap::new();
+        artifacts.insert(
+            "ace_wood".to_string(),
+            ResolvedArtifact {
+                id: "ace_wood".into(),
+                version_tag: "1.62".into(),
+                filename: "Ace3DS+_R4iLS_Wood_R4_1.62.zip".into(),
+                sha256: sha256_hex(&zip_bytes),
+                size_bytes: zip_bytes.len() as u64,
+                download_url: "https://archive.flashcarts.net/test.zip".into(),
+            },
+        );
+
+        let plan = MigrationPlan {
+            plan_id: "test-kernel-switch".into(),
+            phase: MigrationPhaseId::FlashcartWoodR4,
+            title: "Switch to Wood".into(),
+            summary: "test".into(),
+            guide_url: "https://sanrax.github.io/flashcart-guides/".into(),
+            operations: vec![
+                PlanOp::CopyRelPath {
+                    from_rel: "Games/Mario.0".into(),
+                    to_rel: "Games/Mario.sav".into(),
+                    description: "Convert .0 to .sav".into(),
+                },
+                PlanOp::Mkdir {
+                    rel_path: "__rpg/cheats".into(),
+                },
+                PlanOp::CopyRelPath {
+                    from_rel: "TTMenu/usrcheat.dat".into(),
+                    to_rel: "__rpg/cheats/usrcheat.dat".into(),
+                    description: "Migrate cheats".into(),
+                },
+                PlanOp::DeleteRelPath {
+                    rel_path: "TTMenu".into(),
+                    reason: "Quarantine old YSMenu".into(),
+                    is_menuhax_extdata: false,
+                },
+                PlanOp::ExtractArchiveRoot {
+                    artifact_id: "ace_wood".into(),
+                    description: "Extract Wood R4".into(),
+                },
+            ],
+            has_deletions: true,
+            safety_notices: vec![],
+            console_steps: vec![],
+            notes: vec![],
+        };
+
+        let report = execute_plan(
+            &card,
+            &plan,
+            &artifacts,
+            &cache,
+            &journal,
+            ExecuteConfirmation {
+                confirm_writes: true,
+                confirm_deletes: true,
+            },
+            |_| {},
+        )
+        .unwrap();
+
+        assert!(card.join("Games/Mario.nds").is_file());
+        assert!(card.join("Games/Mario.0").is_file());
+        assert_eq!(fs::read(card.join("Games/Mario.sav")).unwrap(), b"save0");
+        assert_eq!(
+            fs::read(card.join("__rpg/cheats/usrcheat.dat")).unwrap(),
+            b"cheatdb"
+        );
+        assert!(card.join("_DSMENU.DAT").is_file());
+        assert!(!card.join("__MACOSX").exists());
+        assert!(!card.join("TTMenu").exists());
+        assert!(
+            Path::new(&report.journal_path)
+                .parent()
+                .unwrap()
+                .join("deleted/TTMenu/usrcheat.dat")
+                .is_file()
+        );
+    }
+}

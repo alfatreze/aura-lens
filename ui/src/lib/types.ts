@@ -1,0 +1,489 @@
+export type DeviceTarget =
+  | 'nintendo_3ds'
+  | 'm3ds_real'
+  | 'm3i_zero_g003'
+  | 'dspico_sd'
+  | 'dspico_uf2'
+  | 'ace3ds_r4ils'
+  | 'dstti_demon'
+  | 'dstti_clone'
+  | 'r4ids_cn'
+  | 'acekard2i'
+  | 'bl2ck_clone'
+  | 'r4_original'
+  | 'supercard_dsone'
+  | 'supercard_dstwo'
+  | 'ezflash_parallel'
+  | 'cyclods_edge'
+  | 'stargate3ds'
+  | 'unknown';
+
+export type CfwKind =
+  | 'luma3ds'
+  | 'rei_nand'
+  | 'menu_hax_only'
+  | 'arm9_loader_hax'
+  | 'stock'
+  | 'unknown';
+
+export type Region = 'eur' | 'usa' | 'jpn' | 'kor' | 'twn' | 'chn' | 'unknown';
+export type ConsoleModel = 'new3ds' | 'old3ds' | 'unknown';
+export type NandRole = 'single_nand' | 'likely_sys_nand' | 'likely_emu_nand' | 'unknown';
+export type AppCategory = 'modern' | 'legacy' | 'other';
+export type RecommendedTrack =
+  | 'needs_hardware_check'
+  | 'soundhax_migration'
+  | 'a9lh_to_b9s_migration'
+  | 'move_emu_nand_pending'
+  | 'finalize_pending'
+  | 'luma_update'
+  | 'not_a3ds_card';
+
+export type BootWithoutSdResult = 'unknown' | 'boots_to_home_menu' | 'blue_led_flashes_off';
+export type MigrationPhaseId =
+  | 'phase1_install_b9s'
+  | 'phase2_move_emu_nand'
+  | 'phase3_finalize_and_cleanup'
+  | 'update_luma_only'
+  | 'm3_sakura_ysmenu_dual_boot'
+  | 'm3_ysmenu_standalone'
+  | 'm3_pico_launcher'
+  | 'm3_akmenu_next'
+  | 'dspico_sd_setup'
+  | 'dspico_akmenu_next'
+  | 'dspico_uf2_flash'
+  | 'dspico_uf2_devkit'
+  | 'dspico_uf2_custom'
+  | 'flashcart_pico_launcher'
+  | 'flashcart_akmenu_next'
+  | 'flashcart_wood_r4'
+  | 'flashcart_r4i_menu43'
+  | 'flashcart_r4i_menu187'
+  | 'flashcart_demon_ysmenu'
+  | 'flashcart_akaio'
+  | 'flashcart_bl2ck'
+  | 'flashcart_eos'
+  | 'flashcart_m3_sakura_pico'
+  | 'flashcart_cyclo_or_edge'
+  | 'flashcart_stargate';
+
+export interface VolumeInfo {
+  name: string;
+  path: string;
+  total_bytes: number;
+  available_bytes: number;
+  is_removable: boolean;
+  has_3ds_markers: boolean;
+  detected_target: DeviceTarget;
+}
+
+export interface Id0Entry {
+  id0: string;
+  id1s: string[];
+  size_bytes: number;
+  menuhax_extdata_paths: string[];
+  likely_role: NandRole;
+}
+
+export interface HomebrewApp {
+  name: string;
+  rel_path: string;
+  category: AppCategory;
+  note: string;
+}
+
+export interface LegacyClutterItem {
+  rel_path: string;
+  is_dir: boolean;
+  size_bytes: number;
+  reason: string;
+}
+
+export interface CardReport {
+  card_path: string;
+  target: DeviceTarget;
+  detected_target: DeviceTarget;
+  is_3ds_card: boolean;
+  m3_has_sakura: boolean;
+  m3_has_ysmenu: boolean;
+  m3_has_pico: boolean;
+  dspico_has_picoboot: boolean;
+  dspico_has_loader: boolean;
+  has_akmenu: boolean;
+  is_uf2_bootloader: boolean;
+  uf2_board_info: string | null;
+  detected_kernels: string[];
+  detected_kernel_paths: string[];
+  cheat_db_rel_path: string | null;
+  legacy_m3_dot0_saves: string[];
+  cfw: CfwKind;
+  luma_version: string | null;
+  has_boot_firm: boolean;
+  has_boot_3dsx: boolean;
+  has_luma_config: boolean;
+  luma_autoboot_emunand: boolean;
+  has_boot9strap_files: boolean;
+  has_godmode9: boolean;
+  has_finalize_staged: boolean;
+  has_finalize_script: boolean;
+  has_nand_backup: boolean;
+  has_a9lh_payload: boolean;
+  has_menuhax_files: boolean;
+  has_ctrbootmanager: boolean;
+  has_reinand_files: boolean;
+  has_emunand_split: boolean;
+  likely_emunand_migrated: boolean;
+  region: Region;
+  model: ConsoleModel;
+  id0_folders: Id0Entry[];
+  homebrew_apps: HomebrewApp[];
+  installed_modern_titles: string[];
+  legacy_clutter: LegacyClutterItem[];
+  recommended_track: RecommendedTrack;
+  summary: string;
+  warnings: string[];
+}
+
+export interface ConsoleCheckInput {
+  boot_without_sd: BootWithoutSdResult;
+  firmware_version: string | null;
+  region_override: Region | null;
+  model_override: ConsoleModel | null;
+  sysnand_id0_override: string | null;
+}
+
+export interface ResolvedArtifact {
+  id: string;
+  version_tag: string;
+  filename: string;
+  sha256: string;
+  size_bytes: number;
+  download_url: string;
+}
+
+export interface UpstreamCheckResult {
+  artifacts: Record<string, ResolvedArtifact>;
+  warnings: string[];
+}
+
+export interface SafetyNotice {
+  id: string;
+  severity: 'info' | 'warning' | 'critical';
+  when: 'pre_sync' | 'pre_firmware' | 'pre_install';
+  title: string;
+  body: string;
+}
+
+export type PlanOp =
+  | { op: 'mkdir'; rel_path: string }
+  | {
+      op: 'stage_artifact';
+      artifact_id: string;
+      dest_rel: string;
+      expected_sha256: string;
+      size_bytes: number;
+      description: string;
+    }
+  | {
+      op: 'extract_archive_entry';
+      artifact_id: string;
+      archive_path: string;
+      dest_rel: string;
+      description: string;
+    }
+  | {
+      op: 'extract_archive_dir';
+      artifact_id: string;
+      archive_prefix: string;
+      dest_rel: string;
+      description: string;
+    }
+  | {
+      op: 'extract_archive_root';
+      artifact_id: string;
+      description: string;
+    }
+  | {
+      op: 'copy_rel_path';
+      from_rel: string;
+      to_rel: string;
+      description: string;
+    }
+  | {
+      op: 'delete_rel_path';
+      rel_path: string;
+      reason: string;
+      is_menuhax_extdata: boolean;
+    };
+
+export interface MigrationPlan {
+  plan_id: string;
+  phase: MigrationPhaseId;
+  title: string;
+  summary: string;
+  guide_url: string;
+  operations: PlanOp[];
+  has_deletions: boolean;
+  safety_notices: SafetyNotice[];
+  console_steps: string[];
+  notes: string[];
+}
+
+export type BackupMode = 'full' | 'essential';
+
+export interface ProgressEvent {
+  kind: string;
+  current: number;
+  total: number;
+  label: string;
+  bytes_done: number;
+  bytes_total: number;
+  file_bytes_done: number;
+  file_bytes_total: number;
+  speed_bytes_per_sec: number;
+  eta_seconds: number | null;
+}
+
+export interface BackupReport {
+  backup_dir: string;
+  backup_mode: BackupMode;
+  files_copied: number;
+  files_skipped: number;
+  files_total: number;
+  bytes_copied: number;
+  bytes_total: number;
+  completed: boolean;
+  resumed: boolean;
+  manifest_path: string | null;
+  paused_reason: string | null;
+}
+
+export interface ExecutedOpRecord {
+  label: string;
+  status: 'verified' | 'deleted' | 'skipped' | 'failed';
+  dest_rel: string;
+  verified_sha256: string | null;
+  detail: string;
+}
+
+export interface ExecutionReport {
+  plan_id: string;
+  card_path: string;
+  journal_path: string;
+  records: ExecutedOpRecord[];
+  warnings: string[];
+}
+
+export interface PackBundle {
+  schema_version: number;
+  hardware: {
+    id: string;
+    name: string;
+    short_name: string;
+    manufacturer: string;
+    summary: string;
+    topology: string;
+    detect_markers: string[];
+    safety_notices: SafetyNotice[];
+  };
+  stack: {
+    id: string;
+    name: string;
+    upstream_repo: string;
+    summary: string;
+    required_loader_files: string[];
+  };
+  region_extdata: Record<string, string>;
+  upstream_sources: Array<{
+    id: string;
+    name: string;
+    repo: string;
+    kind: string;
+    asset_pattern: string;
+    notes: string;
+  }>;
+  workflows: Array<{
+    id: string;
+    title: string;
+    summary: string;
+    guide_url: string;
+    console_steps: string[];
+  }>;
+}
+
+export interface GameEntry {
+  name: string;
+  filename: string;
+  rel_path: string;
+  platform: string;
+  format: string;
+  size_bytes: number;
+  internal_title: string | null;
+  has_save: boolean;
+  save_rel_path: string | null;
+}
+
+export interface HomebrewItem {
+  name: string;
+  rel_path: string;
+  kind: string;
+  category: string;
+  size_bytes: number;
+  note: string;
+}
+
+export interface ExtraFeatureItem {
+  name: string;
+  rel_path: string;
+  kind: string;
+  size_bytes: number;
+  detail: string;
+}
+
+export type SettingKind =
+  | { type: 'boolean' }
+  | { type: 'choice'; options: string[] }
+  | { type: 'text' };
+
+export interface EditableSetting {
+  key: string;
+  label: string;
+  description: string;
+  kind: SettingKind;
+  value: string;
+}
+
+export interface ConfigFileEntry {
+  rel_path: string;
+  title: string;
+  kind: string;
+  size_bytes: number;
+  summary: string;
+  settings: EditableSetting[];
+}
+
+export interface CardInventory {
+  card_path: string;
+  games: GameEntry[];
+  installed_3ds_title_count: number;
+  homebrew: HomebrewItem[];
+  extras: ExtraFeatureItem[];
+  configs: ConfigFileEntry[];
+  truncated: boolean;
+}
+
+export interface ConfigSaveReport {
+  rel_path: string;
+  verified_sha256: string;
+  backup_path: string;
+  size_bytes: number;
+}
+
+export type ShellFamily =
+  | 'sakura_infinite'
+  | 'pico_launcher'
+  | 'akmenu_next'
+  | 'twilight_menu'
+  | 'ysmenu'
+  | 'm3_sakura'
+  | 'godmode9i'
+  | 'custom';
+
+export type BootHotkey =
+  | 'none'
+  | 'A'
+  | 'B'
+  | 'X'
+  | 'Y'
+  | 'L'
+  | 'R'
+  | 'UP'
+  | 'DOWN'
+  | 'LEFT'
+  | 'RIGHT'
+  | 'SELECT'
+  | 'START'
+  | 'L+R';
+
+export type AutobootMode = 'instant' | 'countdown' | 'menu';
+
+export interface ShellEntry {
+  id: string;
+  name: string;
+  version: string;
+  family: ShellFamily;
+  nds_path: string;
+  loader_dir: string;
+  hotkey: BootHotkey;
+  enabled: boolean;
+  notes: string;
+  installed_at: number | null;
+}
+
+export interface SwitcherConfig {
+  schema_version: number;
+  default_id: string | null;
+  menu_hotkey: BootHotkey;
+  autoboot_mode: AutobootMode;
+  countdown_sec: number;
+  remember_last: boolean;
+  last_booted_id: string | null;
+  shells: ShellEntry[];
+}
+
+export interface InstalledShellStatus {
+  entry: ShellEntry;
+  file_exists: boolean;
+  file_size_bytes: number | null;
+  is_default: boolean;
+}
+
+export interface SwitcherStatus {
+  card_path: string;
+  target: DeviceTarget;
+  boot_entry_rel_path: string;
+  switcher_installed: boolean;
+  switcher_size_bytes: number | null;
+  has_pico_loader_runtime: boolean;
+  has_existing_non_switcher_boot: boolean;
+  config: SwitcherConfig;
+  shells: InstalledShellStatus[];
+  warnings: string[];
+}
+
+export interface CatalogShellSpec {
+  id: string;
+  name: string;
+  family: ShellFamily;
+  tagline: string;
+  description: string;
+  default_version_hint: string;
+  runtime_dirs: string[];
+  source_kind: string;
+  compatible: boolean;
+  incompatibility_reason: string | null;
+  is_brick_risk: boolean;
+}
+
+export function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let val = bytes;
+  let idx = 0;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx += 1;
+  }
+  return `${val.toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`;
+}
+
+export function formatDuration(seconds: number | null): string {
+  if (seconds === null || !Number.isFinite(seconds) || seconds <= 0) return 'calculating…';
+  if (seconds < 60) return `${Math.round(seconds)}s`;
+  const mins = Math.floor(seconds / 60);
+  const secs = Math.round(seconds % 60);
+  if (mins < 60) return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `${hrs}h ${remMins}m` : `${hrs}h`;
+}

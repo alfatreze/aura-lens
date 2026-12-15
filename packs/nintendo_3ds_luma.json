@@ -1,0 +1,219 @@
+{
+  "schema_version": 1,
+  "hardware": {
+    "schema_version": 1,
+    "id": "nintendo_3ds",
+    "name": "Nintendo 3DS Family",
+    "short_name": "3DS",
+    "manufacturer": "Nintendo",
+    "summary": "Nintendo 3DS / New 3DS / 2DS SD card supporting Soundhax, boot9strap, Luma3DS, and GodMode9.",
+    "topology": "system_or_cart",
+    "transports": ["sd_library"],
+    "platforms": ["3ds", "nds"],
+    "revisions": [
+      {
+        "id": "new_3ds",
+        "label": "New 3DS / New 3DS XL / New 2DS XL",
+        "visual_cue": "Includes C-Stick and ZL/ZR shoulder buttons",
+        "incompatible_stacks": [],
+        "firmware_filename_override": null
+      },
+      {
+        "id": "old_3ds",
+        "label": "Old 3DS / Old 3DS XL / Old 2DS",
+        "visual_cue": "Original layout without C-Stick",
+        "incompatible_stacks": [],
+        "firmware_filename_override": null
+      }
+    ],
+    "firmware": {
+      "method": "sd_card_root",
+      "volume_markers": ["Nintendo 3DS"],
+      "filename": "boot.firm",
+      "notes": "After boot9strap is installed, place Luma3DS boot.firm on the SD root. Official Nintendo System Updates are safe once modern Luma3DS + boot9strap are active."
+    },
+    "safety_notices": [
+      {
+        "id": "n3ds_never_sysupdater",
+        "severity": "critical",
+        "when": "pre_install",
+        "title": "Never run legacy sysUpdater tools",
+        "body": "Legacy 2016 downgrade tools (sysUpdater, SafeSysUpdater, PastaCFW) can brick your console. Modern Soundhax + boot9strap does not downgrade firmware."
+      },
+      {
+        "id": "n3ds_backup_first",
+        "severity": "warning",
+        "when": "pre_install",
+        "title": "Back up the SD card before making changes",
+        "body": "Create a full copy of your SD card outside the card before clearing MenuHax extdata or staging exploit payloads."
+      },
+      {
+        "id": "n3ds_update_only_after_b9s",
+        "severity": "warning",
+        "when": "pre_firmware",
+        "title": "Do not run System Update until boot9strap + Luma3DS are active",
+        "body": "Keep your console on its current SysNAND firmware until boot9strap and the latest Luma3DS boot.firm are verified working."
+      }
+    ],
+    "compatible_stacks": ["luma3ds_b9s"],
+    "boot_shims": [],
+    "detect_markers": ["Nintendo 3DS", "boot.firm", "ReiNand.dat", "arm9loaderhax.bin"],
+    "default_enabled": false,
+    "native_driver": false
+  },
+  "stack": {
+    "schema_version": 1,
+    "id": "luma3ds_b9s",
+    "name": "boot9strap + Luma3DS",
+    "upstream_repo": "LumaTeam/Luma3DS",
+    "summary": "Modern permanent 3DS custom firmware stack replacing ReiNand, MenuHax, CtrBootManager, and A9LH.",
+    "rom_dirs": ["cias", "roms/nds", "3ds"],
+    "required_loader_files": ["boot.firm", "boot.3dsx", "luma/payloads/GodMode9.firm"],
+    "save_adapter": {
+      "extension": "sav",
+      "padding": "exact",
+      "location_mode": "central",
+      "subdir_or_path": "Nintendo 3DS",
+      "ini_probe_path": null,
+      "ini_key": null
+    },
+    "boxart": null,
+    "cheat_db_path": null,
+    "required_blobs": [],
+    "detect_markers": ["boot.firm", "luma/config.ini", "boot9strap/boot9strap.firm"],
+    "provision_ops": [
+      { "op": "mkdir", "rel_path": "boot9strap" },
+      { "op": "mkdir", "rel_path": "luma/payloads" },
+      { "op": "mkdir", "rel_path": "gm9" }
+    ]
+  },
+  "region_extdata": {
+    "eur": "00000098",
+    "usa": "0000008f",
+    "jpn": "00000082",
+    "kor": "000000A9",
+    "twn": "000000B1",
+    "chn": "000000A1"
+  },
+  "upstream_sources": [
+    {
+      "id": "luma3ds",
+      "name": "Luma3DS",
+      "repo": "LumaTeam/Luma3DS",
+      "kind": "github_latest_release",
+      "asset_pattern": "Luma3DS*.zip",
+      "exclude_patterns": [],
+      "notes": "Provides boot.firm and boot.3dsx"
+    },
+    {
+      "id": "boot9strap",
+      "name": "boot9strap",
+      "repo": "SciresM/boot9strap",
+      "kind": "github_latest_release",
+      "asset_pattern": "boot9strap-*.zip",
+      "exclude_patterns": ["-dev", "-ntr"],
+      "notes": "Provides boot9strap/boot9strap.firm and boot9strap.firm.sha"
+    },
+    {
+      "id": "safeb9sinstaller",
+      "name": "SafeB9SInstaller",
+      "repo": "d0k3/SafeB9SInstaller",
+      "kind": "github_latest_release",
+      "asset_pattern": "SafeB9SInstaller-*.zip",
+      "exclude_patterns": [],
+      "notes": "Provides SafeB9SInstaller.bin"
+    },
+    {
+      "id": "otherapp",
+      "name": "universal-otherapp",
+      "repo": "TuxSH/universal-otherapp",
+      "kind": "github_latest_release",
+      "asset_pattern": "otherapp.bin",
+      "exclude_patterns": [],
+      "notes": "Provides universal otherapp.bin payload"
+    },
+    {
+      "id": "godmode9",
+      "name": "GodMode9",
+      "repo": "d0k3/GodMode9",
+      "kind": "github_latest_release",
+      "asset_pattern": "GodMode9-*.zip",
+      "exclude_patterns": [],
+      "notes": "Provides luma/payloads/GodMode9.firm and gm9/ scripts"
+    },
+    {
+      "id": "finalize",
+      "name": "hacks-guide/finalize",
+      "repo": "hacks-guide/finalize",
+      "kind": "github_latest_release",
+      "asset_pattern": "finalize.romfs|x_finalize_helper.firm",
+      "exclude_patterns": [],
+      "notes": "Provides finalize.romfs and luma/payloads/x_finalize_helper.firm"
+    },
+    {
+      "id": "soundhax",
+      "name": "Soundhax",
+      "repo": "nedwill/soundhax",
+      "kind": "github_raw",
+      "asset_pattern": "soundhax-{region}-{model}.m4a",
+      "exclude_patterns": [],
+      "notes": "Audio exploit file matching console region and model"
+    }
+  ],
+  "workflows": [
+    {
+      "id": "phase1_install_b9s",
+      "title": "Phase 1: Install boot9strap + Luma3DS",
+      "summary": "Clear MenuHax extdata and stage Soundhax, SafeB9SInstaller, boot9strap, and Luma3DS.",
+      "guide_url": "https://3ds.hacks.guide/installing-boot9strap-(soundhax)",
+      "console_steps": [
+        "Safely eject the SD card from your Mac and insert it into your 3DS.",
+        "Power on your 3DS. It should boot cleanly into the stock 9.2.0 Home Menu without launching ReiNand.",
+        "Open the Nintendo 3DS Sound app, tap through the bird tips if shown, open /SDCARD, and play '<3 nedwill 2016'.",
+        "SafeB9SInstaller will launch and check files. Enter the button combination shown on the top screen to install boot9strap.",
+        "When installation completes, press (A) to reboot into the Luma3DS configuration menu.",
+        "Press (Start) to save Luma3DS defaults and reboot to the Home Menu, then power off and re-insert the SD card into your Mac."
+      ]
+    },
+    {
+      "id": "phase2_move_emunand",
+      "title": "Phase 2: Move EmuNAND to SysNAND",
+      "summary": "Stage GodMode9 so you can safely copy your EmuNAND games and saves onto SysNAND.",
+      "guide_url": "https://3ds.hacks.guide/move-emunand",
+      "console_steps": [
+        "Safely eject the SD card, insert it into your 3DS, and hold (Start) while pressing Power to launch GodMode9.",
+        "If prompted to create an essential files backup, press (A) to proceed; allow RTC date/time fix if asked.",
+        "Optional: If you have DSiWare or GBA Virtual Console saves on EmuNAND, back them up per the guide before restoring.",
+        "In GodMode9, open [E:] EMUNAND VIRTUAL -> select nand.bin -> NAND image options... -> Restore SysNAND (safe).",
+        "Enter the unlock button combo when prompted and wait for completion. When GodMode9 prompts to relock write permissions, press (A) to relock them, then press (Start) to reboot.",
+        "Hold (Select) while booting to open Luma3DS config: make sure 'Autoboot EmuNAND' is UNCHECKED and 'Show NAND or user string in System Settings' is CHECKED, then press (Start) to boot into SysNAND ('Sys', not 'Emu').",
+        "Verify your games and saves appear on SysNAND. Optionally format the SD card in GodMode9 (Home -> More... -> SD format menu -> No EmuNAND -> Auto) after backing up to reclaim hidden partition space.",
+        "Power off and re-insert the SD card into your Mac for Phase 3."
+      ]
+    },
+    {
+      "id": "phase3_finalize_and_cleanup",
+      "title": "Phase 3: Update System, Finalize & Clean Up",
+      "summary": "Stage the official Finalizing Setup helper and optionally remove legacy 2016 ReiNand/MenuHax clutter.",
+      "guide_url": "https://3ds.hacks.guide/finalizing-setup",
+      "console_steps": [
+        "Hold (Select) while powering on to open Luma3DS config: make sure 'Autoboot EmuNAND' is UNCHECKED and 'Show NAND or user string in System Settings' is CHECKED, then press (Start).",
+        "Open System Settings and confirm your version starts with 'Sys' (not 'Emu'), then go to Other Settings -> System Update to safely update SysNAND to the latest firmware (Sys 11.17.0-50E).",
+        "Power off the 3DS, then hold (X) while pressing Power to launch x_finalize_helper.firm (this extracts finalize.gm9 and opens GodMode9; if needed, power on holding (Start) to open GodMode9).",
+        "In GodMode9, press (Home) -> Scripts... -> finalize, then press (A) to confirm installing FBI, Homebrew Launcher, Checkpoint, Anemone3DS, FTPD, and Universal-Updater and creating a SysNAND backup in /gm9/backups (takes ~15-60 minutes on a New 3DS — plug into a charger).",
+        "When prompted to relock write permissions, press (A) to relock them, then press (A) to reboot to the Home Menu. Copy /gm9/backups to your Mac for safekeeping!"
+      ]
+    },
+    {
+      "id": "update_luma_only",
+      "title": "Update Luma3DS & GodMode9",
+      "summary": "Update boot.firm, boot.3dsx, and GodMode9.firm to the latest official GitHub releases.",
+      "guide_url": "https://3ds.hacks.guide/restoring-updating-cfw",
+      "console_steps": [
+        "Safely eject the SD card and insert it into your 3DS.",
+        "Hold (Select) while powering on to verify the updated Luma3DS version at the top of the screen.",
+        "Press (Start) to save and boot into the Home Menu."
+      ]
+    }
+  ]
+}

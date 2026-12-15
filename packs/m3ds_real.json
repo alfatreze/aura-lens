@@ -1,0 +1,181 @@
+{
+  "schema_version": 1,
+  "hardware": {
+    "schema_version": 1,
+    "id": "m3ds_real",
+    "name": "M3 DS Real / M3i Zero",
+    "short_name": "M3DS Real",
+    "manufacturer": "M3 Adapter",
+    "summary": "Slot-1 Nintendo DS flashcart supporting M3 Sakura, RetroGameFan YSMenu, and Pico-Launcher.",
+    "topology": "system_or_cart",
+    "transports": ["sd_library"],
+    "platforms": ["nds"],
+    "revisions": [
+      {
+        "id": "m3_ds_real",
+        "label": "M3 DS Real / M3i Zero (non-GMP-Z003)",
+        "visual_cue": "Original M3 DS Real or M3i Zero Slot-1 cart",
+        "incompatible_stacks": [],
+        "firmware_filename_override": null
+      }
+    ],
+    "firmware": {
+      "method": "sd_card_root",
+      "volume_markers": ["SYSTEM/g6dsload.eng", "TTMenu/m3dldi.dat", "YSMenu.nds"],
+      "filename": "SYSTEM/g6dsload.eng",
+      "notes": "Extract the chosen kernel files to a FAT32 microSD root. Non-destructive setup leaves existing folders untouched."
+    },
+    "safety_notices": [
+      {
+        "id": "m3_backup_first",
+        "severity": "warning",
+        "when": "pre_install",
+        "title": "Back up your SD card before installing or replacing kernels",
+        "body": "Copy your existing files to your Mac first so saves and existing folders are always protected."
+      },
+      {
+        "id": "m3_sakura_sd_limit",
+        "severity": "info",
+        "when": "pre_install",
+        "title": "M3 Sakura supports FAT32 cards up to 32 GB",
+        "body": "For 64 GB or larger microSD cards, use YSMenu Standalone or Pico-Launcher as your primary kernel."
+      }
+    ],
+    "compatible_stacks": ["m3_sakura_ysmenu"],
+    "boot_shims": [],
+    "detect_markers": ["SYSTEM/g6dsload.eng", "TTMenu/m3dldi.dat", "YSMenu.nds"],
+    "default_enabled": false,
+    "native_driver": false
+  },
+  "stack": {
+    "schema_version": 1,
+    "id": "m3_sakura_ysmenu",
+    "name": "M3 Sakura + YSMenu Dual-Boot",
+    "upstream_repo": "Sanrax/YSMenu-Custom-Packages",
+    "summary": "Classic M3 Sakura 1.49a interface with Real-Time Save (RTS) paired with RetroGameFan YSMenu 7.06 for late-era DS games.",
+    "rom_dirs": ["Games", "roms/nds"],
+    "required_loader_files": ["SYSTEM/g6dsload.eng", "YSMenu.nds", "TTMenu/m3dldi.dat", "SRESET.DAT"],
+    "save_adapter": {
+      "extension": "sav",
+      "padding": "fixed512_k",
+      "location_mode": "adjacent",
+      "subdir_or_path": null,
+      "ini_probe_path": null,
+      "ini_key": null
+    },
+    "boxart": null,
+    "cheat_db_path": "TTMenu/usrcheat.dat",
+    "required_blobs": [],
+    "detect_markers": ["SYSTEM/g6dsload.eng", "TTMenu/m3dldi.dat", "YSMenu.nds"],
+    "provision_ops": [
+      { "op": "mkdir", "rel_path": "SYSTEM" },
+      { "op": "mkdir", "rel_path": "TTMenu" },
+      { "op": "mkdir", "rel_path": "Games" }
+    ]
+  },
+  "region_extdata": {},
+  "upstream_sources": [
+    {
+      "id": "m3_sakura",
+      "name": "M3 Sakura 1.49a",
+      "repo": "archive.flashcarts.net/m3adapter.com",
+      "kind": "direct_zip",
+      "asset_pattern": "m3adapter.com_GMP-Z003_Sakura_1.49a.zip",
+      "exclude_patterns": [],
+      "notes": "Provides /SYSTEM for M3 Sakura 1.49a"
+    },
+    {
+      "id": "m3_ysmenu",
+      "name": "RetroGameFan YSMenu 7.06",
+      "repo": "Sanrax/YSMenu-Custom-Packages",
+      "kind": "github_latest_release",
+      "asset_pattern": "iTouchDS_YSMenu_7.06.zip",
+      "exclude_patterns": [],
+      "notes": "Provides /TTMenu (including M3 DLDI/patch) and SRESET.DAT (YSMenu.nds)"
+    },
+    {
+      "id": "m3_ysmenu_autoboot",
+      "name": "M3 YSMenu Autoboot Package",
+      "repo": "mirrors.flashcarts.net/archive/YSMenu",
+      "kind": "direct_zip",
+      "asset_pattern": "M3_YSMenu_autoboot_package.zip",
+      "exclude_patterns": [],
+      "notes": "Provides /SYSTEM autoboot shim and root loader files for standalone YSMenu"
+    },
+    {
+      "id": "pico_m3_package",
+      "name": "Pico Package for M3DS Real",
+      "repo": "mirrors.flashcarts.net/pico-builds",
+      "kind": "direct_zip",
+      "asset_pattern": "pico_package_M3DS.zip",
+      "exclude_patterns": [],
+      "notes": "Provides _picoboot.nds, /_pico, and /SYSTEM loader files"
+    },
+    {
+      "id": "akmenu_next",
+      "name": "AKMenu-Next",
+      "repo": "coderkei/akmenu-next",
+      "kind": "github_latest_release",
+      "asset_pattern": "akmenu-next-flashcart.zip",
+      "exclude_patterns": [],
+      "notes": "Provides boot.nds, /_nds/akmenunext, and M3DS Real autoboot files"
+    },
+    {
+      "id": "pico_loader_m3ds",
+      "name": "Pico Loader (M3DS Real)",
+      "repo": "LNH-team/pico-loader",
+      "kind": "github_latest_release",
+      "asset_pattern": "Pico_Loader_M3DS.zip",
+      "exclude_patterns": [],
+      "notes": "Provides /_pico ARM7/ARM9 loader, aplist.bin, patchlist.bin, and savelist.bin for AKMenu-Next"
+    }
+  ],
+  "workflows": [
+    {
+      "id": "m3_sakura_ysmenu_dual",
+      "title": "M3 Sakura 1.49a + YSMenu 7.06 Dual-Boot",
+      "summary": "Install M3 Sakura as your main visual menu (with RTS) and YSMenu.nds as your high-compatibility fallback.",
+      "guide_url": "https://sanrax.github.io/flashcart-guides/cart-guides/m3dsreal/",
+      "console_steps": [
+        "Safely eject the microSD card and insert it into your M3DS Real flashcart, then boot your Nintendo DS.",
+        "On first boot, select Sakura (or TouchPod) as your main menu interface.",
+        "Put your .nds ROMs inside the /Games folder on the microSD card.",
+        "Launch older DS games directly from Sakura to use Real-Time Save (RTS) and media playback.",
+        "If any newer DS game white-screens or crashes in Sakura, open YSMenu.nds inside Sakura to boot it through YSMenu."
+      ]
+    },
+    {
+      "id": "m3_ysmenu_standalone",
+      "title": "YSMenu 7.06 Standalone (Autoboot)",
+      "summary": "Boot directly into RetroGameFan YSMenu 7.06 for maximum DS compatibility and 64 GB+ SD support.",
+      "guide_url": "https://sanrax.github.io/flashcart-guides/cart-guides/m3dsreal/",
+      "console_steps": [
+        "Safely eject the microSD card and insert it into your M3DS Real flashcart.",
+        "Put your .nds ROMs inside the /Games folder on the microSD card.",
+        "Power on your Nintendo DS and launch the M3DS Real cartridge — it will autoboot directly into YSMenu."
+      ]
+    },
+    {
+      "id": "m3_pico_launcher",
+      "title": "Pico-Launcher for M3DS Real",
+      "summary": "Install the modern Material UI Pico-Launcher and fast Pico-Loader kernel onto your M3DS Real SD card.",
+      "guide_url": "https://sanrax.github.io/flashcart-guides/cart-guides/m3dsreal/",
+      "console_steps": [
+        "Safely eject the microSD card and insert it into your M3DS Real flashcart.",
+        "Put your .nds ROMs inside the /roms/nds folder (or root) on the microSD card.",
+        "Power on your Nintendo DS and launch the M3DS Real cartridge — it will boot into Pico-Launcher."
+      ]
+    },
+    {
+      "id": "m3_akmenu_next",
+      "title": "AKMenu-Next + Pico-Loader for M3DS Real",
+      "summary": "Classic Wood R4 / AKAIO-style menu powered by modern Pico-Loader for M3DS Real.",
+      "guide_url": "https://sanrax.github.io/flashcart-guides/cart-guides/m3dsreal/",
+      "console_steps": [
+        "Safely eject the microSD card and insert it into your M3DS Real flashcart.",
+        "Put your .nds ROMs inside /roms/nds (or /Games) on the microSD card.",
+        "Power on your Nintendo DS and launch M3DS Real — it boots into AKMenu-Next with Wood/AKAIO themes, clock/calendar top screen, and per-game settings."
+      ]
+    }
+  ]
+}

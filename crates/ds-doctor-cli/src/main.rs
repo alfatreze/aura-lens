@@ -1,0 +1,404 @@
+#![forbid(unsafe_code)]
+
+use ds_doctor_core::{
+    BootHotkey, BootWithoutSdResult, ConsoleCheckInput, ConsoleModel, DeviceTarget,
+    MigrationPhaseId, Region, ResolvedArtifact, ShellFamily, build_migration_plan, inspect_card,
+    inspect_card_for_target, inspect_switcher,
+};
+use ds_doctor_ops::{executor, github, switcher};
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process;
+
+fn print_help() {
+    println!(
+        "\
+ds-doctor — Nintendo 3DS & DS flashcart inspector, planner, Hydra Switcher deployer, and UF2 flasher
+
+USAGE:
+  ds-doctor inspect <card_path> [--json]
+  ds-doctor plan <card_path> --phase <phase1|phase2|phase3|update-luma> [--boots-to-home-menu] [--firmware <ver>] [--cleanup] [--json]
+  ds-doctor setup-switcher <card_path> <dspico|m3ds>
+  ds-doctor flash-uf2 <uf2_volume>
+  ds-doctor --help
+"
+    );
+}
+
+fn shared_app_dirs() -> Result<(PathBuf, PathBuf), String> {
+    let home = env::var_os("HOME").map(PathBuf::from);
+    let cache_dir = home
+        .as_ref()
+        .map(|h| h.join("Library/Caches/dev.tau.dsdoctor/downloads"))
+        .unwrap_or_else(|| PathBuf::from("/tmp/ds-doctor-cache"));
+    let journal_dir = home
+        .as_ref()
+        .map(|h| h.join("Library/Application Support/dev.tau.dsdoctor/journals"))
+        .unwrap_or_else(|| PathBuf::from("/tmp/ds-doctor-journals"));
+
+    fs::create_dir_all(&cache_dir)
+        .map_err(|e| format!("Failed creating cache dir {}: {e}", cache_dir.display()))?;
+    fs::create_dir_all(&journal_dir)
+        .map_err(|e| format!("Failed creating journal dir {}: {e}", journal_dir.display()))?;
+    Ok((cache_dir, journal_dir))
+}
+
+fn default_sakura_settings_json() -> &'static str {
+    r#"{
+  "language": "english",
+  "theme": "sakura",
+  "lastUsedFilePath": "/roms/nds",
+  "romBrowserLayout": "HorizontalIconGrid",
+  "romBrowserSortMode": "NameAscending",
+  "gridRows": 3,
+  "cleanFilenames": true,
+  "showCalendar": true,
+  "uiSoundsEnabled": true,
+  "bgmEnabled": true
+}
+"#
+}
+
+async fn run_setup_switcher(
+    cache_dir: &Path,
+    card_path: &Path,
+    target_arg: &str,
+) -> Result<(), String> {
+    let target = match target_arg {
+        "dspico" => DeviceTarget::DspicoSd,
+        "m3ds" => DeviceTarget::M3dsReal,
+        other => {
+            return Err(format!(
+                "Unsupported target '{other}' (expected 'dspico' or 'm3ds')"
+            ));
+        }
+    };
+
+    switcher::install_switcher_bootloader(cache_dir, card_path, target, true).await?;
+    let has_shell = |family: ShellFamily| -> bool {
+        inspect_switcher(card_path, target)
+            .map(|st| st.shells.iter().any(|sh| sh.entry.family == family && sh.file_exists))
+            .unwrap_or(false)
+    };
+    if !has_shell(ShellFamily::SakuraInfinite) {
+        switcher::add_community_shell(
+            cache_dir,
+            card_path,
+            target,
+            "sakura_infinite".into(),
+            Some("sakura-inf".into()),
+            BootHotkey::None,
+            true,
+        )
+        .await?;
+    }
+    if !has_shell(ShellFamily::AkmenuNext) {
+        switcher::add_community_shell(
+            cache_dir,
+            card_path,
+            target,
+            "akmenu_next".into(),
+            None,
+            BootHotkey::A,
+            false,
+        )
+        .await?;
+    }
+    if !has_shell(ShellFamily::PicoLauncher) {
+        switcher::add_community_shell(
+            cache_dir,
+            card_path,
+            target,
+            "pico_launcher".into(),
+            None,
+            BootHotkey::R,
+            false,
+        )
+        .await?;
+    }
+
+    fs::create_dir_all(card_path.join("roms/nds"))
+        .map_err(|e| format!("Failed creating roms/nds directory: {e}"))?;
+
+    let settings_path = card_path.join("_pico/settings.json");
+    if !settings_path.is_file() {
+        fs::write(&settings_path, default_sakura_settings_json())
+            .map_err(|e| format!("Failed writing default _pico/settings.json: {e}"))?;
+    }
+
+    let status = inspect_switcher(card_path, target).map_err(|e| e.message)?;
+    println!(
+        "Hydra Switcher: installed={} (/{}), pico_loader={}, default={:?}, shells={}",
+        status.switcher_installed,
+        status.boot_entry_rel_path,
+        status.has_pico_loader_runtime,
+        status.config.default_id,
+        status.shells.len()
+    );
+    for sh in &status.shells {
+        println!(
+            "  - {} ({}) [{}] default={} exists={}",
+            sh.entry.name, sh.entry.version, sh.entry.id, sh.is_default, sh.file_exists
+        );
+    }
+    for w in &status.warnings {
+        println!("  warning: {w}");
+    }
+    Ok(())
+}
+
+async fn run_flash_uf2(
+    cache_dir: &Path,
+    journal_dir: &Path,
+    uf2_volume: &Path,
+) -> Result<(), String> {
+    if !uf2_volume.join("INFO_UF2.TXT").is_file() {
+        return Err(format!(
+            "INFO_UF2.TXT not found on {} — DSpico must be in BOOTSEL (RPI-RP2) mode.",
+            uf2_volume.display()
+        ));
+    }
+
+    let report = inspect_card_for_target(uf2_volume, Some(DeviceTarget::DspicoUf2))
+        .map_err(|e| e.message)?;
+    let upstream = github::check_and_fetch_upstream_for_target(
+        cache_dir,
+        DeviceTarget::DspicoUf2,
+        Some(MigrationPhaseId::DspicoUf2Flash),
+        Region::Unknown,
+        ConsoleModel::Unknown,
+        None,
+    )
+    .await?;
+
+    let plan = build_migration_plan(
+        &report,
+        &ConsoleCheckInput::default(),
+        MigrationPhaseId::DspicoUf2Flash,
+        &upstream.artifacts,
+        false,
+    )
+    .map_err(|e| e.message)?;
+
+    let exec_report = executor::execute_plan(
+        uf2_volume,
+        &plan,
+        &upstream.artifacts,
+        cache_dir,
+        journal_dir,
+        executor::ExecuteConfirmation {
+            confirm_writes: true,
+            confirm_deletes: false,
+        },
+        |_| {},
+    )?;
+
+    for rec in &exec_report.records {
+        println!(
+            "[{}] {} (sha256={:?}) -> {}",
+            serde_json::to_string(&rec.status).unwrap_or_else(|_| "\"?\"".into()),
+            rec.label,
+            rec.verified_sha256,
+            rec.detail
+        );
+    }
+    for w in &exec_report.warnings {
+        println!("warning: {w}");
+    }
+    Ok(())
+}
+
+fn preview_artifacts() -> BTreeMap<String, ResolvedArtifact> {
+    let mut map = BTreeMap::new();
+    for (id, file) in [
+        ("soundhax", "soundhax.m4a"),
+        ("otherapp", "otherapp.bin"),
+        ("safeb9sinstaller", "SafeB9SInstaller.zip"),
+        ("boot9strap", "boot9strap.zip"),
+        ("luma3ds", "Luma3DS.zip"),
+        ("godmode9", "GodMode9.zip"),
+        ("finalize", "x_finalize_helper.firm"),
+        ("finalize_romfs", "finalize.romfs"),
+    ] {
+        map.insert(
+            id.into(),
+            ResolvedArtifact {
+                id: id.into(),
+                version_tag: "dry-run-preview".into(),
+                filename: file.into(),
+                sha256: "dry-run".into(),
+                size_bytes: 0,
+                download_url: String::new(),
+            },
+        );
+    }
+    map
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
+        print_help();
+        return;
+    }
+
+    let json = args.iter().any(|a| a == "--json");
+    match args[0].as_str() {
+        "inspect" => {
+            let Some(path) = args.get(1) else {
+                eprintln!("Missing <card_path>");
+                process::exit(2);
+            };
+            match inspect_card(Path::new(path)) {
+                Ok(report) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                    } else {
+                        println!("Card: {}", report.card_path);
+                        println!("CFW: {:?}", report.cfw);
+                        println!("Region: {:?}, Model: {:?}", report.region, report.model);
+                        println!("EmuNAND split: {}", report.has_emunand_split);
+                        println!("Target: {:?}", report.detected_target);
+                        println!("Recommended track: {:?}", report.recommended_track);
+                        println!("Summary: {}", report.summary);
+                        if let Ok(sw) = inspect_switcher(Path::new(path), report.detected_target)
+                            && (sw.switcher_installed || !sw.shells.is_empty())
+                        {
+                            println!(
+                                "Hydra Switcher: installed={} (/{}), pico_loader={}, default={:?}, shells={}",
+                                sw.switcher_installed,
+                                sw.boot_entry_rel_path,
+                                sw.has_pico_loader_runtime,
+                                sw.config.default_id,
+                                sw.shells.len()
+                            );
+                            for w in &sw.warnings {
+                                println!("  warning: {w}");
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    process::exit(1);
+                }
+            }
+        }
+        "plan" => {
+            let Some(path) = args.get(1) else {
+                eprintln!("Missing <card_path>");
+                process::exit(2);
+            };
+            let mut phase = MigrationPhaseId::Phase1InstallB9s;
+            let mut check = ConsoleCheckInput::default();
+            let mut cleanup = false;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--phase" => {
+                        i += 1;
+                        let val = args.get(i).map(String::as_str).unwrap_or("");
+                        phase = match val {
+                            "phase1" => MigrationPhaseId::Phase1InstallB9s,
+                            "phase2" => MigrationPhaseId::Phase2MoveEmuNand,
+                            "phase3" => MigrationPhaseId::Phase3FinalizeAndCleanup,
+                            "update-luma" => MigrationPhaseId::UpdateLumaOnly,
+                            _ => {
+                                eprintln!("Unknown phase '{val}'");
+                                process::exit(2);
+                            }
+                        };
+                    }
+                    "--boots-to-home-menu" => {
+                        check.boot_without_sd = BootWithoutSdResult::BootsToHomeMenu;
+                    }
+                    "--firmware" => {
+                        i += 1;
+                        check.firmware_version = args.get(i).cloned();
+                    }
+                    "--cleanup" => cleanup = true,
+                    "--json" => {}
+                    other => {
+                        eprintln!("Unknown option '{other}'");
+                        process::exit(2);
+                    }
+                }
+                i += 1;
+            }
+            let report = match inspect_card(Path::new(path)) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    process::exit(1);
+                }
+            };
+            match build_migration_plan(&report, &check, phase, &preview_artifacts(), cleanup) {
+                Ok(plan) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&plan).unwrap());
+                    } else {
+                        println!("Dry-run plan {} ({})", plan.plan_id, plan.title);
+                        for op in &plan.operations {
+                            println!("  - {:?}", op);
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    process::exit(1);
+                }
+            }
+        }
+        "setup-switcher" => {
+            let (Some(card_arg), Some(target_arg)) = (args.get(1), args.get(2)) else {
+                print_help();
+                process::exit(2);
+            };
+            let (cache_dir, _) = shared_app_dirs().unwrap_or_else(|e| {
+                eprintln!("Error: {e}");
+                process::exit(1);
+            });
+            let rt = tokio::runtime::Runtime::new().unwrap_or_else(|e| {
+                eprintln!("Failed starting async runtime: {e}");
+                process::exit(1);
+            });
+            if let Err(e) = rt.block_on(run_setup_switcher(
+                &cache_dir,
+                Path::new(card_arg),
+                target_arg,
+            )) {
+                eprintln!("Error: {e}");
+                process::exit(1);
+            }
+        }
+        "flash-uf2" => {
+            let Some(vol_arg) = args.get(1) else {
+                print_help();
+                process::exit(2);
+            };
+            let (cache_dir, journal_dir) = shared_app_dirs().unwrap_or_else(|e| {
+                eprintln!("Error: {e}");
+                process::exit(1);
+            });
+            let rt = tokio::runtime::Runtime::new().unwrap_or_else(|e| {
+                eprintln!("Failed starting async runtime: {e}");
+                process::exit(1);
+            });
+            if let Err(e) = rt.block_on(run_flash_uf2(
+                &cache_dir,
+                &journal_dir,
+                Path::new(vol_arg),
+            )) {
+                eprintln!("Error: {e}");
+                process::exit(1);
+            }
+        }
+        other => {
+            eprintln!("Unknown subcommand '{other}'");
+            print_help();
+            process::exit(2);
+        }
+    }
+}

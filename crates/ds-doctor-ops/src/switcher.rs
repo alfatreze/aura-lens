@@ -1,0 +1,851 @@
+use crate::executor::VolumeWriteGuard;
+use crate::github::{
+    build_client, cached_artifact_path, download_and_cache, fetch_akmenu_next_asset_by_id,
+    fetch_latest_release, fetch_pico_loader_asset, fetch_sanrax_ysmenu_asset,
+};
+use ds_doctor_core::{
+    BootHotkey, CatalogShellSpec, DeviceTarget, ShellEntry, ShellFamily, SwitcherConfig,
+    SwitcherStatus, boot_entry_rel_path, builtin_shell_catalog, contains_switcher_marker,
+    inspect_switcher as core_inspect_switcher, is_ysmenu_brick_risk, sanitize_shell_id,
+    validate_rel_path, validate_switcher_config,
+};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+use zip::ZipArchive;
+
+const EMBEDDED_SWITCHER_NDS: &[u8] = include_bytes!("../../../packs/hydra_switcher/HYDRA_SWITCHER.nds");
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn write_asset_bytes(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating parent directory {}: {e}", parent.display()))?;
+    }
+    fs::write(dest, bytes)
+        .map_err(|e| format!("Failed writing file {}: {e}", dest.display()))
+}
+
+fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating parent directory {}: {e}", parent.display()))?;
+    }
+    let tmp_name = format!(
+        ".{}.dsdoc.tmp",
+        dest.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("switcher")
+    );
+    let tmp = dest.with_file_name(tmp_name);
+    let mut f = File::create(&tmp)
+        .map_err(|e| format!("Failed creating temp file {}: {e}", tmp.display()))?;
+    f.write_all(bytes)
+        .map_err(|e| format!("Failed writing temp file {}: {e}", tmp.display()))?;
+    f.sync_all()
+        .map_err(|e| format!("Failed syncing temp file {}: {e}", tmp.display()))?;
+    drop(f);
+    fs::rename(&tmp, dest)
+        .map_err(|e| format!("Failed finalizing file {}: {e}", dest.display()))?;
+    Ok(())
+}
+
+fn load_or_default_config(card_path: &Path) -> Result<SwitcherConfig, String> {
+    let cfg_path = card_path.join("_switcher/config.json");
+    if cfg_path.is_file() {
+        let raw = fs::read_to_string(&cfg_path)
+            .map_err(|e| format!("Failed reading _switcher/config.json: {e}"))?;
+        let mut cfg: SwitcherConfig = serde_json::from_str(&raw)
+            .map_err(|e| format!("Failed parsing _switcher/config.json: {e}"))?;
+        validate_switcher_config(&mut cfg).map_err(|e| e.message)?;
+        Ok(cfg)
+    } else {
+        Ok(SwitcherConfig::default())
+    }
+}
+
+fn save_config_disk(card_path: &Path, config: &mut SwitcherConfig) -> Result<(), String> {
+    validate_switcher_config(config).map_err(|e| e.message)?;
+    let bytes = serde_json::to_vec_pretty(config)
+        .map_err(|e| format!("Failed serializing switcher config: {e}"))?;
+    atomic_write_bytes(&card_path.join("_switcher/config.json"), &bytes)
+}
+
+fn make_unique_shell_id(cfg: &SwitcherConfig, base: &str, version: &str) -> Result<String, String> {
+    let raw = if version.trim().is_empty() || version == "latest" {
+        base.to_string()
+    } else {
+        format!("{base}-{version}")
+    };
+    let clean = sanitize_shell_id(&raw).map_err(|e| e.message)?;
+    if !cfg.shells.iter().any(|s| s.id == clean) {
+        return Ok(clean);
+    }
+    for idx in 2..=99 {
+        let candidate = sanitize_shell_id(&format!("{clean}-{idx}")).map_err(|e| e.message)?;
+        if !cfg.shells.iter().any(|s| s.id == candidate) {
+            return Ok(candidate);
+        }
+    }
+    Err("Too many versions with this shell name.".into())
+}
+
+fn extract_zip_filtered<F>(zip_path: &Path, card_path: &Path, mut filter_map: F) -> Result<(), String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let file = File::open(zip_path)
+        .map_err(|e| format!("Failed opening archive {}: {e}", zip_path.display()))?;
+    let mut archive = ZipArchive::new(file)
+        .map_err(|e| format!("Failed reading ZIP {}: {e}", zip_path.display()))?;
+
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("Failed reading ZIP entry #{i}: {e}"))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let norm = entry.name().replace('\\', "/");
+        if norm.starts_with('/') || norm.split('/').any(|s| s == ".." || s == ".") {
+            continue;
+        }
+        let Some(dest_rel) = filter_map(&norm) else {
+            continue;
+        };
+        validate_rel_path(&dest_rel).map_err(|e| e.message)?;
+        let mut buf = Vec::new();
+        entry
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("Failed reading archive entry {}: {e}", entry.name()))?;
+        write_asset_bytes(&card_path.join(&dest_rel), &buf)?;
+    }
+    Ok(())
+}
+
+fn extract_7z_to_temp(archive_path: &Path, temp_dir: &Path) -> Result<(), String> {
+    if temp_dir.exists() {
+        fs::remove_dir_all(temp_dir)
+            .map_err(|e| format!("Failed clearing temp extract dir: {e}"))?;
+    }
+    fs::create_dir_all(temp_dir)
+        .map_err(|e| format!("Failed creating temp extract dir: {e}"))?;
+
+    let status = Command::new("/usr/bin/tar")
+        .arg("-xf")
+        .arg(archive_path)
+        .arg("-C")
+        .arg(temp_dir)
+        .status()
+        .map_err(|e| format!("Failed running archive extractor (/usr/bin/tar): {e}"))?;
+
+    if !status.success() {
+        return Err(format!(
+            "Failed extracting {} — try Add Local .nds after extracting manually.",
+            archive_path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn copy_extracted_tree(src_root: &Path, src_sub: &str, dest_root: &Path, dest_rel_prefix: &str) -> Result<(), String> {
+    let base = if src_sub.is_empty() {
+        src_root.to_path_buf()
+    } else {
+        src_root.join(src_sub)
+    };
+    if !base.is_dir() {
+        return Ok(());
+    }
+    fn walk(cur: &Path, base: &Path, dest_root: &Path, dest_rel_prefix: &str) -> Result<(), String> {
+        let entries = fs::read_dir(cur)
+            .map_err(|e| format!("Failed reading extracted dir {}: {e}", cur.display()))?;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let meta = fs::symlink_metadata(&p)
+                .map_err(|e| format!("Failed inspecting {}: {e}", p.display()))?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                walk(&p, base, dest_root, dest_rel_prefix)?;
+            } else if meta.is_file() {
+                let rel = p
+                    .strip_prefix(base)
+                    .map_err(|e| format!("Path strip error: {e}"))?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let dest_rel = if dest_rel_prefix.is_empty() {
+                    rel
+                } else {
+                    format!("{dest_rel_prefix}/{rel}")
+                };
+                validate_rel_path(&dest_rel).map_err(|e| e.message)?;
+                let bytes = fs::read(&p)
+                    .map_err(|e| format!("Failed reading extracted file {}: {e}", p.display()))?;
+                write_asset_bytes(&dest_root.join(&dest_rel), &bytes)?;
+            }
+        }
+        Ok(())
+    }
+    walk(&base, &base, dest_root, dest_rel_prefix)
+}
+
+fn find_first_matching_file(dir: &Path, matcher: &dyn Fn(&str) -> bool) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let meta = fs::symlink_metadata(&p).ok()?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            if let Some(found) = find_first_matching_file(&p, matcher) {
+                return Some(found);
+            }
+        } else if meta.is_file()
+            && let Some(name) = p.file_name().and_then(|n| n.to_str())
+            && matcher(&name.to_ascii_lowercase())
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+async fn ensure_pico_loader_runtime(
+    cache_dir: &Path,
+    card_path: &Path,
+    target: DeviceTarget,
+) -> Result<(), String> {
+    if card_path.join("_pico/picoLoader7.bin").is_file()
+        && card_path.join("_pico/picoLoader9.bin").is_file()
+    {
+        return Ok(());
+    }
+
+    let (id, asset_name) = match target {
+        DeviceTarget::DspicoSd | DeviceTarget::DspicoUf2 => {
+            ("pico_loader_dspico", "Pico_Loader_DSPICO.zip")
+        }
+        DeviceTarget::M3dsReal => ("pico_loader_m3ds", "Pico_Loader_M3DS.zip"),
+        DeviceTarget::Ace3dsR4ils => ("pico_loader_ace3ds", "Pico_Loader_ACE3DS.zip"),
+        DeviceTarget::DsttiDemon | DeviceTarget::DsttiClone | DeviceTarget::SupercardDsone => {
+            ("pico_loader_dstt", "Pico_Loader_DSTT.zip")
+        }
+        DeviceTarget::R4idsCn | DeviceTarget::Acekard2i | DeviceTarget::Bl2ckClone => {
+            ("pico_loader_ak2", "Pico_Loader_AK2.zip")
+        }
+        DeviceTarget::R4Original => ("pico_loader_r4", "Pico_Loader_R4.zip"),
+        DeviceTarget::M3iZeroG003 => ("pico_loader_g003", "Pico_Loader_G003.zip"),
+        DeviceTarget::EzflashParallel => ("pico_loader_ezp", "Pico_Loader_EZP.zip"),
+        _ => ("pico_loader_dspico", "Pico_Loader_DSPICO.zip"),
+    };
+
+    let client = build_client()?;
+    let art = fetch_pico_loader_asset(&client, cache_dir, id, asset_name).await?;
+    let zip_path = cached_artifact_path(cache_dir, &art.id, &art.version_tag, &art.filename);
+
+    extract_zip_filtered(&zip_path, card_path, |name| {
+        if name.starts_with("_pico/") {
+            Some(name.to_string())
+        } else if !name.contains('/')
+            && matches!(
+                name,
+                "picoLoader7.bin" | "picoLoader9.bin" | "aplist.bin" | "patchlist.bin" | "savelist.bin"
+            )
+        {
+            Some(format!("_pico/{name}"))
+        } else {
+            None
+        }
+    })
+}
+
+async fn ensure_m3_pico_boot_shims(
+    cache_dir: &Path,
+    card_path: &Path,
+) -> Result<(), String> {
+    if card_path.join("SYSTEM/g6dsload.eng").is_file() {
+        return Ok(());
+    }
+
+    let client = build_client()?;
+    let art = download_and_cache(
+        &client,
+        cache_dir,
+        "pico_m3_package",
+        "latest",
+        "pico_package_M3DS.zip",
+        "https://mirrors.flashcarts.net/pico-builds/pico_package_M3DS.zip",
+    )
+    .await?;
+    let zip_path = cached_artifact_path(cache_dir, &art.id, &art.version_tag, &art.filename);
+
+    extract_zip_filtered(&zip_path, card_path, |name| {
+        if matches!(
+            name,
+            "SYSTEM/g6dsload.eng"
+                | "SYSTEM/g6dsload.gb"
+                | "SYSTEM/g6dsload.jp"
+                | "SYSTEM/g6dsload.1"
+                | "_ds_menu.sys"
+                | "boot.eng"
+                | "boot.gb"
+                | "boot.jp"
+                | "loader.eng"
+        ) {
+            Some(name.to_string())
+        } else {
+            None
+        }
+    })
+}
+
+pub fn get_shell_catalog(target: DeviceTarget) -> Vec<CatalogShellSpec> {
+    builtin_shell_catalog(target)
+}
+
+pub fn detect_local_sakura_build() -> Option<String> {
+    let workspace_parent = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .map(|p| p.to_path_buf());
+    let candidates = [
+        workspace_parent
+            .as_ref()
+            .map(|p| p.join("sakura-infinite/LAUNCHER.nds")),
+        workspace_parent
+            .as_ref()
+            .map(|p| p.join("Sakura-Infinite/LAUNCHER.nds")),
+        Some(PathBuf::from(
+            "/Users/abel.santos/Downloads/DEV PROJECTS/ds-ecosystem/sakura-infinite/LAUNCHER.nds",
+        )),
+    ];
+    for cand in candidates.into_iter().flatten() {
+        if cand.is_file() {
+            return Some(cand.display().to_string());
+        }
+    }
+    None
+}
+
+pub fn inspect_switcher(card_path: &Path, target: DeviceTarget) -> Result<SwitcherStatus, String> {
+    core_inspect_switcher(card_path, target).map_err(|e| e.message)
+}
+
+pub async fn install_switcher_bootloader(
+    cache_dir: &Path,
+    card_path: &Path,
+    target: DeviceTarget,
+    ensure_pico_loader: bool,
+) -> Result<SwitcherStatus, String> {
+    if !card_path.is_dir() {
+        return Err(format!("SD card folder not found: {}", card_path.display()));
+    }
+    if ensure_pico_loader {
+        ensure_pico_loader_runtime(cache_dir, card_path, target).await?;
+        if target == DeviceTarget::M3dsReal {
+            ensure_m3_pico_boot_shims(cache_dir, card_path).await?;
+        }
+    }
+
+    let _guard = VolumeWriteGuard::acquire(card_path)?;
+    let boot_rel = boot_entry_rel_path(target);
+    let boot_abs = card_path.join(boot_rel);
+    let mut cfg = load_or_default_config(card_path)?;
+
+    // Preserve any existing non-switcher launcher non-destructively!
+    if boot_abs.is_file()
+        && let Ok(existing_bytes) = fs::read(&boot_abs)
+        && !contains_switcher_marker(&existing_bytes)
+        && existing_bytes.len() >= 512
+    {
+        let backup_rel = "_switcher/shells/previous-boot/boot.nds";
+        let backup_abs = card_path.join(backup_rel);
+        if !backup_abs.is_file() {
+            atomic_write_bytes(&backup_abs, &existing_bytes)?;
+        }
+        if !cfg.shells.iter().any(|s| s.id == "previous-boot") {
+            let entry = ShellEntry {
+                id: "previous-boot".into(),
+                name: "Previous Launcher".into(),
+                version: "preserved".into(),
+                family: ShellFamily::Custom,
+                nds_path: format!("/{backup_rel}"),
+                loader_dir: "/_pico".into(),
+                hotkey: BootHotkey::None,
+                enabled: true,
+                notes: format!("Auto-preserved from /{boot_rel}"),
+                installed_at: Some(unix_now()),
+            };
+            if cfg.default_id.is_none() {
+                cfg.default_id = Some(entry.id.clone());
+            }
+            cfg.shells.push(entry);
+        }
+    }
+
+    atomic_write_bytes(&boot_abs, EMBEDDED_SWITCHER_NDS)?;
+    save_config_disk(card_path, &mut cfg)?;
+    core_inspect_switcher(card_path, target).map_err(|e| e.message)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn add_local_shell(
+    card_path: &Path,
+    target: DeviceTarget,
+    local_nds_path: &Path,
+    name: String,
+    version: String,
+    family: ShellFamily,
+    loader_dir: String,
+    hotkey: BootHotkey,
+    set_default: bool,
+) -> Result<SwitcherStatus, String> {
+    if !card_path.is_dir() {
+        return Err(format!("SD card folder not found: {}", card_path.display()));
+    }
+    if !local_nds_path.is_file() {
+        return Err(format!(
+            "Selected .nds file does not exist: {}",
+            local_nds_path.display()
+        ));
+    }
+    let meta = fs::metadata(local_nds_path)
+        .map_err(|e| format!("Failed inspecting {}: {e}", local_nds_path.display()))?;
+    if meta.len() < 512 || meta.len() > 64 * 1024 * 1024 {
+        return Err("Selected file size is outside valid .nds bounds (512 B .. 64 MiB).".into());
+    }
+    let bytes = fs::read(local_nds_path)
+        .map_err(|e| format!("Failed reading {}: {e}", local_nds_path.display()))?;
+
+    let _guard = VolumeWriteGuard::acquire(card_path)?;
+    let mut cfg = load_or_default_config(card_path)?;
+    let display_name = if name.trim().is_empty() {
+        local_nds_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Custom Shell")
+            .to_string()
+    } else {
+        name.trim().to_string()
+    };
+    let clean_ver = if version.trim().is_empty() {
+        "local".to_string()
+    } else {
+        version.trim().to_string()
+    };
+    let id = make_unique_shell_id(&cfg, &display_name, &clean_ver)?;
+    let dest_rel = format!("_switcher/shells/{id}/boot.nds");
+    atomic_write_bytes(&card_path.join(&dest_rel), &bytes)?;
+
+    let clean_loader = if loader_dir.trim().is_empty() {
+        "/_pico".to_string()
+    } else {
+        loader_dir.trim().to_string()
+    };
+
+    let entry = ShellEntry {
+        id: id.clone(),
+        name: display_name,
+        version: clean_ver,
+        family,
+        nds_path: format!("/{dest_rel}"),
+        loader_dir: clean_loader,
+        hotkey,
+        enabled: true,
+        notes: local_nds_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string(),
+        installed_at: Some(unix_now()),
+    };
+
+    cfg.shells.push(entry);
+    if set_default || cfg.default_id.is_none() {
+        cfg.default_id = Some(id);
+    }
+    save_config_disk(card_path, &mut cfg)?;
+    core_inspect_switcher(card_path, target).map_err(|e| e.message)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn add_community_shell(
+    cache_dir: &Path,
+    card_path: &Path,
+    target: DeviceTarget,
+    catalog_id: String,
+    custom_version: Option<String>,
+    hotkey: BootHotkey,
+    set_default: bool,
+) -> Result<SwitcherStatus, String> {
+    if !card_path.is_dir() {
+        return Err(format!("SD card folder not found: {}", card_path.display()));
+    }
+
+    if catalog_id == "ysmenu" && is_ysmenu_brick_risk(target) {
+        return Err(
+            "Blocked for brick safety: RetroGameFan YSMenu permanently bricks this flashcart family."
+                .into(),
+        );
+    }
+    if catalog_id == "m3_sakura"
+        && !matches!(target, DeviceTarget::M3dsReal | DeviceTarget::M3iZeroG003)
+    {
+        return Err(
+            "Original M3 Sakura 1.49a only runs on M3DS Real / M3i Zero hardware — choose Sakura Infinite instead!"
+                .into(),
+        );
+    }
+
+    ensure_pico_loader_runtime(cache_dir, card_path, target).await?;
+
+    let client = build_client()?;
+    let (family, default_name, version_tag, staged_nds_bytes, notes) = match catalog_id.as_str() {
+        "sakura_infinite" => {
+            let local_path = detect_local_sakura_build().ok_or_else(|| {
+                "Local Sakura-Infinite/LAUNCHER.nds was not found on disk — use 'Import Custom .nds' to select your built LAUNCHER.nds.".to_string()
+            })?;
+            let bytes = fs::read(&local_path)
+                .map_err(|e| format!("Failed reading Sakura Infinite build {local_path}: {e}"))?;
+            if let Some(repo_root) = Path::new(&local_path).parent()
+                && repo_root.join("_pico/themes").is_dir()
+            {
+                let _guard = VolumeWriteGuard::acquire(card_path)?;
+                copy_extracted_tree(repo_root, "_pico/themes", card_path, "_pico/themes")?;
+            }
+            (
+                ShellFamily::SakuraInfinite,
+                "Sakura Infinite".to_string(),
+                custom_version.unwrap_or_else(|| "sakura-inf".into()),
+                bytes,
+                "Built from Sakura-Infinite workspace".to_string(),
+            )
+        }
+        "pico_launcher" => {
+            let rel = fetch_latest_release(&client, "LNH-team/pico-launcher").await?;
+            let asset = rel
+                .assets
+                .iter()
+                .find(|a| a.name == "Pico_Launcher.zip" || a.name.ends_with(".zip"))
+                .ok_or_else(|| "Could not find Pico_Launcher.zip in LNH-team/pico-launcher".to_string())?;
+            let art = download_and_cache(
+                &client,
+                cache_dir,
+                "pico_launcher",
+                &rel.tag_name,
+                &asset.name,
+                &asset.browser_download_url,
+            )
+            .await?;
+            let zip_path = cached_artifact_path(cache_dir, &art.id, &art.version_tag, &art.filename);
+            let mut extracted_nds: Option<Vec<u8>> = None;
+            {
+                let file = File::open(&zip_path)
+                    .map_err(|e| format!("Failed opening {}: {e}", zip_path.display()))?;
+                let mut archive = ZipArchive::new(file)
+                    .map_err(|e| format!("Failed reading ZIP: {e}"))?;
+                for i in 0..archive.len() {
+                    let mut entry = archive.by_index(i).map_err(|e| format!("{e}"))?;
+                    let norm = entry.name().replace('\\', "/");
+                    if !entry.is_dir() && norm.to_ascii_lowercase().ends_with(".nds") {
+                        let mut b = Vec::new();
+                        entry.read_to_end(&mut b).map_err(|e| format!("{e}"))?;
+                        extracted_nds = Some(b);
+                        break;
+                    }
+                }
+            }
+            {
+                let _guard = VolumeWriteGuard::acquire(card_path)?;
+                extract_zip_filtered(&zip_path, card_path, |name| {
+                    if name.starts_with("_pico/themes/") && !card_path.join(name).exists() {
+                        Some(name.to_string())
+                    } else {
+                        None
+                    }
+                })?;
+            }
+            let nds = extracted_nds.ok_or_else(|| "No .nds found inside Pico_Launcher.zip".to_string())?;
+            (
+                ShellFamily::PicoLauncher,
+                "Pico-Launcher".to_string(),
+                custom_version.unwrap_or_else(|| rel.tag_name.clone()),
+                nds,
+                format!("LNH-team/pico-launcher {}", rel.tag_name),
+            )
+        }
+        "akmenu_next" => {
+            let art = fetch_akmenu_next_asset_by_id(
+                &client,
+                cache_dir,
+                "akmenu_next",
+                "akmenu-next-flashcart.zip",
+            )
+            .await?;
+            let zip_path = cached_artifact_path(cache_dir, &art.id, &art.version_tag, &art.filename);
+            let mut extracted_nds: Option<Vec<u8>> = None;
+            {
+                let file = File::open(&zip_path)
+                    .map_err(|e| format!("Failed opening {}: {e}", zip_path.display()))?;
+                let mut archive = ZipArchive::new(file)
+                    .map_err(|e| format!("Failed reading ZIP: {e}"))?;
+                for i in 0..archive.len() {
+                    let mut entry = archive.by_index(i).map_err(|e| format!("{e}"))?;
+                    let lower = entry.name().to_ascii_lowercase();
+                    if !entry.is_dir()
+                        && (lower == "boot.nds" || lower == "_picoboot.nds" || lower.ends_with("/boot.nds"))
+                    {
+                        let mut b = Vec::new();
+                        entry.read_to_end(&mut b).map_err(|e| format!("{e}"))?;
+                        extracted_nds = Some(b);
+                        break;
+                    }
+                }
+            }
+            {
+                let _guard = VolumeWriteGuard::acquire(card_path)?;
+                extract_zip_filtered(&zip_path, card_path, |name| {
+                    if name.starts_with("_nds/akmenunext/") {
+                        Some(name.to_string())
+                    } else {
+                        None
+                    }
+                })?;
+            }
+            let nds = extracted_nds.ok_or_else(|| "No boot.nds found in akmenu-next-flashcart.zip".to_string())?;
+            (
+                ShellFamily::AkmenuNext,
+                "AKMenu-Next".to_string(),
+                custom_version.unwrap_or_else(|| art.version_tag.clone()),
+                nds,
+                format!("coderkei/akmenu-next {}", art.version_tag),
+            )
+        }
+        "ysmenu" => {
+            let asset_name = if matches!(target, DeviceTarget::M3dsReal) {
+                "iTouchDS_YSMenu_7.06.zip"
+            } else {
+                "DEMON_YSMenu_7.06.zip"
+            };
+            let art = fetch_sanrax_ysmenu_asset(&client, cache_dir, "ysmenu_switcher", asset_name).await?;
+            let zip_path = cached_artifact_path(cache_dir, &art.id, &art.version_tag, &art.filename);
+            let mut extracted_nds: Option<Vec<u8>> = None;
+            {
+                let file = File::open(&zip_path)
+                    .map_err(|e| format!("Failed opening {}: {e}", zip_path.display()))?;
+                let mut archive = ZipArchive::new(file)
+                    .map_err(|e| format!("Failed reading ZIP: {e}"))?;
+                for i in 0..archive.len() {
+                    let mut entry = archive.by_index(i).map_err(|e| format!("{e}"))?;
+                    let lower = entry.name().to_ascii_lowercase();
+                    if !entry.is_dir()
+                        && (lower.ends_with("ysmenu.nds") || lower.ends_with(".nds"))
+                    {
+                        let mut b = Vec::new();
+                        entry.read_to_end(&mut b).map_err(|e| format!("{e}"))?;
+                        extracted_nds = Some(b);
+                        break;
+                    }
+                }
+            }
+            {
+                let _guard = VolumeWriteGuard::acquire(card_path)?;
+                extract_zip_filtered(&zip_path, card_path, |name| {
+                    if name.starts_with("TTMenu/") {
+                        Some(name.to_string())
+                    } else {
+                        None
+                    }
+                })?;
+            }
+            let nds = extracted_nds.ok_or_else(|| format!("No YSMenu.nds found inside {asset_name}"))?;
+            (
+                ShellFamily::Ysmenu,
+                "YSMenu".to_string(),
+                custom_version.unwrap_or_else(|| "7.06".into()),
+                nds,
+                "RetroGameFan YSMenu".to_string(),
+            )
+        }
+        "twilight_menu" => {
+            let rel = fetch_latest_release(&client, "DS-Homebrew/TWiLightMenu").await?;
+            let asset = rel
+                .assets
+                .iter()
+                .find(|a| {
+                    let lower = a.name.to_ascii_lowercase();
+                    lower.contains("flashcard") && (lower.ends_with(".7z") || lower.ends_with(".zip"))
+                })
+                .ok_or_else(|| "Could not find TWiLightMenu-Flashcard archive".to_string())?;
+            let art = download_and_cache(
+                &client,
+                cache_dir,
+                "twilight_menu",
+                &rel.tag_name,
+                &asset.name,
+                &asset.browser_download_url,
+            )
+            .await?;
+            let archive_path = cached_artifact_path(cache_dir, &art.id, &art.version_tag, &art.filename);
+            let tmp_dir = cache_dir.join("_extract_twilight");
+            extract_7z_to_temp(&archive_path, &tmp_dir)?;
+            let boot_nds = find_first_matching_file(&tmp_dir, &|n| n == "boot.nds")
+                .ok_or_else(|| "Could not locate BOOT.NDS in TWiLight Menu++ archive".to_string())?;
+            let nds_bytes = fs::read(&boot_nds)
+                .map_err(|e| format!("Failed reading TWiLight BOOT.NDS: {e}"))?;
+            {
+                let _guard = VolumeWriteGuard::acquire(card_path)?;
+                copy_extracted_tree(&tmp_dir, "_nds/TWiLightMenu", card_path, "_nds/TWiLightMenu")?;
+            }
+            let _ = fs::remove_dir_all(&tmp_dir);
+            (
+                ShellFamily::TwilightMenu,
+                "TWiLight Menu++".to_string(),
+                custom_version.unwrap_or_else(|| rel.tag_name.clone()),
+                nds_bytes,
+                format!("DS-Homebrew {}", rel.tag_name),
+            )
+        }
+        "godmode9i" => {
+            let rel = fetch_latest_release(&client, "DS-Homebrew/GodMode9i").await?;
+            let asset = rel
+                .assets
+                .iter()
+                .find(|a| {
+                    let lower = a.name.to_ascii_lowercase();
+                    lower.ends_with(".7z") || lower.ends_with(".zip") || lower.ends_with(".nds")
+                })
+                .ok_or_else(|| "Could not find GodMode9i release asset".to_string())?;
+            let art = download_and_cache(
+                &client,
+                cache_dir,
+                "godmode9i",
+                &rel.tag_name,
+                &asset.name,
+                &asset.browser_download_url,
+            )
+            .await?;
+            let archive_path = cached_artifact_path(cache_dir, &art.id, &art.version_tag, &art.filename);
+            let nds_bytes = if asset.name.to_ascii_lowercase().ends_with(".nds") {
+                fs::read(&archive_path).map_err(|e| format!("{e}"))?
+            } else {
+                let tmp_dir = cache_dir.join("_extract_gm9i");
+                extract_7z_to_temp(&archive_path, &tmp_dir)?;
+                let gm9 = find_first_matching_file(&tmp_dir, &|n| n.ends_with("godmode9i.nds") || n.ends_with(".nds"))
+                    .ok_or_else(|| "Could not locate GodMode9i.nds in archive".to_string())?;
+                let b = fs::read(&gm9).map_err(|e| format!("{e}"))?;
+                let _ = fs::remove_dir_all(&tmp_dir);
+                b
+            };
+            (
+                ShellFamily::Godmode9i,
+                "GodMode9i".to_string(),
+                custom_version.unwrap_or_else(|| rel.tag_name.clone()),
+                nds_bytes,
+                format!("DS-Homebrew {}", rel.tag_name),
+            )
+        }
+        "m3_sakura" => {
+            let art = download_and_cache(
+                &client,
+                cache_dir,
+                "m3_sakura",
+                "1.49a",
+                "m3adapter.com_GMP-Z003_Sakura_1.49a.zip",
+                "https://archive.flashcarts.net/m3adapter.com/m3adapter.com_GMP-Z003_Sakura_1.49a.zip",
+            )
+            .await?;
+            let zip_path = cached_artifact_path(cache_dir, &art.id, &art.version_tag, &art.filename);
+            let _guard = VolumeWriteGuard::acquire(card_path)?;
+            extract_zip_filtered(&zip_path, card_path, |name| {
+                if name.starts_with("SYSTEM/") {
+                    Some(name.to_string())
+                } else {
+                    None
+                }
+            })?;
+            return Err("M3 Sakura /SYSTEM firmware was staged cleanly onto your card. Original M3 Sakura 1.49a uses M3 hardware /SYSTEM/g6dsload.eng rather than a chainloadable .nds — use Sakura Infinite inside Switcher or the Dual-Boot plan in Overview to boot original Sakura.".into());
+        }
+        _ => return Err(format!("Unknown catalog shell '{catalog_id}'")),
+    };
+
+    let _guard = VolumeWriteGuard::acquire(card_path)?;
+    let mut cfg = load_or_default_config(card_path)?;
+    let id = make_unique_shell_id(&cfg, &default_name, &version_tag)?;
+    let dest_rel = format!("_switcher/shells/{id}/boot.nds");
+    atomic_write_bytes(&card_path.join(&dest_rel), &staged_nds_bytes)?;
+
+    let entry = ShellEntry {
+        id: id.clone(),
+        name: default_name,
+        version: version_tag,
+        family,
+        nds_path: format!("/{dest_rel}"),
+        loader_dir: "/_pico".into(),
+        hotkey,
+        enabled: true,
+        notes,
+        installed_at: Some(unix_now()),
+    };
+
+    cfg.shells.push(entry);
+    if set_default || cfg.default_id.is_none() {
+        cfg.default_id = Some(id);
+    }
+    save_config_disk(card_path, &mut cfg)?;
+    core_inspect_switcher(card_path, target).map_err(|e| e.message)
+}
+
+pub fn save_switcher_config(
+    card_path: &Path,
+    target: DeviceTarget,
+    mut config: SwitcherConfig,
+) -> Result<SwitcherStatus, String> {
+    if !card_path.is_dir() {
+        return Err(format!("SD card folder not found: {}", card_path.display()));
+    }
+    let _guard = VolumeWriteGuard::acquire(card_path)?;
+    save_config_disk(card_path, &mut config)?;
+    core_inspect_switcher(card_path, target).map_err(|e| e.message)
+}
+
+pub fn remove_shell(
+    card_path: &Path,
+    target: DeviceTarget,
+    shell_id: &str,
+) -> Result<SwitcherStatus, String> {
+    if !card_path.is_dir() {
+        return Err(format!("SD card folder not found: {}", card_path.display()));
+    }
+    let clean_id = sanitize_shell_id(shell_id).map_err(|e| e.message)?;
+    let _guard = VolumeWriteGuard::acquire(card_path)?;
+    let mut cfg = load_or_default_config(card_path)?;
+    cfg.shells.retain(|s| s.id != clean_id);
+    if cfg.default_id.as_deref() == Some(clean_id.as_str()) {
+        cfg.default_id = None;
+    }
+    if cfg.last_booted_id.as_deref() == Some(clean_id.as_str()) {
+        cfg.last_booted_id = None;
+    }
+
+    let managed_dir = card_path.join("_switcher/shells").join(&clean_id);
+    if managed_dir.is_dir() {
+        fs::remove_dir_all(&managed_dir)
+            .map_err(|e| format!("Failed removing shell folder {}: {e}", managed_dir.display()))?;
+    }
+
+    save_config_disk(card_path, &mut cfg)?;
+    core_inspect_switcher(card_path, target).map_err(|e| e.message)
+}
