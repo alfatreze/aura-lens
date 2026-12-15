@@ -1100,4 +1100,265 @@ mod tests {
         assert!(backup_rel.ends_with("/_picoboot.nds"));
         assert_eq!(fs::read(card.join(&backup_rel)).unwrap(), old_boot);
     }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ProvenanceInventory {
+        schema_version: u32,
+        embedded_binaries: Vec<EmbeddedBinaryProvenance>,
+        external_downloads: Vec<ExternalDownloadProvenance>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct EmbeddedBinaryProvenance {
+        id: String,
+        path: String,
+        sha256: String,
+        size_bytes: u64,
+        origin: String,
+        modifications: String,
+        license: String,
+        linkage: String,
+        notice_file: String,
+        notice_requirement: String,
+        gpl_source_obligation: String,
+        source_offer: Option<String>,
+        provenance_status: String,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ExternalDownloadProvenance {
+        id: String,
+        #[serde(default)]
+        artifact_ids: Vec<String>,
+        origin: String,
+        license: String,
+        linkage: String,
+        notice_requirement: String,
+        gpl_source_obligation: String,
+        provenance_status: String,
+    }
+
+    fn collect_pack_binaries_recursive(
+        root: &Path,
+        dir: &Path,
+        out: &mut Vec<(String, PathBuf)>,
+    ) {
+        const BINARY_EXTS: &[&str] = &["nds", "bin", "cia", "3dsx", "firm", "uf2"];
+        let entries = fs::read_dir(dir).expect("packs directory must be readable");
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_pack_binaries_recursive(root, &path, out);
+            } else if path.is_file() {
+                let is_binary = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| BINARY_EXTS.contains(&ext.to_ascii_lowercase().as_str()));
+                if is_binary {
+                    let rel = path
+                        .strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    out.push((rel, path));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packs_provenance_accounts_for_all_embedded_binaries_and_flags_unknown_origins() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("aura-lens root must exist");
+        let packs_dir = repo_root.join("packs");
+        let provenance_path = packs_dir.join("PROVENANCE.json");
+        let raw = fs::read_to_string(&provenance_path)
+            .expect("packs/PROVENANCE.json must exist and be readable");
+        let provenance: ProvenanceInventory =
+            serde_json::from_str(&raw).expect("packs/PROVENANCE.json must be valid JSON");
+        assert_eq!(provenance.schema_version, 1);
+
+        let mut disk_binaries = Vec::new();
+        collect_pack_binaries_recursive(&packs_dir, &packs_dir, &mut disk_binaries);
+        disk_binaries.sort_by(|a, b| a.0.cmp(&b.0));
+        assert!(
+            disk_binaries.iter().any(|(rel, _)| rel == "lumen/LUMEN_SWITCHER.nds"),
+            "expected embedded lumen/LUMEN_SWITCHER.nds under packs/"
+        );
+
+        let mut embedded_by_path = std::collections::BTreeMap::new();
+        for entry in &provenance.embedded_binaries {
+            assert!(!entry.id.trim().is_empty(), "embedded id must not be empty");
+            assert!(!entry.origin.trim().is_empty(), "embedded origin must not be empty");
+            assert!(!entry.license.trim().is_empty(), "embedded license must not be empty");
+            assert!(
+                !entry.modifications.trim().is_empty(),
+                "embedded modifications must not be empty"
+            );
+            assert_eq!(entry.linkage, "embedded-binary");
+            assert!(
+                !entry.notice_file.trim().is_empty(),
+                "embedded noticeFile must not be empty"
+            );
+            assert!(
+                repo_root.join(&entry.notice_file).is_file(),
+                "embedded noticeFile '{}' must exist",
+                entry.notice_file
+            );
+            assert!(
+                !entry.notice_requirement.trim().is_empty(),
+                "embedded noticeRequirement must not be empty"
+            );
+            assert!(
+                !entry.gpl_source_obligation.trim().is_empty(),
+                "embedded gplSourceObligation must not be empty"
+            );
+            assert!(
+                matches!(
+                    entry.provenance_status.as_str(),
+                    "verified-open-source" | "review-required"
+                ),
+                "unexpected provenanceStatus '{}' for {}",
+                entry.provenance_status,
+                entry.id
+            );
+            if entry.license.to_ascii_uppercase().starts_with("GPL") {
+                assert!(
+                    entry
+                        .source_offer
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty()),
+                    "GPL-licensed embedded binary '{}' must include a corresponding sourceOffer",
+                    entry.path
+                );
+            }
+            assert!(
+                embedded_by_path.insert(entry.path.clone(), entry).is_none(),
+                "duplicate embedded path '{}' in PROVENANCE.json",
+                entry.path
+            );
+        }
+
+        for (rel, abs_path) in &disk_binaries {
+            let entry = embedded_by_path.remove(rel).unwrap_or_else(|| {
+                panic!("embedded binary packs/{rel} is missing from packs/PROVENANCE.json")
+            });
+            let bytes = fs::read(abs_path).unwrap();
+            assert_eq!(
+                entry.size_bytes,
+                bytes.len() as u64,
+                "sizeBytes mismatch for packs/{rel}"
+            );
+            assert_eq!(
+                entry.sha256.to_ascii_lowercase(),
+                sha256_hex(&bytes),
+                "sha256 mismatch for packs/{rel}"
+            );
+        }
+        assert!(
+            embedded_by_path.is_empty(),
+            "PROVENANCE.json lists embedded binaries not present on disk: {:?}",
+            embedded_by_path.keys().collect::<Vec<_>>()
+        );
+
+        assert!(!provenance.external_downloads.is_empty());
+        let mut seen_ids = std::collections::BTreeSet::new();
+        let mut covered_artifact_ids = std::collections::BTreeSet::new();
+        let mut flagged_review_ids = std::collections::BTreeSet::new();
+
+        for ext in &provenance.external_downloads {
+            assert!(!ext.id.trim().is_empty(), "external id must not be empty");
+            assert!(
+                seen_ids.insert(ext.id.clone()),
+                "duplicate external download id '{}'",
+                ext.id
+            );
+            assert!(
+                !ext.origin.trim().is_empty(),
+                "external origin must not be empty for {}",
+                ext.id
+            );
+            assert!(
+                !ext.license.trim().is_empty(),
+                "external license must not be empty for {}",
+                ext.id
+            );
+            assert_eq!(ext.linkage, "external-user-download");
+            assert!(
+                !ext.notice_requirement.trim().is_empty(),
+                "external noticeRequirement must not be empty for {}",
+                ext.id
+            );
+            assert!(
+                !ext.gpl_source_obligation.trim().is_empty(),
+                "external gplSourceObligation must not be empty for {}",
+                ext.id
+            );
+            assert!(
+                matches!(
+                    ext.provenance_status.as_str(),
+                    "verified-open-source" | "review-required"
+                ),
+                "unexpected provenanceStatus '{}' for {}",
+                ext.provenance_status,
+                ext.id
+            );
+            if ext.provenance_status == "review-required" {
+                flagged_review_ids.insert(ext.id.as_str());
+            }
+            covered_artifact_ids.insert(ext.id.clone());
+            for aid in &ext.artifact_ids {
+                covered_artifact_ids.insert(aid.clone());
+            }
+        }
+
+        // Closed-source / unknown-source external redistributions must be explicitly flagged.
+        for expected_flagged in [
+            "ysmenu",
+            "r4imenu",
+            "m3_sakura",
+            "wood_r4",
+            "akaio",
+            "bl2ck",
+            "supercard_eos",
+            "cyclods_evolution",
+            "edge_os",
+            "stargate_kernel",
+            "pico_package_mirrors",
+        ] {
+            assert!(
+                flagged_review_ids.contains(expected_flagged),
+                "expected '{expected_flagged}' to be flagged as provenanceStatus = review-required"
+            );
+        }
+
+        // Every upstream_sources[].id across packs/*.json must be accounted for in PROVENANCE.json.
+        for entry in fs::read_dir(&packs_dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("json")
+                && path.file_name().and_then(|n| n.to_str()) != Some("PROVENANCE.json")
+            {
+                let pack_raw = fs::read_to_string(&path).unwrap();
+                let val: serde_json::Value = serde_json::from_str(&pack_raw).unwrap();
+                if let Some(sources) = val.get("upstream_sources").and_then(|v| v.as_array()) {
+                    for src in sources {
+                        let id = src
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .expect("upstream_sources entry must have string id");
+                        assert!(
+                            covered_artifact_ids.contains(id),
+                            "upstream source '{id}' in {} is missing from packs/PROVENANCE.json",
+                            path.display()
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

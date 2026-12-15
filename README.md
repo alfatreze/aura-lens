@@ -29,6 +29,32 @@
 
 ---
 
+## Capability & Verification Status Matrix
+
+### Integrated & Host-Verified (Hardware Pending)
+
+| Capability | Verification Basis |
+| :--- | :--- |
+| **CFW / Flashcart Inspection** | Pure host-side inspection tests covering 3DS Luma3DS, A9LH, EmuNAND, M3DS Real, DSpico SD/UF2, and universal flashcart markers |
+| **Plan Execution with Physical Symlink Containment + Rollback Intent** | Executor tests verifying `plan_id` / summary consistency, physical symlink escape rejection, protected-path guards, and rollback intent journaling |
+| **Dual-Target Artwork Compilation with Selective Retry** | Synthetic PNG compilation to DS BMP and 3DS T3X/manifest with `.bak` preservation and selective retry on partial target failure |
+| **Save Export Preservation + Provenance** | Export tests verifying relative-path preservation, hidden save-state retention, junk inventorying, and conflict refusal |
+| **Push v2 CSPRNG + Authenticated ACK** | Wire-vector parity and loopback TCP tests verifying CSPRNG nonces, `HMAC-SHA256` pairing/ACK verification, and tampered-ACK rejection |
+| **Profile & Quarantine Tools** | Golden parity tests for `FNV32`/save-tree digests, UTF-8 profile clamping, v2 `.meta.json` writes, live-owner deletion guards, and quarantine reconciliation |
+| **Embedded Lumen SHA Verification** | Deterministic verification of embedded `packs/lumen/LUMEN_SWITCHER.nds` against `packs/lumen/manifest.json` and [`packs/PROVENANCE.json`](packs/PROVENANCE.json) |
+
+### External User Downloads
+
+- **Upstream CFW & Flashcart Archives**: User-initiated downloads from allowlisted HTTPS hosts (`api.github.com`, `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`, `raw.githubusercontent.com`, `archive.flashcarts.net`, `mirrors.flashcarts.net`), verified against curated SHA-256 / size metadata and companion `.sha256` sidecars at download and cache read time. Full origin, license, GPL source obligation, and review flags are maintained in [`packs/PROVENANCE.json`](packs/PROVENANCE.json).
+
+### Pending Real-Hardware Gates
+
+- **Live UF2 Flash Auto-Eject Cycle**: End-to-end `RPI-RP2` RP2040 USB bootloader write and hardware auto-eject/reboot cycle on physical DSpico hardware.
+- **Real microSD Card Write / Eject Cycles**: Multi-file FAT32 extraction, volume write locking, and clean OS eject cycles on physical microSD media.
+- **Physical 3DS Push v2 Reception & CIA Installation**: End-to-end LAN UDP discovery, Tap-to-Accept pairing on a physical Nintendo 3DS running Aura, and on-device `.cia` installation.
+
+---
+
 ## Quick Start
 
 ### Desktop App (Tauri 2 + Svelte 5)

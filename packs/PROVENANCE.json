@@ -1,0 +1,322 @@
+{
+  "schemaVersion": 1,
+  "generatedFor": "aura-lens",
+  "embeddedBinaries": [
+    {
+      "id": "lumen_switcher",
+      "name": "Lumen Switcher",
+      "path": "lumen/LUMEN_SWITCHER.nds",
+      "sha256": "d31ffb89e981441dffcdb67ec3e37a9618483571f174f3b40cbebd74a07a892e",
+      "sizeBytes": 274944,
+      "origin": "lumen sibling workspace repository (commit 87fb13a32a395ce15537c79336c3aa2e6718fdc9, protocolVersion 2)",
+      "modifications": "None (built from lumen source and embedded unmodified via include_bytes!)",
+      "license": "Apache-2.0",
+      "linkage": "embedded-binary",
+      "noticeFile": "NOTICE",
+      "noticeRequirement": "Retain Apache-2.0 copyright and third-party attribution in NOTICE",
+      "gplSourceObligation": "none",
+      "sourceOffer": null,
+      "provenanceStatus": "verified-open-source"
+    }
+  ],
+  "externalDownloads": [
+    {
+      "id": "luma3ds",
+      "artifactIds": ["luma3ds"],
+      "name": "Luma3DS",
+      "origin": "https://github.com/LumaTeam/Luma3DS (releases/latest: Luma3DS*.zip)",
+      "license": "GPL-3.0",
+      "linkage": "external-user-download",
+      "noticeRequirement": "Upstream GPL-3.0 license included in release archive; credited in NOTICE",
+      "gplSourceObligation": "none-for-aura-lens (user-initiated download from upstream GitHub; source hosted at LumaTeam/Luma3DS)",
+      "provenanceStatus": "verified-open-source"
+    },
+    {
+      "id": "boot9strap",
+      "artifactIds": ["boot9strap"],
+      "name": "boot9strap",
+      "origin": "https://github.com/SciresM/boot9strap (releases/latest: boot9strap-*.zip excluding -dev/-ntr)",
+      "license": "GPL-3.0",
+      "linkage": "external-user-download",
+      "noticeRequirement": "Upstream GPL-3.0 license included in release archive; credited in NOTICE",
+      "gplSourceObligation": "none-for-aura-lens (user-initiated download from upstream GitHub; source hosted at SciresM/boot9strap)",
+      "provenanceStatus": "verified-open-source"
+    },
+    {
+      "id": "safeb9sinstaller",
+      "artifactIds": ["safeb9sinstaller"],
+      "name": "SafeB9SInstaller",
+      "origin": "https://github.com/d0k3/SafeB9SInstaller (releases/latest: SafeB9SInstaller-*.zip)",
+      "license": "GPL-2.0-or-later",
+      "linkage": "external-user-download",
+      "noticeRequirement": "Upstream GPL-2.0-or-later license included in release archive",
+      "gplSourceObligation": "none-for-aura-lens (user-initiated download from upstream GitHub; source hosted at d0k3/SafeB9SInstaller)",
+      "provenanceStatus": "verified-open-source"
+    },
+    {
+      "id": "otherapp",
+      "artifactIds": ["otherapp"],
+      "name": "universal-otherapp",
+      "origin": "https://github.com/TuxSH/universal-otherapp (releases/latest: otherapp.bin)",
+      "license": "MIT",
+      "linkage": "external-user-download",
+      "noticeRequirement": "Upstream MIT license in TuxSH/universal-otherapp",
+      "gplSourceObligation": "none",
+      "provenanceStatus": "verified-open-source"
+    },
+    {
+      "id": "godmode9",
+      "artifactIds": ["godmode9"],
+      "name": "GodMode9",
+      "origin": "https://github.com/d0k3/GodMode9 (releases/latest: GodMode9-*.zip)",
+      "license": "GPL-2.0-or-later",
+      "linkage": "external-user-download",
+      "noticeRequirement": "Upstream GPL-2.0-or-later license included in release archive; credited in NOTICE",
+      "gplSourceObligation": "none-for-aura-lens (user-initiated download from upstream GitHub; source hosted at d0k3/GodMode9)",
+      "provenanceStatus": "verified-open-source"
+    },
+    {
+      "id": "finalize",
+      "artifactIds": ["finalize", "finalize_romfs"],
+      "name": "hacks-guide Finalizing Setup Helper & ROMFS Bundle",
+      "origin": "https://github.com/hacks-guide/finalize (releases/latest: x_finalize_helper.firm, finalize.romfs)",
+      "license": "GPL-3.0 (bundle includes third-party open-source homebrew CIAs)",
+      "linkage": "external-user-download",
+      "noticeRequirement": "Upstream licenses bundled in hacks-guide/finalize release artifacts",
+      "gplSourceObligation": "none-for-aura-lens (user-initiated download from upstream GitHub; source hosted at hacks-guide/finalize and linked homebrew repos)",
+      "provenanceStatus": "verified-open-source"
+    },
+    {
+      "id": "soundhax",
+      "artifactIds": ["soundhax"],
+      "name": "Soundhax",
+      "origin": "https://raw.githubusercontent.com/nedwill/soundhax/master/soundhax-{region}-{model}.m4a",
+      "license": "MIT",
+      "linkage": "external-user-download",
+      "noticeRequirement": "Upstream MIT license in nedwill/soundhax",
+      "gplSourceObligation": "none",
+      "provenanceStatus": "verified-open-source"
+    },
+    {
+      "id": "pico_launcher",
+      "artifactIds": ["pico_launcher"],
+      "name": "Pico-Launcher",
+      "origin": "https://github.com/LNH-team/pico-launcher (releases/latest: Pico_Launcher.zip)",
+      "license": "Zlib",
+      "linkage": "external-user-download",
+      "noticeRequirement": "Upstream Zlib notice in LNH-team/pico-launcher; credited in NOTICE",
+      "gplSourceObligation": "none",
+      "provenanceStatus": "verified-open-source"
+    },
+    {
+      "id": "pico_loader",
+      "artifactIds": [
+        "pico_loader",
+        "pico_loader_dspico",
+        "pico_loader_m3ds",
+        "pico_loader_ace3ds",
+        "pico_loader_dstt",
+        "pico_loader_ak2",
+        "pico_loader_r4",
+        "pico_loader_g003",
+        "pico_loader_ezp"
+      ],
+      "name": "Pico-Loader",
+      "origin": "https://github.com/LNH-team/pico-loader (releases/latest: Pico_Loader_*.zip)",
+      "license": "Zlib",
+      "linkage": "external-user-download",
+      "noticeRequirement": "Upstream Zlib notice in LNH-team/pico-loader; credited in NOTICE",
+      "gplSourceObligation": "none",
+      "provenanceStatus": "verified-open-source"
+    },
+    {
+      "id": "dspico_hybrid_fw",
+      "artifactIds": ["dspico_hybrid_fw", "dspico_devkit_fw"],
+      "name": "DSpico Hybrid & Devkit Firmware (UF2)",
+      "origin": "https://github.com/coderkei/dspico-hybrid-fw (releases/latest: DSpico_Hybrid_B9S-1.3_GCD.uf2, DSpico-profi200-dev.uf2)",
+      "license": "Zlib / GPL-3.0 (open-source RP2040 flashcart firmware)",
+      "linkage": "external-user-download",
+      "noticeRequirement": "Upstream license notices in coderkei/dspico-hybrid-fw; credited in NOTICE",
+      "gplSourceObligation": "none-for-aura-lens (user-initiated download from upstream GitHub; source hosted at coderkei/dspico-hybrid-fw)",
+      "provenanceStatus": "verified-open-source"
+    },
+    {
+      "id": "akmenu_next",
+      "artifactIds": ["akmenu_next", "akmenu_next_pico"],
+      "name": "AKMenu-Next",
+      "origin": "https://github.com/coderkei/akmenu-next (releases/latest: akmenu-next-flashcart.zip, akmenu-next-pico.zip)",
+      "license": "GPL-3.0",
+      "linkage": "external-user-download",
+      "noticeRequirement": "Upstream GPL-3.0 license in coderkei/akmenu-next; credited in NOTICE",
+      "gplSourceObligation": "none-for-aura-lens (user-initiated download from upstream GitHub; source hosted at coderkei/akmenu-next)",
+      "provenanceStatus": "verified-open-source"
+    },
+    {
+      "id": "twilight_menu",
+      "artifactIds": ["twilight_menu"],
+      "name": "TWiLight Menu++",
+      "origin": "https://github.com/DS-Homebrew/TWiLightMenu (releases/latest: TWiLightMenu-Flashcard.7z)",
+      "license": "GPL-3.0",
+      "linkage": "external-user-download",
+      "noticeRequirement": "Upstream GPL-3.0 license in DS-Homebrew/TWiLightMenu",
+      "gplSourceObligation": "none-for-aura-lens (user-initiated download from upstream GitHub; source hosted at DS-Homebrew/TWiLightMenu)",
+      "provenanceStatus": "verified-open-source"
+    },
+    {
+      "id": "godmode9i",
+      "artifactIds": ["godmode9i"],
+      "name": "GodMode9i",
+      "origin": "https://github.com/DS-Homebrew/GodMode9i (releases/latest: GodMode9i archive or .nds)",
+      "license": "GPL-3.0",
+      "linkage": "external-user-download",
+      "noticeRequirement": "Upstream GPL-3.0 license in DS-Homebrew/GodMode9i",
+      "gplSourceObligation": "none-for-aura-lens (user-initiated download from upstream GitHub; source hosted at DS-Homebrew/GodMode9i)",
+      "provenanceStatus": "verified-open-source"
+    },
+    {
+      "id": "nds_bootstrap",
+      "artifactIds": ["nds_bootstrap"],
+      "name": "nds-bootstrap",
+      "origin": "https://github.com/DS-Homebrew/nds-bootstrap (releases/latest: nds-bootstrap.zip)",
+      "license": "GPL-3.0",
+      "linkage": "external-user-download",
+      "noticeRequirement": "Upstream GPL-3.0 license in DS-Homebrew/nds-bootstrap",
+      "gplSourceObligation": "none-for-aura-lens (user-initiated download from upstream GitHub; source hosted at DS-Homebrew/nds-bootstrap)",
+      "provenanceStatus": "verified-open-source"
+    },
+    {
+      "id": "pico_package_mirrors",
+      "artifactIds": [
+        "pico_m3_package",
+        "pico_ace3ds",
+        "pico_dstt",
+        "pico_ak2",
+        "pico_r4",
+        "pico_g003"
+      ],
+      "name": "Flashcarts.net Mirrored Pico Boot Packages",
+      "origin": "https://mirrors.flashcarts.net/pico-builds/pico_package_{M3DS,ACE3DS,DSTT,AK2,R4,G003}.zip",
+      "license": "Mixed (Zlib Pico-Loader/Launcher + cart-specific boot shims with unverified upstream origin)",
+      "linkage": "external-user-download",
+      "noticeRequirement": "Community mirror bundle; do not redistribute embedded binaries without auditing cart boot shims",
+      "gplSourceObligation": "review-required (mirror archive bundles third-party cart shims alongside Zlib Pico binaries)",
+      "provenanceStatus": "review-required"
+    },
+    {
+      "id": "ysmenu",
+      "artifactIds": [
+        "m3_ysmenu",
+        "m3_ysmenu_autoboot",
+        "demon_ysmenu",
+        "ysmenu_switcher",
+        "ysmenu_custom_packages"
+      ],
+      "name": "RetroGameFan YSMenu 7.06",
+      "origin": "https://github.com/Sanrax/YSMenu-Custom-Packages & https://mirrors.flashcarts.net/archive/YSMenu/M3_YSMenu_autoboot_package.zip",
+      "license": "Proprietary-Binary-Redistribution (closed-source Yasu YSMenu + RetroGameFan kernel binaries)",
+      "linkage": "external-user-download",
+      "noticeRequirement": "Credited in NOTICE; user-initiated external download only (never embed or redistribute in Aura Lens)",
+      "gplSourceObligation": "unknown-closed-source (closed-source binary redistribution; excluded from embedded distribution)",
+      "provenanceStatus": "review-required"
+    },
+    {
+      "id": "r4imenu",
+      "artifactIds": ["demon_r4imenu_43", "demon_r4imenu_187"],
+      "name": "R4iMenu v4.3 / v1.87b (Timebomb-Removed)",
+      "origin": "https://github.com/Sanrax/YSMenu-Custom-Packages (r4isdhc.com_DEMON_4.3.zip, r4i-sdhc.com_DEMON_1.87b.zip)",
+      "license": "Proprietary-Vendor-Kernel (patched closed-source vendor firmware)",
+      "linkage": "external-user-download",
+      "noticeRequirement": "User-initiated external download only (never embed or redistribute in Aura Lens)",
+      "gplSourceObligation": "unknown-closed-source (proprietary vendor kernel; excluded from embedded distribution)",
+      "provenanceStatus": "review-required"
+    },
+    {
+      "id": "m3_sakura",
+      "artifactIds": ["m3_sakura"],
+      "name": "M3 Sakura 1.49a",
+      "origin": "https://archive.flashcarts.net/m3adapter.com/m3adapter.com_GMP-Z003_Sakura_1.49a.zip",
+      "license": "Proprietary-Vendor-Kernel (M3 Adapter legacy closed-source firmware)",
+      "linkage": "external-user-download",
+      "noticeRequirement": "User-initiated external download only (never embed or redistribute in Aura Lens)",
+      "gplSourceObligation": "unknown-closed-source (legacy proprietary vendor firmware; excluded from embedded distribution)",
+      "provenanceStatus": "review-required"
+    },
+    {
+      "id": "wood_r4",
+      "artifactIds": ["ace_wood", "r4ids_wood", "r4ds_wood", "flashcart_archive"],
+      "name": "Wood R4 Kernel (1.62 / 1.64)",
+      "origin": "https://archive.flashcarts.net/{Ace3DS+_R4iLS,r4ids.cn,R4_original_M3_Simply}/*.zip",
+      "license": "Mixed-GPL-and-Proprietary-Vendor-Builds (vendor-compiled Wood binaries without matching upstream source)",
+      "linkage": "external-user-download",
+      "noticeRequirement": "User-initiated external download only (never embed or redistribute in Aura Lens)",
+      "gplSourceObligation": "review-required (late vendor Wood R4 1.62/1.64 binaries lack published corresponding source)",
+      "provenanceStatus": "review-required"
+    },
+    {
+      "id": "akaio",
+      "artifactIds": ["akaio"],
+      "name": "AKAIO 1.9.0",
+      "origin": "https://archive.flashcarts.net/acekard.com/AceKard_2i/AKAIO_1.9.0-20121129.zip",
+      "license": "Proprietary-Vendor-Kernel (closed-source Acekard 2/2i kernel)",
+      "linkage": "external-user-download",
+      "noticeRequirement": "User-initiated external download only (never embed or redistribute in Aura Lens)",
+      "gplSourceObligation": "unknown-closed-source (closed-source firmware; excluded from embedded distribution)",
+      "provenanceStatus": "review-required"
+    },
+    {
+      "id": "bl2ck",
+      "artifactIds": ["bl2ck"],
+      "name": "BL2CK OS 1.31.0",
+      "origin": "https://archive.flashcarts.net/BL2CK/BL2CK_1.31.0.zip",
+      "license": "Proprietary-Vendor-Kernel (closed-source Wood-derived clone firmware)",
+      "linkage": "external-user-download",
+      "noticeRequirement": "User-initiated external download only (never embed or redistribute in Aura Lens)",
+      "gplSourceObligation": "unknown-closed-source (closed-source binary; excluded from embedded distribution)",
+      "provenanceStatus": "review-required"
+    },
+    {
+      "id": "supercard_eos",
+      "artifactIds": ["dsone_eos", "dstwo_eos"],
+      "name": "SuperCard Evolution OS (DSONE SP6 / DSTWO 1.14)",
+      "origin": "https://archive.flashcarts.net/SuperCard/{DSONE_SDHC_DSONEi,DSTWO}/*.zip",
+      "license": "Proprietary-Vendor-Kernel (SuperCard closed-source firmware)",
+      "linkage": "external-user-download",
+      "noticeRequirement": "User-initiated external download only (never embed or redistribute in Aura Lens)",
+      "gplSourceObligation": "unknown-closed-source (proprietary vendor firmware; excluded from embedded distribution)",
+      "provenanceStatus": "review-required"
+    },
+    {
+      "id": "cyclods_evolution",
+      "artifactIds": ["cyclods"],
+      "name": "CycloDS Evolution 2.3",
+      "origin": "https://archive.flashcarts.net/CycloDS/CycloDS_Evolution/CycloDS_Evolution_2.3.zip",
+      "license": "Proprietary-Vendor-Kernel (Team Cyclops closed-source firmware)",
+      "linkage": "external-user-download",
+      "noticeRequirement": "User-initiated external download only (never embed or redistribute in Aura Lens)",
+      "gplSourceObligation": "unknown-closed-source (proprietary vendor firmware; excluded from embedded distribution)",
+      "provenanceStatus": "review-required"
+    },
+    {
+      "id": "edge_os",
+      "artifactIds": ["edge"],
+      "name": "EDGE OS 2.3",
+      "origin": "https://archive.flashcarts.net/EDGE/EDGE_OS_2.3.zip",
+      "license": "Proprietary-Vendor-Kernel (EDGE closed-source firmware)",
+      "linkage": "external-user-download",
+      "noticeRequirement": "User-initiated external download only (never embed or redistribute in Aura Lens)",
+      "gplSourceObligation": "unknown-closed-source (proprietary vendor firmware; excluded from embedded distribution)",
+      "provenanceStatus": "review-required"
+    },
+    {
+      "id": "stargate_kernel",
+      "artifactIds": ["stargate"],
+      "name": "Stargate 3DS DS-Mode Kernel 1.0",
+      "origin": "https://archive.flashcarts.net/stargate-3ds.com/stargate-3ds.com_Kernel_1.0.zip",
+      "license": "Proprietary-Vendor-Kernel (Stargate 3DS closed-source kernel)",
+      "linkage": "external-user-download",
+      "noticeRequirement": "User-initiated external download only (never embed or redistribute in Aura Lens)",
+      "gplSourceObligation": "unknown-closed-source (proprietary vendor kernel; excluded from embedded distribution)",
+      "provenanceStatus": "review-required"
+    }
+  ]
+}
