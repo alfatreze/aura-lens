@@ -24,6 +24,12 @@ use aura_lens_ops::health::{
     export_save_snapshot as ops_export_save_snapshot,
     inspect_card_health as ops_inspect_card_health, sweep_apple_double as ops_sweep_apple_double,
 };
+use aura_lens_ops::memories::{
+    ScreenshotGalleryReport, ScreenshotPullReport,
+    list_rosalina_screenshots as ops_list_rosalina_screenshots,
+    pull_screenshots_to_mac as ops_pull_screenshots_to_mac,
+};
+use aura_lens_ops::playcard::{PlayCardExportReport, export_library_play_card_png};
 use aura_lens_ops::push::{self, AuraStageReport, Discovered3ds, PushReport};
 use aura_lens_ops::switcher;
 use aura_lens_ops::volumes::{
@@ -555,6 +561,48 @@ async fn compile_game_art(
 }
 
 #[tauri::command]
+async fn list_rosalina_screenshots(card_path: String) -> Result<ScreenshotGalleryReport, String> {
+    let task = tauri::async_runtime::spawn_blocking(move || {
+        ops_list_rosalina_screenshots(Path::new(&card_path))
+    });
+    match tokio::time::timeout(Duration::from_secs(10), task).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Err(format!("Screenshot scan panicked: {e}")),
+        Err(_) => Err("Timed out scanning Rosalina screenshots.".into()),
+    }
+}
+
+#[tauri::command]
+async fn pull_screenshots_to_mac(
+    card_path: String,
+    dest_dir: String,
+) -> Result<ScreenshotPullReport, String> {
+    let task = tauri::async_runtime::spawn_blocking(move || {
+        ops_pull_screenshots_to_mac(Path::new(&card_path), Path::new(&dest_dir))
+    });
+    match tokio::time::timeout(Duration::from_secs(30), task).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Err(format!("Screenshot pull panicked: {e}")),
+        Err(_) => Err("Timed out exporting Rosalina screenshots to Mac.".into()),
+    }
+}
+
+#[tauri::command]
+async fn export_library_play_card(
+    card_path: String,
+    output_png_path: String,
+) -> Result<PlayCardExportReport, String> {
+    let task = tauri::async_runtime::spawn_blocking(move || {
+        export_library_play_card_png(Path::new(&card_path), Path::new(&output_png_path))
+    });
+    match tokio::time::timeout(Duration::from_secs(15), task).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Err(format!("Play card exporter panicked: {e}")),
+        Err(_) => Err("Timed out generating Library & Play Card PNG.".into()),
+    }
+}
+
+#[tauri::command]
 async fn reveal_in_finder(path: String) -> Result<(), String> {
     let task = tauri::async_runtime::spawn_blocking(move || os_reveal_in_finder(&path));
     match tokio::time::timeout(Duration::from_secs(5), task).await {
@@ -602,6 +650,9 @@ pub fn run() {
             preview_save_restore,
             export_save_snapshot,
             compile_game_art,
+            list_rosalina_screenshots,
+            pull_screenshots_to_mac,
+            export_library_play_card,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Aura Lens");

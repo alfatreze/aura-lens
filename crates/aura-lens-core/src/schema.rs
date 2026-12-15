@@ -28,6 +28,36 @@ pub struct AuraSettingsDoc {
     pub locale: String,
     pub high_contrast: bool,
     pub reduced_motion: bool,
+    #[serde(default)]
+    pub auto_day_night: bool,
+    #[serde(default = "default_day_theme")]
+    pub day_theme_id: String,
+    #[serde(default = "default_night_theme")]
+    pub night_theme_id: String,
+    #[serde(default = "default_day_hour")]
+    pub day_start_hour: u8,
+    #[serde(default = "default_night_hour")]
+    pub night_start_hour: u8,
+    #[serde(default)]
+    pub audio_muted: bool,
+    #[serde(default = "default_true")]
+    pub bgm_enabled: bool,
+}
+
+fn default_day_theme() -> String {
+    "sakura-light".into()
+}
+fn default_night_theme() -> String {
+    "sakura".into()
+}
+fn default_day_hour() -> u8 {
+    7
+}
+fn default_night_hour() -> u8 {
+    19
+}
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

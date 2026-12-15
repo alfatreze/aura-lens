@@ -10,7 +10,13 @@
     type HardwareSetupOption,
     type ProposedPlan,
   } from '../plans';
-  import { inspectCardHealth, sweepAppleDouble } from '../api';
+  import {
+    exportLibraryPlayCard,
+    inspectCardHealth,
+    pickFolder,
+    revealInFinder,
+    sweepAppleDouble,
+  } from '../api';
   import Badge from '../ui/Badge.svelte';
   import Button from '../ui/Button.svelte';
   import Icon from '../ui/Icon.svelte';
@@ -20,6 +26,7 @@
     type CardHealthReport,
     type CardReport,
     type DeviceTarget,
+    type PlayCardExportReport,
   } from '../types';
 
   interface Props {
@@ -58,6 +65,9 @@
   let sweepResult = $state<AppleDoubleSweepReport | null>(null);
   let sweepBusy = $state(false);
   let healthError = $state<string | null>(null);
+  let playCardBusy = $state(false);
+  let playCardReport = $state<PlayCardExportReport | null>(null);
+  let playCardError = $state<string | null>(null);
 
   const issues = $derived(summarizeCardIssues(report));
   const flaggedIssues = $derived(issues.filter((i) => i.severity !== 'info'));
@@ -83,6 +93,8 @@
       sweepPreview = null;
       sweepResult = null;
       healthError = null;
+      playCardReport = null;
+      playCardError = null;
       inspectCardHealth(path)
         .then((res) => {
           if (lastCardPath === path) healthReport = res;
@@ -116,6 +128,22 @@
       healthError = e instanceof Error ? e.message : String(e);
     } finally {
       sweepBusy = false;
+    }
+  }
+
+  async function handleExportPlayCard() {
+    const dest = await pickFolder('Select Destination Folder on Mac for Aura Play Card PNG');
+    if (!dest) return;
+    playCardBusy = true;
+    playCardError = null;
+    playCardReport = null;
+    try {
+      const cleanDest = dest.replace(/\/+$/, '');
+      playCardReport = await exportLibraryPlayCard(report.card_path, `${cleanDest}/aura-play-card.png`);
+    } catch (e) {
+      playCardError = e instanceof Error ? e.message : String(e);
+    } finally {
+      playCardBusy = false;
     }
   }
 
@@ -623,23 +651,39 @@
                   </Badge>
                 {/if}
               </div>
-              {#if healthReport && healthReport.apple_double_count > 0}
-                <div style="display: flex; gap: 6px; align-items: center;">
-                  {#if !sweepPreview}
-                    <Button variant="secondary" size="xs" loading={sweepBusy} onclick={handlePreviewSweep}>
-                      Preview ._* Sweep
-                    </Button>
-                  {:else}
-                    <Button variant="primary" size="xs" loading={sweepBusy} onclick={handleConfirmSweep}>
-                      Clean {sweepPreview.matched_count} Junk Files ({formatBytes(sweepPreview.reclaimed_bytes)})
-                    </Button>
-                    <Button variant="ghost" size="xs" disabled={sweepBusy} onclick={() => (sweepPreview = null)}>
-                      Cancel
-                    </Button>
+                  <Button variant="secondary" size="xs" loading={playCardBusy} onclick={handleExportPlayCard}>
+                    Export Play Card PNG…
+                  </Button>
+                  {#if healthReport && healthReport.apple_double_count > 0}
+                    <div style="display: flex; gap: 6px; align-items: center;">
+                      {#if !sweepPreview}
+                        <Button variant="secondary" size="xs" loading={sweepBusy} onclick={handlePreviewSweep}>
+                          Preview ._* Sweep
+                        </Button>
+                      {:else}
+                        <Button variant="primary" size="xs" loading={sweepBusy} onclick={handleConfirmSweep}>
+                          Clean {sweepPreview.matched_count} Junk Files ({formatBytes(sweepPreview.reclaimed_bytes)})
+                        </Button>
+                        <Button variant="ghost" size="xs" disabled={sweepBusy} onclick={() => (sweepPreview = null)}>
+                          Cancel
+                        </Button>
+                      {/if}
+                    </div>
                   {/if}
-                </div>
-              {/if}
             </div>
+            {#if playCardError}
+              <div class="notice danger">{playCardError}</div>
+            {/if}
+            {#if playCardReport}
+              <div class="notice success" style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;">
+                <span>
+                  Exported <strong>{playCardReport.width}×{playCardReport.height}</strong> Play Card (theme <span class="mono">{playCardReport.theme_id}</span>) → <span class="mono">{playCardReport.output_png_path}</span>
+                </span>
+                <Button variant="ghost" size="xs" onclick={() => revealInFinder(playCardReport!.output_png_path)}>
+                  Reveal in Finder
+                </Button>
+              </div>
+            {/if}
             {#if healthError}
               <div class="notice danger">{healthError}</div>
             {/if}

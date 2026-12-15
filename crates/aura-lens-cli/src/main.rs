@@ -5,7 +5,7 @@ use aura_lens_core::{
     MigrationPhaseId, Region, ResolvedArtifact, ShellFamily, build_migration_plan, inspect_card,
     inspect_card_for_target, inspect_switcher, list_save_backups,
 };
-use aura_lens_ops::{artwork, executor, github, health, push, switcher};
+use aura_lens_ops::{artwork, executor, github, health, memories, playcard, push, switcher};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -27,6 +27,8 @@ USAGE:
   aura-lens health <card_path> [--sweep] [--json]
   aura-lens saves <card_path> [--json]
   aura-lens compile-art <card_path> --code <GAMEID> --front <png_or_https_url> [--spine <path>] [--back <path>]
+  aura-lens memories <card_path> [--pull <dest_dir>] [--json]
+  aura-lens playcard <card_path> --out <card.png>
   aura-lens --help
 "
     );
@@ -552,6 +554,65 @@ fn main() {
                         rep.game_code, rep.ds_bmp_rel_path, rep.ctr_dir_rel_path, rep.ctr_t3x_compiled
                     );
                 }
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    process::exit(1);
+                }
+            }
+        }
+        "memories" => {
+            let Some(card_arg) = args.get(1) else {
+                print_help();
+                process::exit(2);
+            };
+            let pull_dir = args
+                .windows(2)
+                .find(|w| w[0] == "--pull")
+                .map(|w| w[1].clone());
+            match memories::list_rosalina_screenshots(Path::new(card_arg)) {
+                Ok(gal) => {
+                    if json && pull_dir.is_none() {
+                        println!("{}", serde_json::to_string_pretty(&gal).unwrap_or_default());
+                    } else {
+                        println!("Rosalina Memories: {} screenshot pair(s)", gal.pairs.len());
+                        for p in &gal.pairs {
+                            println!("  - {} (top={:?}, bot={:?})", p.stem, p.top_rel_path, p.bot_rel_path);
+                        }
+                    }
+                    if let Some(dest) = pull_dir {
+                        match memories::pull_screenshots_to_mac(Path::new(card_arg), Path::new(&dest)) {
+                            Ok(rep) => println!(
+                                "Pulled {} pairs ({} PNG files) -> {}",
+                                rep.exported_pairs, rep.png_files_written, rep.dest_dir
+                            ),
+                            Err(e) => {
+                                eprintln!("Error pulling screenshots: {e}");
+                                process::exit(1);
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    process::exit(1);
+                }
+            }
+        }
+        "playcard" => {
+            let Some(card_arg) = args.get(1) else {
+                print_help();
+                process::exit(2);
+            };
+            let out_png = args
+                .windows(2)
+                .find(|w| w[0] == "--out")
+                .map(|w| w[1].clone())
+                .unwrap_or_else(|| "aura-play-card.png".into());
+            match playcard::export_library_play_card_png(Path::new(card_arg), Path::new(&out_png)) {
+                Ok(rep) => println!(
+                    "Exported {}x{} Play Card (theme={}, games={}) -> {}",
+                    rep.width, rep.height, rep.theme_id, rep.games_featured, rep.output_png_path
+                ),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     process::exit(1);

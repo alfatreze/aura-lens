@@ -18,6 +18,7 @@ pub struct SaveSnapshotInfo {
     pub kind: SaveArchiveKind,
     pub file_count: usize,
     pub total_bytes: u64,
+    pub is_cartridge_save: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +116,7 @@ fn scan_save_root(
                     kind,
                     file_count,
                     total_bytes,
+                    is_cartridge_save: snap_name.to_ascii_lowercase().contains("cart"),
                 });
             }
         }

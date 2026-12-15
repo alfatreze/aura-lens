@@ -1,9 +1,11 @@
 <script lang="ts">
   import {
     exportSaveSnapshot,
+    listRosalinaScreenshots,
     listSaveBackups,
     pickFolder,
     previewSaveRestore,
+    pullScreenshotsToMac,
   } from '../api';
   import Badge from '../ui/Badge.svelte';
   import Button from '../ui/Button.svelte';
@@ -19,6 +21,8 @@
     type SaveBackupInventory,
     type SaveExportReport,
     type SaveRestorePreview,
+    type ScreenshotGalleryReport,
+    type ScreenshotPullReport,
   } from '../types';
 
   type CategoryFilter = 'all' | 'configs' | 'games' | 'homebrew' | 'extras';
@@ -66,11 +70,17 @@
   let previewError = $state<string | null>(null);
   let exportReport = $state<SaveExportReport | null>(null);
   let saveBusy = $state(false);
+  let galleryReport = $state<ScreenshotGalleryReport | null>(null);
+  let pullReport = $state<ScreenshotPullReport | null>(null);
+  let pullBusy = $state(false);
+  let pullError = $state<string | null>(null);
 
   $effect(() => {
     const path = cardPath;
     exportReport = null;
     previewError = null;
+    pullReport = null;
+    pullError = null;
     listSaveBackups(path)
       .then((res) => {
         saveInventory = res;
@@ -78,7 +88,29 @@
       .catch(() => {
         saveInventory = null;
       });
+    listRosalinaScreenshots(path)
+      .then((res) => {
+        galleryReport = res;
+      })
+      .catch(() => {
+        galleryReport = null;
+      });
   });
+
+  async function handlePullScreenshots() {
+    const dest = await pickFolder('Select Destination Folder on Mac for Rosalina Screenshots');
+    if (!dest) return;
+    pullBusy = true;
+    pullError = null;
+    pullReport = null;
+    try {
+      pullReport = await pullScreenshotsToMac(cardPath, dest);
+    } catch (e) {
+      pullError = e instanceof Error ? e.message : String(e);
+    } finally {
+      pullBusy = false;
+    }
+  }
 
   async function handleOpenSavePreview(relPath: string) {
     saveBusy = true;
@@ -651,6 +683,9 @@
                       <Badge tone={grp.kind === 'checkpoint_ext_data' ? 'info' : 'accent'}>
                         {grp.kind === 'checkpoint_ext_data' ? 'ExtData' : grp.kind === 'aura_nds_save' ? 'DS Save' : 'User Save'}
                       </Badge>
+                      {#if snap.is_cartridge_save}
+                        <Badge tone="warn">Slot-1 Cart</Badge>
+                      {/if}
                     </div>
                     <div class="mono muted item-path tnum">
                       {snap.snapshot_name} · {snap.file_count} file(s) · {formatBytes(snap.total_bytes)}
@@ -666,6 +701,36 @@
                   </div>
                 </li>
               {/each}
+            {/each}
+          </ul>
+        </section>
+      {/if}
+
+      {#if galleryReport && galleryReport.pairs.length > 0}
+        <section class="card">
+          <div class="section-head">
+            <h3 class="tnum">Memories · Rosalina Screenshots ({galleryReport.pairs.length} pairs)</h3>
+            <Button variant="secondary" size="xs" loading={pullBusy} onclick={handlePullScreenshots}>
+              Pull All to Mac as PNG…
+            </Button>
+          </div>
+          {#if pullError}
+            <div class="notice danger" style="margin-bottom: 8px;">{pullError}</div>
+          {/if}
+          {#if pullReport}
+            <div class="notice success" style="margin-bottom: 8px;">
+              Exported {pullReport.exported_pairs} screenshot pair(s) ({pullReport.png_files_written} PNGs incl. stacked dual-screen images) → <span class="mono">{pullReport.dest_dir}</span>
+            </div>
+          {/if}
+          <ul class="item-list">
+            {#each galleryReport.pairs.slice(0, 6) as pair}
+              <li class="item-row">
+                <span class="row-icon accent"><Icon name="sparkles" size={15} /></span>
+                <div class="item-main">
+                  <strong class="mono">{pair.stem}</strong>
+                  <div class="mono muted item-path tnum">{formatBytes(pair.total_bytes)}</div>
+                </div>
+              </li>
             {/each}
           </ul>
         </section>

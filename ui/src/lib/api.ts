@@ -36,6 +36,7 @@ import type {
   MigrationPhaseId,
   MigrationPlan,
   PackBundle,
+  PlayCardExportReport,
   ProgressEvent,
   PushReport,
   Region,
@@ -43,6 +44,8 @@ import type {
   SaveBackupInventory,
   SaveExportReport,
   SaveRestorePreview,
+  ScreenshotGalleryReport,
+  ScreenshotPullReport,
   ShellFamily,
   SwitcherConfig,
   SwitcherStatus,
@@ -438,6 +441,7 @@ export async function listSaveBackups(cardPath: string): Promise<SaveBackupInven
               kind: 'checkpoint_user_save',
               file_count: 2,
               total_bytes: 65536,
+              is_cartridge_save: false,
             },
           ],
         },
@@ -515,4 +519,52 @@ export async function compileGameArt(
     };
   }
   return invoke<ArtCompileReport>('compile_game_art', { cardPath, request });
+}
+
+export async function listRosalinaScreenshots(cardPath: string): Promise<ScreenshotGalleryReport> {
+  if (!isTauriRuntime()) {
+    return {
+      card_path: cardPath,
+      pairs: [
+        {
+          stem: 'bot_0001',
+          top_rel_path: 'luma/screenshots/bot_0001_top.bmp',
+          bot_rel_path: 'luma/screenshots/bot_0001_bot.bmp',
+          total_bytes: 518400,
+        },
+      ],
+    };
+  }
+  return invoke<ScreenshotGalleryReport>('list_rosalina_screenshots', { cardPath });
+}
+
+export async function pullScreenshotsToMac(
+  cardPath: string,
+  destDir: string,
+): Promise<ScreenshotPullReport> {
+  if (!isTauriRuntime()) {
+    return {
+      dest_dir: destDir,
+      exported_pairs: 1,
+      png_files_written: 3,
+    };
+  }
+  return invoke<ScreenshotPullReport>('pull_screenshots_to_mac', { cardPath, destDir });
+}
+
+export async function exportLibraryPlayCard(
+  cardPath: string,
+  outputPngPath: string,
+): Promise<PlayCardExportReport> {
+  if (!isTauriRuntime()) {
+    return {
+      output_png_path: outputPngPath,
+      width: 1200,
+      height: 630,
+      theme_id: 'sakura',
+      games_featured: 6,
+      sha256_hex: '4f8d2b1c9e70a3126b44d19f22c8103a8b55d601e4a7f90c231b00aa12345678',
+    };
+  }
+  return invoke<PlayCardExportReport>('export_library_play_card', { cardPath, outputPngPath });
 }

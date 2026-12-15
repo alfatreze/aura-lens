@@ -522,6 +522,7 @@ export interface SaveSnapshotInfo {
   kind: SaveArchiveKind;
   file_count: number;
   total_bytes: number;
+  is_cartridge_save: boolean;
 }
 
 export interface SaveTitleGroup {
@@ -574,6 +575,33 @@ export interface ArtCompileReport {
   has_spine: boolean;
   has_back: boolean;
   dominant_accent_rgb: [number, number, number];
+}
+
+export interface RosalinaScreenshotPair {
+  stem: string;
+  top_rel_path: string | null;
+  bot_rel_path: string | null;
+  total_bytes: number;
+}
+
+export interface ScreenshotGalleryReport {
+  card_path: string;
+  pairs: RosalinaScreenshotPair[];
+}
+
+export interface ScreenshotPullReport {
+  dest_dir: string;
+  exported_pairs: number;
+  png_files_written: number;
+}
+
+export interface PlayCardExportReport {
+  output_png_path: string;
+  width: number;
+  height: number;
+  theme_id: string;
+  games_featured: number;
+  sha256_hex: string;
 }
 
 export function formatBytes(bytes: number): string {
