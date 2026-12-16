@@ -704,6 +704,13 @@ async fn push_file_to_3ds(
 }
 
 #[tauri::command]
+async fn preview_transfer(path: String) -> Result<push::TransferPreview, String> {
+    tauri::async_runtime::spawn_blocking(move || push::preview_transfer(Path::new(&path)))
+        .await
+        .map_err(|e| format!("Could not check the selected file. {e}"))?
+}
+
+#[tauri::command]
 fn validate_effect_pack(path: String) -> Result<push::EffectPackValidation, String> {
     push::validate_effect_pack_path(Path::new(&path))
 }
@@ -1080,6 +1087,7 @@ pub fn run() {
             inspect_pico_loaders,
             switch_pico_loader,
             push_file_to_3ds,
+            preview_transfer,
             validate_effect_pack,
             push_effect_pack_to_3ds,
             discover_3ds_receivers,

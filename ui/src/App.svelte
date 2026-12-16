@@ -33,7 +33,8 @@
   import GuidedFlowView from './lib/views/GuidedFlowView.svelte';
   import OverviewAndPlansView from './lib/views/OverviewAndPlansView.svelte';
   import ProfilesView from './lib/views/ProfilesView.svelte';
-  import Push3dsView from './lib/views/Push3dsView.svelte';
+  import AirSyncView from './lib/views/AirSyncView.svelte';
+  import LibraryArtwork from './lib/views/LibraryArtwork.svelte';
   import SwitcherView from './lib/views/SwitcherView.svelte';
   import {
     formatBytes,
@@ -50,6 +51,7 @@
     type MigrationPlan,
     type PackBundle,
     type ProgressEvent,
+    type PushReport,
     type ResolvedArtifact,
     type VolumeInfo,
   } from './lib/types';
@@ -70,6 +72,9 @@
   let browsing = $state(false);
   let browseError = $state<string | null>(null);
 
+  let transferGuided = $state(false);
+  let transferHistory = $state<PushReport[]>([]);
+  let artworkBusy = $state(false);
   let choosingSetup = $state(false);
   let selectedPlan = $state<Task | null>(null);
   let stepIndex = $state(0);
@@ -126,6 +131,7 @@
     selectedPath;
     activeTab;
     choosingSetup;
+    transferGuided;
     selectedPlan?.id;
     stepIndex;
     scrollMainToTop();
@@ -145,7 +151,7 @@
   const showShelf = $derived(!selectedPlan && !choosingSetup && !inspectError && !!selectedPath &&
     (report ? report.target === 'unknown' : !targetOverride && selectedVolume?.detected_target === 'unknown'));
   const targetName = $derived(selectedVolume?.name ?? selectedPath?.split('/').filter(Boolean).pop() ?? 'Folder');
-  const busy = $derived(scanning || backupBusy || executing || fetchingUpstream || planning || ejecting || auraStageBusy);
+  const busy = $derived(scanning || backupBusy || executing || fetchingUpstream || planning || ejecting || auraStageBusy || artworkBusy);
   let request = 0;
   let inventoryRequest = 0;
   let confirmAura = $state(false);
@@ -570,8 +576,8 @@
   }
 </script>
 
-<div class="shell" class:guided={!!selectedPlan || choosingSetup}>
-  {#if !selectedPlan && !choosingSetup}
+<div class="shell" class:guided={!!selectedPlan || choosingSetup || transferGuided}>
+  {#if !selectedPlan && !choosingSetup && !transferGuided}
     <aside inert={busy}>
       <div class="brand">
         <img src={devApp ? '/app-icon-dev.png' : '/app-icon.png'} alt="" width="34" height="34" /> Aura Lens
@@ -614,8 +620,8 @@
         </details>
       {/if}
       <div class="rail-head">Other connections</div>
-      <button class="utility" class:active={activeTab === 'push3ds'} disabled={busy}
-        onclick={() => activeTab = 'push3ds'}><Icon name="wifi"/> Send via Wi-Fi</button>
+      <button class="utility" class:active={activeTab === 'push3ds'} aria-current={activeTab === 'push3ds' ? 'page' : undefined} disabled={busy}
+        onclick={() => activeTab = 'push3ds'}><Icon name="wifi"/> Air Sync</button>
       <div class="spacer"></div>
       <button class="utility" onclick={handleOpenPack}><Icon name="package"/> Pack manifests</button>
     </aside>
@@ -628,9 +634,7 @@
         <div><small>GUIDED SETUP</small><h1>{selectedPlan?.title ?? info.title}</h1></div>
         <span class="destination" title={selectedPath ?? ''}>{targetName} · {ejected ? 'Ejected' : info.role}</span>
       </header>
-    {:else if activeTab === 'push3ds'}
-      <header><div><h1>Send via Wi-Fi</h1><p>Choose the receiving 3DS in Aura.</p></div></header>
-    {:else if showShelf}
+    {:else if activeTab !== 'push3ds' && showShelf}
       <header>
         <div>
           <h1>{targetName}</h1>
@@ -640,7 +644,7 @@
           <div class="controls"><button aria-label="Eject volume" title="Eject volume" disabled={busy} onclick={handleEject}><Icon name="eject"/></button></div>
         {/if}
       </header>
-    {:else if report}
+    {:else if activeTab !== 'push3ds' && report}
       <header>
         <div>
           <h1>{info.title}</h1>
@@ -656,7 +660,7 @@
           {/if}
         </div>
       </header>
-        <nav class="tabs" aria-label="Card tools">
+        <nav class="tabs" aria-label="Card tools" inert={artworkBusy}>
           <button class:chosen={activeTab === 'summary'} onclick={() => activeTab = 'summary'}>Summary</button>
           {#if canUseBrowse}<button class:chosen={activeTab === 'browse'} onclick={handleOpenBrowse}>Library</button>{/if}
           {#if canUseProfiles}<button class:chosen={activeTab === 'profiles'} onclick={() => activeTab = 'profiles'}>Profiles</button>{/if}
@@ -665,13 +669,13 @@
             {report.target === 'dspico_uf2' ? 'Firmware' : 'Software'}
           </button>
           {#if report.detected_target === 'unknown'}
-            <button onclick={() => selectCard(report!.card_path, null, true)}>Change setup</button>
+            <button disabled={busy} onclick={() => selectCard(report!.card_path, null, true)}>Change setup</button>
           {/if}
         </nav>
     {/if}
-    {#if ejectMessage && !selectedPlan}<p role="status" class="notice info">{ejectMessage}</p>{/if}
+    {#if ejectMessage && !selectedPlan && activeTab !== 'push3ds'}<p role="status" class="notice info">{ejectMessage}</p>{/if}
     {#if !selectedPlan && activeTab === 'push3ds'}
-      <Push3dsView cardPath={report && canUseProfiles ? selectedPath : null} />
+      <AirSyncView bind:guided={transferGuided} bind:history={transferHistory} bind:progress />
     {:else if inspectError}
       <div class="notice danger" style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
         <div class="notice-row">
@@ -764,6 +768,10 @@
         onChanged={() => selectedPath && selectCard(selectedPath, targetOverride)}
       />
     {:else if !selectedPlan && activeTab === 'browse' && canUseBrowse}
+      {#key selectedPath}
+        <LibraryArtwork cardPath={selectedPath!} bind:busy={artworkBusy} />
+      {/key}
+      <div inert={artworkBusy}>
       <BrowseCardView
         cardPath={selectedPath!}
         {inventory}
@@ -774,6 +782,7 @@
         onReadConfig={(relPath) => readConfigFile(selectedPath!, relPath)}
         onSaveConfig={handleSaveConfig}
       />
+      </div>
     {:else if !selectedPlan}
       <OverviewAndPlansView
         {report}

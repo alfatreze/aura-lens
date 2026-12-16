@@ -14,9 +14,24 @@ Run `npm ci` in `ui` if dependencies are missing, then `npm run preview:offline`
 | ARCHIVE | Check the same choices with files present. Expand Advanced for Identify card or console SD setup. |
 | EXTERNAL | Expand Other drives. A fixed drive has no card actions. |
 | RPI-RP2 | See USB firmware without SD library, player or backup actions. |
-| Send via Wi-Fi | Choose a receiving console separately from the mounted card. |
+| Air Sync | Choose a single file or a backdrop effect pack. Find a 3DS, enter a six-digit demo code and review the transfer. |
+| Library → Library artwork | Sync covers or prepare a custom cover for the selected card. |
 
 The browser simulates operations and does not persist card changes. The native app uses the existing device APIs and can write to real cards after confirmation.
+
+## Air Sync
+
+Air Sync sends files from this Mac to a Nintendo 3DS. A mounted card is optional and is never the wireless destination. The initial choices open the system picker. Canceling keeps the workbench open. Local checks cover supported types, file size, wire filenames and effect assets.
+
+| Stage | Action and result |
+| --- | --- |
+| Console | Open Aura → Installer → Mac Push → Open Receive Sheet. Search only on request. Check the single result or select among matches. Use manual entry when needed. |
+| Pairing | Enter the six digits on the selected console. Changing the address clears the code. A saved address is available only through manual entry. |
+| Review | Check the selection, total size and destination. Back preserves the choice. Only Send to 3DS requests approval on the console. |
+| Transfer | Tap Accept on the 3DS. Progress reflects the current file. Keep the receiver open for all files in an effect pack. |
+| Result | Verified transfers appear in the session history. Installation requires separate console confirmation. If the result is uncertain, check the console before retrying. |
+
+The browser mock performs no network operations. Test the native flow on a receiving 3DS before release. Check keyboard navigation, focus, contrast and VoiceOver announcements on both light and dark macOS appearances.
 
 ## Device selection
 

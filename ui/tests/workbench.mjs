@@ -23,17 +23,35 @@ const fixture = `
     state: () => ({report, inventory, selectedPath, choosingSetup, showShelf, dismissed, inspectError, canUseSwitcher})
   });
 `;
+const airFixture = `
+  const test = (globalThis as any).__air;
+  if (test) {
+    step = test.step ?? 'choose';
+    file = test.file ?? null;
+    address = test.address ?? '';
+    found = test.found ?? null;
+    code = test.code ?? '';
+    failure = test.failure ?? '';
+    sent = test.sent ?? [];
+    test.capture?.({ choose, discover, chooseReceiver, review, send, leave, useManual,
+      enterCode: (value: string) => code = value,
+      read: () => ({step, guided, file, found, address, code, digits, history, sent, failure}) });
+  }
+`;
 const entry = 'virtual:workbench-tests';
 const output = await build({
   logLevel: 'error',
   configFile: false,
   plugins: [svelte({ preprocess: { script({content,filename}) {
+    if (filename.endsWith('/AirSyncView.svelte')) return {code:content + airFixture};
     if (filename.endsWith('/App.svelte')) return {code:content + fixture};
   } } }), {
     name: 'workbench-fixtures', enforce: 'pre',
     resolveId(id) { if (id === entry) return '\0' + entry; },
     load(id) {
       if (id === '\0' + entry) return [
+        "export {default as AirSync} from '/src/lib/views/AirSyncView.svelte'",
+        "export {receiverAddress, codeDigits, transferIssue} from '/src/lib/transfer.ts'",
         "export {default as App} from '/src/App.svelte'",
         "export {inspectCard, listVolumes, runBackupCard} from '/src/lib/api.ts'",
         "export {backupTask, preferredVolume, device} from '/src/lib/workbench.ts'",
@@ -46,7 +64,7 @@ const output = await build({
 const file = resolve('node_modules/.workbench-' + process.pid + '.mjs');
 await writeFile(file, output.output[0].code);
 try {
-  const { App, inspectCard, listVolumes, preferredVolume, device, backupTask, runBackupCard, proposePlansForCard } = await import(pathToFileURL(file));
+  const { App, AirSync, receiverAddress, codeDigits, transferIssue, inspectCard, listVolumes, preferredVolume, device, backupTask, runBackupCard, proposePlansForCard } = await import(pathToFileURL(file));
   const volumes = await listVolumes();
   async function screen(name, view = 'summary', override = null, action = null, step = 0, completed = false) {
     const path = volumes.find(v => v.name === name).path;
@@ -129,7 +147,63 @@ try {
   assert.match(backup, /Save a copy on your Mac/);
   assert.doesNotMatch(backup, /already backed up/);
   assert.match(await screen('N3DS','summary',null,'backup',0,true), /Backup Complete/);
-  assert.match(await screen('PICO','push3ds'), /Send via Wi-Fi/);
-
-  console.log('Workbench, card shelf, setup, firmware, backup and Wi-Fi render checks passed');
+  const air = await screen('PICO', 'push3ds');
+  assert.match(air, /Air Sync/);
+  assert.match(air, /Single file/);
+  assert.match(air, /Backdrop effect/);
+  assert.match(air, /Open Receive Sheet/);
+  assert.doesNotMatch(air, /SD card|Library artwork|3DS Address|pairing code|UDP|HMAC|Push v2/i);
+  assert.match(await screen('N3DS', 'browse'), /Library artwork.*Sync library covers.*Create a custom cover/s);
+  assert.equal(receiverAddress(' 192.168.1.13 '), '192.168.1.13:5000');
+  assert.equal(receiverAddress('console.local:5123'), 'console.local:5123');
+  for (const bad of ['', ':5000', '192.168.500.1', 'host:0', 'host:90000', 'http://example.test', 'host/path']) {
+    assert.equal(receiverAddress(bad), null);
+  }
+  assert.equal(codeDigits('012 345'), '012345');
+  assert.equal(codeDigits('1234567'), '');
+  assert.equal(codeDigits('123x456'), '');
+  assert.match(transferIssue('UnknownCommit', false).title, /before sending again/);
+  function transfer(test, props = {}) {
+    globalThis.__air = test;
+    try { return render(AirSync, {props}).body.replace(/<!--.*?-->/gs,''); }
+    finally { delete globalThis.__air; }
+  }
+  for (const pack of [false, true]) {
+    let flow;
+    transfer({capture: actions => flow = actions});
+    await flow.choose(pack);
+    assert.equal(flow.read().step, 'console');
+    assert.equal(flow.read().guided, true);
+    assert.equal(flow.read().file.kind, pack ? 'effect_json' : 'cia');
+    flow.review();
+    assert.equal(flow.read().step, 'console');
+    assert.match(transfer({...flow.read(), found:[]}), /No 3DS found/);
+    await flow.discover();
+    assert.equal(flow.read().address, '192.168.1.42:5000');
+    assert.match(transfer(flow.read()), /Six-digit pairing code/);
+    flow.enterCode('123 456');
+    flow.chooseReceiver('192.168.1.50:5000');
+    assert.equal(flow.read().digits, '');
+    flow.enterCode('012 345');
+    flow.review();
+    const review = transfer(flow.read());
+    assert.match(review, /Review transfer/);
+    assert.match(review, /192.168.1.50:5000/);
+    assert.doesNotMatch(review, /012 345|012345/);
+    const sending = {...flow.read(), step:'sending'};
+    assert.match(transfer(sending), /Preparing transfer/);
+    assert.match(transfer(sending, {progress:{kind:'push', bytes_done:1, bytes_total:2}}), /50%/);
+    assert.match(transfer(sending, {progress:{kind:'push', bytes_done:2, bytes_total:2}}), /Waiting for confirmation/);
+    assert.match(transfer({...sending, step:'failed', failure:'UnknownCommit'}), /Check your 3DS before sending again/);
+    await Promise.all([flow.send(), flow.send()]);
+    assert.equal(flow.read().step, 'complete');
+    assert.equal(flow.read().code, '');
+    assert.equal(flow.read().history.length, 1);
+    assert.match(transfer(flow.read()), /Transfer verified/);
+    flow.leave();
+    assert.equal(flow.read().guided, false);
+    assert.equal(flow.read().file, null);
+    assert.match(transfer({}, {history:flow.read().history}), /Sent this session/);
+  }
+  console.log('Workbench, card shelf, setup, firmware, backup and Air Sync interaction checks passed');
 } finally { await rm(file, {force:true}); }

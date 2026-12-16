@@ -962,7 +962,7 @@
                                 ? (plan.ctaLabel ?? 'Install Aura on 3DS SD')
                                 : plan.auraAction === 'open_switcher_aura_lite'
                                   ? 'Open Aura Lite in Lumen'
-                                  : 'Open Push to 3DS'}
+                                  : 'Air Sync'}
                           </span>
                           <Icon name="arrow-right" size={15} />
                         </button>

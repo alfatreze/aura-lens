@@ -60,6 +60,7 @@ import type {
   SwitcherStatus,
   SyncBoxArtReport,
   ThreeDsSoftwareStatus,
+  TransferPreview,
   UpstreamCheckResult,
   UserProfile,
   VolumeInfo,
@@ -393,6 +394,12 @@ export async function pickPushFile(): Promise<string | null> {
     ],
   });
   return typeof result === 'string' ? result : null;
+}
+
+export async function previewTransfer(path: string): Promise<TransferPreview> {
+  if (isTauriRuntime()) return invoke<TransferPreview>('preview_transfer', { path });
+  if (path.endsWith('.cia')) return { kind: 'cia', total_bytes: 1048576, effect: null };
+  return { kind: 'effect_json', total_bytes: 1024, effect: await validateEffectPack(path) };
 }
 
 export async function validateEffectPack(path: string): Promise<EffectPackValidation> {

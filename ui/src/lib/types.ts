@@ -495,6 +495,12 @@ export interface EffectPackValidation {
   sprite_paths?: string[];
 }
 
+export interface TransferPreview {
+  kind: PushKind;
+  total_bytes: number;
+  effect: EffectPackValidation | null;
+}
+
 export interface PushReport {
   host_port: string;
   filename: string;

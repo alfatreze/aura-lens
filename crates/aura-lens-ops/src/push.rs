@@ -529,6 +529,48 @@ pub fn validate_effect_pack_path(path: &Path) -> Result<EffectPackValidation, St
     })
 }
 
+#[derive(Debug, Serialize)]
+pub struct TransferPreview {
+    pub kind: PushKind,
+    pub total_bytes: u64,
+    pub effect: Option<EffectPackValidation>,
+}
+
+/// Review local inputs before asking for a receiver or a pairing code.
+/// The sender still verifies each file again at transfer time.
+pub fn preview_transfer(path: &Path) -> Result<TransferPreview, String> {
+    fn size(path: &Path, name: &str) -> Result<u64, String> {
+        validate_push_filename(name)?;
+        let metadata = fs::metadata(path).map_err(|e| format!("Cannot read {name}. {e}"))?;
+        if !metadata.is_file() || !(1..=PUSH_MAX_PAYLOAD_BYTES).contains(&metadata.len()) {
+            return Err(format!("Choose a nonempty file smaller than 4 GiB. Check {name}."));
+        }
+        Ok(metadata.len())
+    }
+    fn filename(path: &Path) -> Result<&str, String> {
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| "Choose a file with a valid name.".to_string())
+    }
+    let kind = if path.is_dir() {
+        PushKind::EffectJson
+    } else {
+        PushKind::infer_from_path(path)?
+    };
+    let (total_bytes, effect) = if kind == PushKind::EffectJson {
+        let fx = validate_effect_pack_path(path)?;
+        let mut bytes = size(Path::new(&fx.effect_json_path), &format!("{}.json", fx.id))?;
+        for sprite in &fx.sprite_paths {
+            let path = Path::new(sprite);
+            bytes += size(path, &format!("{}__{}", fx.id, filename(path)?))?;
+        }
+        (bytes, Some(fx))
+    } else {
+        (size(path, filename(path)?)?, None)
+    };
+    Ok(TransferPreview { kind, total_bytes, effect })
+}
+
 fn push_file_with_kind_and_name<F>(
     host_port: &str,
     pairing_code: &str,
@@ -1292,6 +1334,52 @@ mod tests {
     use std::net::TcpListener;
     use std::thread;
     use tempfile::TempDir;
+
+    #[test]
+    fn previews_transfers_before_connecting() {
+        let folder = TempDir::new().unwrap();
+        let demo = folder.path().join("Demo.NDS");
+        fs::write(&demo, b"").unwrap();
+        assert!(preview_transfer(&demo).is_err());
+        fs::write(&demo, b"demo").unwrap();
+        let preview = preview_transfer(&demo).unwrap();
+        assert_eq!(preview.kind, PushKind::NdsRom);
+        assert_eq!(preview.total_bytes, 4);
+        assert!(preview.effect.is_none());
+        assert!(preview_transfer(folder.path()).is_err());
+        assert!(preview_transfer(&folder.path().join("CON.cia")).is_err());
+    }
+
+    #[test]
+    fn previews_effect_directory_and_manifest_with_the_same_sprite_total() {
+        let folder = TempDir::new().unwrap();
+        let root = folder.path().join("my.pack");
+        fs::create_dir(&root).unwrap();
+        let sprite = root.join("star.png");
+        let manifest = root.join("effect.json");
+        fs::write(&manifest, br#"{
+            "schemaVersion": 1, "id": "starburst", "name": "Starburst",
+            "targets": ["n3ds", "o3ds"],
+            "layers": [
+                { "kind": "gradient" },
+                { "kind": "particles", "shape": "sprite", "sprite": "star.png", "tiers": { "n3ds": { "count": 12 } } }
+            ]
+        }"#).unwrap();
+        assert!(preview_transfer(&root).is_err());
+        {
+            let mut enc = png::Encoder::new(File::create(&sprite).unwrap(), 4, 4);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&[255; 64]).unwrap();
+        }
+        let bytes = fs::metadata(&sprite).unwrap().len() + fs::metadata(&manifest).unwrap().len();
+        for path in [&root, &manifest] {
+            let preview = preview_transfer(path).unwrap();
+            assert_eq!(preview.kind, PushKind::EffectJson);
+            assert_eq!(preview.total_bytes, bytes);
+            assert_eq!(preview.effect.unwrap().sprite_paths.len(), 1);
+        }
+    }
 
     #[test]
     fn infers_kind_and_rejects_unknown_ext() {
