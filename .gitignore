@@ -3,3 +3,5 @@
 /ui/dist/
 .DS_Store
 *.log
+
+/ui/dist-dev/

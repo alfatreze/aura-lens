@@ -22,3 +22,9 @@ The browser simulates operations and does not persist card changes. The native a
 From `ui`, run `npm run check` and `npm test`. The latter renders Svelte views against in-memory fixtures. From the repository root, run `cargo test --locked -p aura-lens-core` with the sibling `aura-core` checkout available. Build the UI before compiling the native app.
 
 See [Card shortcuts](CARD_SHORTCUTS.md) for the planned combined device inventory.
+
+## macOS test app
+
+Run `./scripts/build-dev-macos.sh` from the worktree root on macOS with the Rust toolchain, Tauri CLI and UI dependencies installed. The build uses the prism artwork from the Aura Lens branding board. It leaves the original product name, bundle identity and UI build directory intact.
+
+The app is at `target/release/bundle/macos/Aura Lens DEV.app`. A ZIP for the build machine’s architecture sits alongside the macos folder. Local builds use ad hoc signing if no valid signature is present. The test app has a separate identifier, `dev.tau.auralens.dev`, and uses the native card operations. Use a test card for write workflows.

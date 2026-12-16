@@ -1,0 +1,34 @@
+{
+  "productName": "Aura Lens DEV",
+  "identifier": "dev.tau.auralens.dev",
+  "app": {
+    "windows": [
+      {
+        "title": "Aura Lens DEV",
+        "width": 1140,
+        "height": 760,
+        "minWidth": 900,
+        "minHeight": 620
+      }
+    ]
+  },
+  "bundle": {
+    "targets": [
+      "app"
+    ],
+    "icon": [
+      "icons/dev/32x32.png",
+      "icons/dev/128x128.png",
+      "icons/dev/128x128@2x.png",
+      "icons/dev/icon.icns",
+      "icons/dev/icon.ico"
+    ]
+  },
+  "build": {
+    "beforeBuildCommand": {
+      "script": "npm run build -- --mode lens-dev --outDir dist-dev",
+      "cwd": "../ui"
+    },
+    "frontendDist": "../ui/dist-dev"
+  }
+}

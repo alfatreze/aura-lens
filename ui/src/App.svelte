@@ -54,6 +54,7 @@
     type VolumeInfo,
   } from './lib/types';
 
+  const devApp = import.meta.env.MODE === 'lens-dev';
   let volumes = $state<VolumeInfo[]>([]);
   let selectedPath = $state<string | null>(null);
   let targetOverride = $state<DeviceTarget | null>(null);
@@ -539,7 +540,8 @@
   {#if !selectedPlan && !choosingSetup}
     <aside inert={busy}>
       <div class="brand">
-        <img src="/app-icon.png" alt="" width="34" height="34" /> Aura Lens
+        <img src={devApp ? '/app-icon-dev.png' : '/app-icon.png'} alt="" width="34" height="34" /> Aura Lens
+        {#if devApp}<span class="dev-label">DEV</span>{/if}
         {#if !isTauriRuntime()}<small>Preview</small>{/if}
       </div>
       <div class="rail-head">
@@ -836,6 +838,7 @@
   button:disabled {opacity:.55;cursor:default}
   .brand,.rail-head,.utility,.volume,.controls,.exit,.tool,.caution summary {display:flex;align-items:center;gap:12px}
   .brand {font-size:18px;font-weight:720;letter-spacing:-.03em;padding-left:9px;gap:7px}
+  .dev-label {font:700 11px/1.5 ui-monospace,monospace;letter-spacing:.04em;color:#16332d;background:#b3f5c9;padding:2px 6px;border-radius:5px}
   .brand small {margin-left:auto;font:500 11px ui-monospace,monospace;letter-spacing:0;color:var(--note)}
   .rail-head,header p,.guide-head small,.destination,.volume small {font:600 13px/1.5 ui-monospace,Menlo,monospace}
   .rail-head {margin:30px 11px 12px;color:var(--note);font-size:12px;text-transform:uppercase;justify-content:space-between}
