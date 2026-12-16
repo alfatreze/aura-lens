@@ -1,3 +1,4 @@
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -6,6 +7,8 @@ use std::path::Path;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RosalinaScreenshotPair {
     pub stem: String,
+    #[serde(default)]
+    pub preview: Option<String>,
     pub top_rel_path: Option<String>,
     pub bot_rel_path: Option<String>,
     pub total_bytes: u64,
@@ -31,7 +34,8 @@ struct RgbaBuf {
 }
 
 fn decode_bmp(path: &Path) -> Result<RgbaBuf, String> {
-    let bytes = fs::read(path).map_err(|e| format!("Failed reading BMP {}: {e}", path.display()))?;
+    let bytes =
+        fs::read(path).map_err(|e| format!("Failed reading BMP {}: {e}", path.display()))?;
     if bytes.len() < 54 || &bytes[0..2] != b"BM" {
         return Err(format!("Not a valid BMP file: {}", path.display()));
     }
@@ -49,7 +53,11 @@ fn decode_bmp(path: &Path) -> Result<RgbaBuf, String> {
     let row_stride = (((width as usize) * (bpp as usize) + 31) / 32) * 4;
     let mut rgba = vec![255u8; (width as usize) * (height as usize) * 4];
     for y in 0..height as usize {
-        let src_y = if top_down { y } else { (height as usize) - 1 - y };
+        let src_y = if top_down {
+            y
+        } else {
+            (height as usize) - 1 - y
+        };
         let row_start = data_off + src_y * row_stride;
         for x in 0..width as usize {
             let p = row_start + x * ((bpp as usize) / 8);
@@ -87,7 +95,7 @@ pub fn list_rosalina_screenshots(card_path: &Path) -> Result<ScreenshotGalleryRe
     if !card_path.is_dir() {
         return Err(format!("Card path does not exist: {}", card_path.display()));
     }
-    let dir = card_path.join("luma/screenshots");
+    let dir = crate::executor::resolve_confined_card_path(card_path, "luma/screenshots")?;
     if !dir.is_dir() {
         return Ok(ScreenshotGalleryReport {
             card_path: card_path.display().to_string(),
@@ -101,8 +109,8 @@ pub fn list_rosalina_screenshots(card_path: &Path) -> Result<ScreenshotGalleryRe
         bot: Option<(String, u64)>,
     }
     let mut grouped: BTreeMap<String, Entry> = BTreeMap::new();
-    let entries = fs::read_dir(&dir)
-        .map_err(|e| format!("Failed reading {}: {e}", dir.display()))?;
+    let entries =
+        fs::read_dir(&dir).map_err(|e| format!("Failed reading {}: {e}", dir.display()))?;
 
     for ent in entries.flatten() {
         let name = ent.file_name().to_string_lossy().into_owned();
@@ -128,10 +136,11 @@ pub fn list_rosalina_screenshots(card_path: &Path) -> Result<ScreenshotGalleryRe
     let mut pairs: Vec<RosalinaScreenshotPair> = grouped
         .into_iter()
         .map(|(stem, e)| {
-            let total_bytes = e.top.as_ref().map(|x| x.1).unwrap_or(0)
-                + e.bot.as_ref().map(|x| x.1).unwrap_or(0);
+            let total_bytes =
+                e.top.as_ref().map(|x| x.1).unwrap_or(0) + e.bot.as_ref().map(|x| x.1).unwrap_or(0);
             RosalinaScreenshotPair {
                 stem,
+                preview: None,
                 top_rel_path: e.top.map(|x| x.0),
                 bot_rel_path: e.bot.map(|x| x.0),
                 total_bytes,
@@ -139,6 +148,28 @@ pub fn list_rosalina_screenshots(card_path: &Path) -> Result<ScreenshotGalleryRe
         })
         .collect();
     pairs.sort_by(|a, b| b.stem.cmp(&a.stem));
+
+    // A small gallery of recent captures. Never send camera photos or arbitrary paths.
+    for pair in pairs.iter_mut().take(12) {
+        let Some(rel) = pair
+            .top_rel_path
+            .as_deref()
+            .or(pair.bot_rel_path.as_deref())
+        else {
+            continue;
+        };
+        if let Some(b) = crate::library::read(card_path, rel, 512 * 1024)
+            && b.len() >= 54
+            && b.starts_with(b"BM")
+            && matches!(u32::from_le_bytes(b[18..22].try_into().unwrap()), 1..=512)
+            && matches!(
+                i32::from_le_bytes(b[22..26].try_into().unwrap()).unsigned_abs(),
+                1..=512
+            )
+        {
+            pair.preview = Some(format!("data:image/bmp;base64,{}", STANDARD.encode(b)));
+        }
+    }
 
     Ok(ScreenshotGalleryReport {
         card_path: card_path.display().to_string(),

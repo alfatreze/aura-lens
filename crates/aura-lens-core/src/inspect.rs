@@ -514,6 +514,19 @@ fn scan_homebrew_apps(root: &Path) -> Vec<HomebrewApp> {
     apps
 }
 
+pub fn known_title_name(low_id: &str) -> Option<&'static str> {
+    match low_id {
+        "000a0a00" => Some("Aura"),
+        "04391700" => Some("Universal-Updater"),
+        "0bcfff00" => Some("Checkpoint"),
+        "0bafe000" | "000afe00" => Some("Anemone3DS"),
+        "0beef500" => Some("FTPD"),
+        "0d921e00" => Some("Homebrew Launcher"),
+        "0f800100" => Some("FBI"),
+        _ => None,
+    }
+}
+
 fn scan_installed_modern_titles(root: &Path, id0_folders: &[Id0Entry]) -> Vec<String> {
     let mut found = BTreeSet::new();
     for id0_entry in id0_folders {
@@ -532,16 +545,7 @@ fn scan_installed_modern_titles(root: &Path, id0_folders: &[Id0Entry]) -> Vec<St
                 if !entry.path().is_dir() {
                     continue;
                 }
-                let title_name = match low_id.as_str() {
-                    "000a0a00" => Some("Aura"),
-                    "04391700" => Some("Universal-Updater"),
-                    "0bcfff00" => Some("Checkpoint"),
-                    "0bafe000" | "000afe00" => Some("Anemone3DS"),
-                    "0beef500" => Some("FTPD"),
-                    "0d921e00" => Some("Homebrew Launcher"),
-                    "0f800100" => Some("FBI"),
-                    _ => None,
-                };
+                let title_name = known_title_name(&low_id);
                 if let Some(name) = title_name {
                     found.insert(name.to_string());
                 }

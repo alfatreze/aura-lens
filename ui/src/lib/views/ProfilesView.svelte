@@ -448,22 +448,15 @@
   <div class="card hero-card">
     <div class="hero-row">
       <div>
-        <div class="eyebrow">Multi-User Profiles &amp; Save Isolation</div>
-        <h2>Aura Profiles</h2>
-        <p class="muted" style="margin: 4px 0 0; font-size: 13px;">
-          Manage up to 8 profiles in <span class="mono">/_aura/profiles/profiles.json</span>, configure D-pad/ABXY kid-lock PINs, and copy or move DS <span class="mono">.sav</span> files with FNV-32 path isolation.
+        <h2>Player profiles</h2>
+        <p class="muted" style="margin: 4px 0 0; font-size: 14px;">
+          Keep each player’s saves separate. Add a button PIN or transfer a DS save between players.
         </p>
       </div>
       <div class="hero-actions">
-        <Button variant="secondary" size="sm" loading={loading} onclick={reloadProfiles}>
-          {#if !loading}
-            <Icon name="refresh" size={14} />
-          {/if}
-          Refresh
-        </Button>
         <Button variant="primary" size="sm" disabled={!canCreateMore || busy} onclick={openCreateModal}>
           <Icon name="users" size={14} />
-          New Profile ({profileCount}/8)
+          New profile ({profileCount}/8)
         </Button>
       </div>
     </div>
@@ -471,11 +464,10 @@
     {#if inventory}
       <div class="meta-strip">
         <Badge tone={inventory.manifest_exists ? 'accent' : 'info'}>
-          {inventory.manifest_exists ? 'Manifest Ready' : 'Owner Default (Unwritten)'}
+          {inventory.manifest_exists ? 'Profiles saved' : 'Default owner · not yet saved'}
         </Badge>
-        <Badge tone="neutral">Active: {inventory.manifest.activeUid}</Badge>
         <Badge tone="neutral">
-          Boot Picker: {inventory.manifest.showBootPicker ? 'Enabled' : 'Disabled'}
+          Choose player at startup · {inventory.manifest.showBootPicker ? 'Enabled' : 'Disabled'}
         </Badge>
         {#if inventory.ignored_apple_double_count > 0}
           <Badge tone="warn">
@@ -645,7 +637,7 @@
                     <Badge tone="info">Active</Badge>
                   {/if}
                   {#if p.pinCombo}
-                    <Badge tone="warn">PIN: {p.pinCombo}</Badge>
+                    <Badge tone="warn">PIN enabled</Badge>
                   {:else}
                     <Badge tone="neutral">No PIN</Badge>
                   {/if}
@@ -671,7 +663,7 @@
 
           <div class="profile-stats">
             <div class="stat-box">
-              <span class="stat-label">Playtime Games</span>
+              <span class="stat-label">Games played</span>
               <strong class="stat-val tnum">{item.playtime_entries}</strong>
             </div>
             <div class="stat-box">
@@ -705,9 +697,9 @@
     <section class="card ownership-card">
       <div class="section-head">
         <div>
-          <h3>3DS Live Save Ownership</h3>
+          <h3>Active 3DS saves</h3>
           <p class="muted" style="margin: 2px 0 0; font-size: 12.5px;">
-            Active 3DS HOME Menu save owners tracked in <span class="mono">/_aura/profiles/active_save_owner.json</span> alongside per-profile 3DS title snapshot counts.
+            See which player owns each active HOME Menu save and how many backup copies they have.
           </p>
         </div>
         <Badge tone="neutral">{inventory.active3dsOwners.length} title{inventory.active3dsOwners.length === 1 ? '' : 's'}</Badge>
@@ -760,7 +752,7 @@
     <section class="card transfer-card">
       <div class="transfer-head">
         <div>
-          <h3>Transfer DS Save (.sav) Between Profiles</h3>
+          <h3>Transfer a DS save</h3>
           <p class="muted" style="margin: 2px 0 0; font-size: 12.5px;">
             Resolves Owner (<span class="mono">&lt;rom&gt;.sav</span>) and Secondary (<span class="mono">/_aura/p/&lt;uid8&gt;/nds/&lt;CODE&gt;_&lt;fnv32&gt;.sav</span>) paths deterministically, verifies SHA-256 on disk, and atomically archives any differing existing destination to <span class="mono">.prev_&lt;ts&gt;.sav</span> before replacing.
           </p>

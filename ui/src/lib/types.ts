@@ -379,7 +379,20 @@ export interface ConfigFileEntry {
   settings: EditableSetting[];
 }
 
+export interface TitleMedia {
+  name: string;
+  publisher: string;
+  code: string;
+  icon: string | null;
+  cover: string | null;
+  size_bytes: number;
+  executable: string | null;
+}
+
 export interface CardInventory {
+  installed_paths?: Record<string, string>;
+  media?: Record<string, TitleMedia>;
+  previews_limited?: boolean;
   card_path: string;
   games: GameEntry[];
   installed_3ds_title_count: number;
@@ -645,6 +658,7 @@ export interface SyncBoxArtReport {
 }
 
 export interface RosalinaScreenshotPair {
+  preview?: string | null;
   stem: string;
   top_rel_path: string | null;
   bot_rel_path: string | null;

@@ -2,7 +2,7 @@ use crate::error::{CoreError, ErrorCode};
 use crate::inspect::{AppCategory, inspect_card};
 use crate::verify::validate_rel_path;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
@@ -74,6 +74,8 @@ pub struct ConfigFileEntry {
 pub struct CardInventory {
     pub card_path: String,
     pub games: Vec<GameEntry>,
+    #[serde(default)]
+    pub installed_paths: BTreeMap<String, String>,
     pub installed_3ds_title_count: u32,
     pub homebrew: Vec<HomebrewItem>,
     pub extras: Vec<ExtraFeatureItem>,
@@ -210,7 +212,9 @@ fn is_ds_launcher_rel(rel_lower: &str, file_lower: &str) -> bool {
                 | "boot.nds"
         );
     }
-    rel_lower.starts_with("moonshl2/") || rel_lower.starts_with("3ds/")
+    rel_lower.starts_with("moonshl2/")
+        || rel_lower.starts_with("3ds/")
+        || rel_lower == "_aura/aura_twl_bridge.nds"
 }
 
 fn read_nds_internal_title(path: &Path) -> Option<String> {
@@ -240,44 +244,6 @@ fn read_nds_internal_title(path: &Path) -> Option<String> {
     } else {
         Some(title.to_string())
     }
-}
-
-fn find_adjacent_save(root: &Path, rom_rel: &str) -> Option<String> {
-    let rom_path = Path::new(rom_rel);
-    let stem = rom_path.file_stem()?.to_str()?;
-    let parent_rel = rom_path.parent();
-    let dir_abs = match parent_rel {
-        Some(p) if !p.as_os_str().is_empty() => root.join(p),
-        _ => root.to_path_buf(),
-    };
-    let entries = fs::read_dir(&dir_abs).ok()?;
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with("._") {
-            continue;
-        }
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(entry_stem) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if entry_stem.eq_ignore_ascii_case(stem)
-            && (ext.eq_ignore_ascii_case("sav") || ext.eq_ignore_ascii_case("dsv"))
-        {
-            return Some(match parent_rel {
-                Some(p) if !p.as_os_str().is_empty() => {
-                    format!("{}/{name}", p.to_string_lossy())
-                }
-                _ => name,
-            });
-        }
-    }
-    None
 }
 
 fn dir_size_bytes(path: &Path) -> u64 {
@@ -655,7 +621,7 @@ pub fn browse_card(root: &Path) -> Result<CardInventory, CoreError> {
 
     let report = inspect_card(root)?;
 
-    let mut title_ids = BTreeSet::new();
+    let mut installed_paths = BTreeMap::new();
     for id0 in &report.id0_folders {
         for id1 in &id0.id1s {
             let tdir = root
@@ -666,14 +632,22 @@ pub fn browse_card(root: &Path) -> Result<CardInventory, CoreError> {
                 .join("00040000");
             if let Ok(entries) = fs::read_dir(&tdir) {
                 for entry in entries.flatten() {
-                    if entry.path().is_dir() {
-                        title_ids.insert(entry.file_name().to_string_lossy().to_ascii_lowercase());
+                    let low = entry.file_name().to_string_lossy().into_owned();
+                    if low.len() == 8
+                        && low.bytes().all(|b| b.is_ascii_hexdigit())
+                        && entry.file_type().is_ok_and(|t| t.is_dir())
+                    {
+                        installed_paths
+                            .entry(low.to_ascii_lowercase())
+                            .or_insert_with(|| {
+                                format!("Nintendo 3DS/{}/{id1}/title/00040000/{low}", id0.id0)
+                            });
                     }
                 }
             }
         }
     }
-    let installed_3ds_title_count = title_ids.len() as u32;
+    let installed_3ds_title_count = installed_paths.len() as u32;
 
     let mut games = Vec::new();
     let mut homebrew = Vec::new();
@@ -891,7 +865,12 @@ pub fn browse_card(root: &Path) -> Result<CardInventory, CoreError> {
                         kind: "ds_homebrew".into(),
                         category: "modern".into(),
                         size_bytes,
-                        note: "Flashcart menu / homebrew launcher (.nds)".into(),
+                        note: if rel_lower == "_aura/aura_twl_bridge.nds" {
+                            "Helps Aura launch Nintendo DS games on the 3DS."
+                        } else {
+                            "Flashcart menu or homebrew launcher (.nds)"
+                        }
+                        .into(),
                     });
                     continue;
                 }
@@ -901,10 +880,6 @@ pub fn browse_card(root: &Path) -> Result<CardInventory, CoreError> {
                 } else {
                     None
                 };
-                let save_rel_path = find_adjacent_save(root, &rel_path);
-                if let Some(ref sav) = save_rel_path {
-                    paired_saves.insert(sav.to_ascii_lowercase());
-                }
                 let display_name = Path::new(&name)
                     .file_stem()
                     .and_then(|s| s.to_str())
@@ -918,8 +893,8 @@ pub fn browse_card(root: &Path) -> Result<CardInventory, CoreError> {
                     format,
                     size_bytes,
                     internal_title,
-                    has_save: save_rel_path.is_some(),
-                    save_rel_path,
+                    has_save: false,
+                    save_rel_path: None,
                 });
             }
         }
@@ -928,6 +903,25 @@ pub fn browse_card(root: &Path) -> Result<CardInventory, CoreError> {
         }
     }
 
+    // Match by full relative path once instead of rescanning a directory for every game.
+    let saves: BTreeMap<_, _> = standalone_saves
+        .iter()
+        .map(|(_, path, _)| (path.to_ascii_lowercase(), path))
+        .collect();
+    for game in &mut games {
+        for ext in ["sav", "dsv"] {
+            let key = Path::new(&game.rel_path)
+                .with_extension(ext)
+                .to_string_lossy()
+                .to_ascii_lowercase();
+            if let Some(path) = saves.get(&key) {
+                game.save_rel_path = Some((*path).clone());
+                game.has_save = true;
+                paired_saves.insert(key);
+                break;
+            }
+        }
+    }
     for (name, rel_path, size_bytes) in standalone_saves {
         if !paired_saves.contains(&rel_path.to_ascii_lowercase()) {
             extras.push(ExtraFeatureItem {
@@ -966,6 +960,7 @@ pub fn browse_card(root: &Path) -> Result<CardInventory, CoreError> {
     Ok(CardInventory {
         card_path: root.display().to_string(),
         games,
+        installed_paths,
         installed_3ds_title_count,
         homebrew,
         extras,

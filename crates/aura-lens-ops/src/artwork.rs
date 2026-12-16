@@ -951,113 +951,16 @@ fn read_nds_gamecode4(rom_path: &Path) -> Option<String> {
     extract_short_code4(raw)
 }
 
-fn read_u8(buf: &[u8], off: &mut usize) -> Option<u8> {
-    let b = *buf.get(*off)?;
-    *off += 1;
-    Some(b)
-}
-
-fn read_u32_le(buf: &[u8], off: &mut usize) -> Option<u32> {
-    let end = off.checked_add(4)?;
-    let slice: [u8; 4] = buf.get(*off..end)?.try_into().ok()?;
-    *off = end;
-    Some(u32::from_le_bytes(slice))
-}
-
-fn skip_u64_le(buf: &[u8], off: &mut usize) -> Option<()> {
-    let end = off.checked_add(8)?;
-    if end > buf.len() {
-        return None;
-    }
-    *off = end;
-    Some(())
-}
-
-fn read_len_prefixed_str(buf: &[u8], off: &mut usize) -> Option<String> {
-    let n = read_u32_le(buf, off)? as usize;
-    if n > 512 {
-        return None;
-    }
-    let end = off.checked_add(n)?;
-    let slice = buf.get(*off..end)?;
-    *off = end;
-    Some(String::from_utf8_lossy(slice).into_owned())
-}
-
-fn skip_blob(buf: &[u8], off: &mut usize, max_len: usize) -> Option<()> {
-    let n = read_u32_le(buf, off)? as usize;
-    if n > max_len {
-        return None;
-    }
-    let end = off.checked_add(n)?;
-    if end > buf.len() {
-        return None;
-    }
-    *off = end;
-    Some(())
-}
-
 fn parse_aidx_v3_targets(
     card_path: &Path,
     bytes: &[u8],
     out: &mut BTreeMap<(bool, String), DiscoveredCoverTarget>,
 ) {
-    if bytes.len() < 16 || &bytes[0..4] != b"AIDX" {
-        return;
-    }
-    let mut off = 4usize;
-    let Some(version) = read_u32_le(bytes, &mut off) else {
-        return;
-    };
-    if version != 3 {
-        return;
-    }
-    let Some(_sig) = read_u32_le(bytes, &mut off) else {
-        return;
-    };
-    let Some(count) = read_u32_le(bytes, &mut off) else {
-        return;
-    };
-    if count > 4096 {
-        return;
-    }
-
-    for _ in 0..count {
-        if skip_u64_le(bytes, &mut off).is_none()
-            || read_u8(bytes, &mut off).is_none()
-            || read_u8(bytes, &mut off).is_none()
-        {
-            break;
+    for row in crate::library::index_rows(bytes) {
+        if matches!(row.platform, 0 | 2) && !crate::library::retail_code(row.id, &row.code) {
+            continue;
         }
-        let plat = bytes[off - 1];
-        if read_u8(bytes, &mut off).is_none()
-            || read_u8(bytes, &mut off).is_none()
-            || skip_u64_le(bytes, &mut off).is_none()
-            || read_u8(bytes, &mut off).is_none()
-            || read_u8(bytes, &mut off).is_none()
-            || read_u8(bytes, &mut off).is_none()
-        {
-            break;
-        }
-        let Some(name) = read_len_prefixed_str(bytes, &mut off) else {
-            break;
-        };
-        if read_len_prefixed_str(bytes, &mut off).is_none() {
-            break;
-        }
-        let Some(nds_path) = read_len_prefixed_str(bytes, &mut off) else {
-            break;
-        };
-        let Some(product_code) = read_len_prefixed_str(bytes, &mut off) else {
-            break;
-        };
-        if read_len_prefixed_str(bytes, &mut off).is_none()
-            || skip_blob(bytes, &mut off, 16384).is_none()
-            || skip_blob(bytes, &mut off, 0x23C0).is_none()
-        {
-            break;
-        }
-
+        let (plat, name, nds_path, product_code) = (row.platform, row.name, row.nds_path, row.code);
         // platform: 0=Ctr3ds, 1=NdsSd, 2=VirtualConsole
         if plat == 0 || plat == 2 {
             if let Some(code4) = extract_short_code4(&product_code) {

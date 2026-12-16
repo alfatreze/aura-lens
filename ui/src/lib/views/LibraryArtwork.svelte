@@ -3,7 +3,7 @@
   import { compileGameArt, pickImageFile, syncSdBoxArt } from '../api';
   import type { ArtCompileReport, SyncBoxArtReport } from '../types';
 
-  let { cardPath, busy = $bindable(false) }: { cardPath: string; busy?: boolean } = $props();
+  let { cardPath, onChanged, busy = $bindable(false) }: { cardPath: string; onChanged: () => void; busy?: boolean } = $props();
   let artCode = $state('');
   let artFront = $state('');
   let artSpine = $state('');
@@ -39,6 +39,7 @@
         back_source: artBack.trim() || null,
         target_filter: targetFilter ?? null,
       });
+      onChanged();
     } catch (err) {
       artError = err instanceof Error ? err.message : String(err);
     } finally {
@@ -57,6 +58,7 @@
     syncArtReport = null;
     try {
       syncArtReport = await syncSdBoxArt(cardPath);
+      if (syncArtReport.synced) onChanged();
     } catch (err) {
       syncArtError = err instanceof Error ? err.message : String(err);
     } finally {
@@ -65,8 +67,7 @@
   }
 </script>
 
-<details>
-  <summary>Library artwork <span>Sync covers or create your own</span></summary>
+
   <p class="mono">{cardPath}</p>
   <section>
     <div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex-wrap: wrap;">
@@ -233,13 +234,10 @@
       </Button>
     </div>
   </section>
-</details>
+
 
 <style>
-  details {margin-bottom:20px;border-bottom:1px solid var(--rule);padding-bottom:14px}
-  summary {cursor:pointer;font-size:16px;font-weight:650;padding:8px 0}
-  summary span,p {color:var(--note);font-size:14px;font-weight:400;overflow-wrap:anywhere}
-  summary span {margin-left:12px}
+  p {color:var(--note);font-size:14px;font-weight:400;overflow-wrap:anywhere}
   section {display:grid;gap:14px;padding:18px 0;border-top:1px solid var(--rule)}
   h3,p {margin:4px 0}
   .form-grid {display:grid;gap:14px}

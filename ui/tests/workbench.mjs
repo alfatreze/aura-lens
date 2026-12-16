@@ -12,6 +12,7 @@ const fixture = `
   volumes = card.volumes;
   selectedPath = card.path;
   report = card.report;
+  inventory = card.inventory ?? null;
   targetOverride = override;
   activeTab = view;
   choosingSetup = view === 'setup';
@@ -50,10 +51,12 @@ const output = await build({
     resolveId(id) { if (id === entry) return '\0' + entry; },
     load(id) {
       if (id === '\0' + entry) return [
+        "export {default as LibraryArtwork} from '/src/lib/views/LibraryArtwork.svelte'",
+        "export {inGroup, libraryItems} from '/src/lib/library.ts'",
         "export {default as AirSync} from '/src/lib/views/AirSyncView.svelte'",
         "export {receiverAddress, codeDigits, transferIssue} from '/src/lib/transfer.ts'",
         "export {default as App} from '/src/App.svelte'",
-        "export {inspectCard, listVolumes, runBackupCard} from '/src/lib/api.ts'",
+        "export {inspectCard, listVolumes, runBackupCard, browseCard} from '/src/lib/api.ts'",
         "export {backupTask, preferredVolume, device} from '/src/lib/workbench.ts'",
         "export {proposePlansForCard} from '/src/lib/plans.ts'",
       ].join(';');
@@ -64,15 +67,17 @@ const output = await build({
 const file = resolve('node_modules/.workbench-' + process.pid + '.mjs');
 await writeFile(file, output.output[0].code);
 try {
-  const { App, AirSync, receiverAddress, codeDigits, transferIssue, inspectCard, listVolumes, preferredVolume, device, backupTask, runBackupCard, proposePlansForCard } = await import(pathToFileURL(file));
+  const { App, LibraryArtwork, inGroup, libraryItems, AirSync, receiverAddress, codeDigits, transferIssue, inspectCard, browseCard, listVolumes, preferredVolume, device, backupTask, runBackupCard, proposePlansForCard } = await import(pathToFileURL(file));
   const volumes = await listVolumes();
-  async function screen(name, view = 'summary', override = null, action = null, step = 0, completed = false) {
+  async function screen(name, view = 'browse', override = null, action = null, step = 0, completed = false) {
     const path = volumes.find(v => v.name === name).path;
     const deferred = volumes.find(v => v.path === path).detected_target === 'unknown' && !override && action !== 'inspect';
     const report = deferred ? null : await inspectCard(path, override);
     const task = action === 'backup' ? backupTask : action === 'setup' ? proposePlansForCard(report).find(p => p.steps.length) : null;
     const done = completed ? await runBackupCard(path, '/mock', 'full') : null;
-    return render(App, { props: {card: {path, report, volumes}, view, override, task, step, done} }).body
+    if (report?.is_uf2_bootloader) view = 'overview';
+    const inventory = report && ['browse', 'files', 'saves'].includes(view) && report.detected_target !== 'unknown' ? await browseCard(path) : null;
+    return render(App, { props: {card: {path, report, volumes, inventory}, view, override, task, step, done} }).body
       .replace(/<!--.*?-->/gs,'').replace(/<aside.*?<\/aside>/gs,'').replace(/<dialog.*?<\/dialog>/gs,'');
   }
   const external = volumes.find(v => v.name === 'EXTERNAL');
@@ -82,7 +87,7 @@ try {
   assert.equal(device('unknown').role, 'Volume');
   assert.equal(device('unrecognized_type', 'sd').role, 'SD card');
   let actions;
-  const {body} = render(App, {props:{card:{path:null, report:null, volumes, capture: a => actions = a}, view:'summary', override:null}});
+  const {body} = render(App, {props:{card:{path:null, report:null, volumes, capture: a => actions = a}, view:'overview', override:null}});
   const sidebar = body.match(/<aside.*?<\/aside>/s)[0];
   assert.match(sidebar, /Other drives.*External drive.*EXTERNAL/s);
   assert.doesNotMatch(sidebar.match(/<nav.*?<\/nav>/s)[0], /EXTERNAL/);
@@ -114,10 +119,15 @@ try {
   assert.match(consoleView, /Nintendo 3DS/);
   assert.match(consoleView, /Console SD/);
   assert.doesNotMatch(consoleView, /flashcart|Startup menu/i);
-  assert.match(consoleView, /Software detected/);
-  assert.match(consoleView, /Manage profiles/);
+  assert.match(consoleView, /Library.*Saves.*Profiles.*Software.*Files &amp; settings/s);
+  assert.match(consoleView, /Mario Kart DS/);
+  assert.equal((consoleView.match(/type="search"/g) ?? []).length, 1);
+  assert.equal((consoleView.match(/<select/g) ?? []).length, 1);
+  assert.doesNotMatch(consoleView, />Summary<|Game saves|GodMode9.firm|Configuration files/);
+  assert.match(await screen('N3DS', 'saves'), /Game saves.*MarioKartDS.sav/s);
+  assert.match(await screen('N3DS', 'files'), /Configuration files.*Luma3DS Configuration.*GodMode9.firm/s);
   assert.doesNotMatch(consoleView, /Lumen Switcher/);
-  assert.match(await screen('PICO'), /Lumen Switcher/);
+  assert.match(await screen('PICO'), /Startup/);
   for (const name of ['UNTITLED', 'ARCHIVE']) {
     const shelf = await screen(name);
     assert.match(shelf, /What would you like to do/);
@@ -126,7 +136,7 @@ try {
     assert.match(shelf, /DS flashcart or linker/);
     assert.match(shelf, /<details(?![^>]*open)[^>]*>.*Advanced.*Identify card.*<\/details>/s);
     assert.doesNotMatch(shelf, />Summary<|Library|Card tools|Back up card|empty card/i);
-    const inspected = await screen(name, 'summary', null, 'inspect');
+    const inspected = await screen(name, 'overview', null, 'inspect');
     assert.match(inspected, /No supported setup found after inspection/);
     assert.doesNotMatch(inspected, /Card tools|Library/);
   }
@@ -143,17 +153,33 @@ try {
   assert.match(guide, /UNTITLED · DS flashcart/);
   assert.match(guide, /Back Up Your SD Card/);
   assert.match(await screen('UNTITLED','overview','dspico_sd','setup',1,true), /Reviewed File Plan/);
-  const backup = await screen('N3DS','summary',null,'backup');
+  const backup = await screen('N3DS','overview',null,'backup');
   assert.match(backup, /Save a copy on your Mac/);
   assert.doesNotMatch(backup, /already backed up/);
-  assert.match(await screen('N3DS','summary',null,'backup',0,true), /Backup Complete/);
+  assert.match(await screen('N3DS','overview',null,'backup',0,true), /Backup Complete/);
   const air = await screen('PICO', 'push3ds');
   assert.match(air, /Air Sync/);
   assert.match(air, /Single file/);
   assert.match(air, /Backdrop effect/);
   assert.match(air, /Open Receive Sheet/);
   assert.doesNotMatch(air, /SD card|Library artwork|3DS Address|pairing code|UDP|HMAC|Push v2/i);
-  assert.match(await screen('N3DS', 'browse'), /Library artwork.*Sync library covers.*Create a custom cover/s);
+  assert.match(consoleView, /Manage covers/);
+  assert.doesNotMatch(consoleView, /Sync library covers|Create a custom cover/);
+  assert.match(render(LibraryArtwork, {props:{cardPath:path('N3DS')}}).body, /Sync library covers.*Create a custom cover/s);
+  const titles = libraryItems({ ...await browseCard(path('N3DS')),
+    installed_paths: { '00112200': 'title/00112200', '00113300': 'title/00113300' },
+    media: { 'title/00112200': { code: 'CTR-P-TEST', name: '', cover: 'data:image/png;base64,abc' } }
+  });
+  assert.equal(titles[0].caption, 'Product code');
+  assert.equal(titles[0].name, 'CTR-P-TEST');
+  const named = libraryItems({ games: [], homebrew: [], installed_paths: { '00112200': 'title/00112200' },
+    media: { 'title/00112200': { code: 'CTR-P-TEST' } } }, { '0004000000112200': 'A local name' });
+  assert.equal(named[0].name, 'A local name');
+  assert.match(named[0].search, /ctr-p-test/);
+  assert.equal(titles.filter(t => inGroup(t, 'installed')).length, 2);
+  assert.equal(titles.filter(t => inGroup(t, 'missing')).length, titles.length - 1);
+  assert.equal(titles.find(t => t.name === 'Mario Kart DS').save, 'Games/MarioKartDS.sav');
+  assert.equal(titles.some(t => t.name === 'GodMode9.firm'), false);
   assert.equal(receiverAddress(' 192.168.1.13 '), '192.168.1.13:5000');
   assert.equal(receiverAddress('console.local:5123'), 'console.local:5123');
   for (const bad of ['', ':5000', '192.168.500.1', 'host:0', 'host:90000', 'http://example.test', 'host/path']) {

@@ -79,7 +79,6 @@
   const plans = $derived(proposePlansForCard(report, softwareStatus));
   const manualAlternatives = $derived(manualAlternativesForTarget(report.target));
   const safetyNotice = $derived(safetyNoticeForTarget(report.target));
-  const currentHardware = $derived(hardwareOptionForTarget(report.target));
   const pendingOption = $derived(
     pendingConfirmTarget ? hardwareOptionForTarget(pendingConfirmTarget) : null,
   );
@@ -189,7 +188,8 @@
 
   // A bootloader is a different physical connection, never a manual SD profile.
   const availableHardware = $derived(HARDWARE_SETUP_OPTIONS.filter(option =>
-    (option.target === 'dspico_uf2') === report.is_uf2_bootloader,
+    (option.target === 'dspico_uf2') === report.is_uf2_bootloader &&
+    (report.detected_target === 'unknown' || (option.target === 'nintendo_3ds') === (report.detected_target === 'nintendo_3ds')),
   ));
   const categoryCounts = $derived.by(() => {
     const counts: Record<'all' | HardwareCategory, number> = {
@@ -230,24 +230,6 @@
       return haystack.includes(q);
     });
   });
-
-  const cfwLabels: Record<CardReport['cfw'], string> = {
-    luma3ds: 'Luma3DS',
-    rei_nand: 'ReiNand (2016)',
-    menu_hax_only: 'MenuHax (2016)',
-    arm9_loader_hax: 'arm9loaderhax',
-    stock: 'Stock / Unmodded',
-    unknown: 'Unrecognized Card',
-  };
-
-  function diagnosisHeading(r: CardReport): string {
-    if (r.target === 'nintendo_3ds') {
-      if (!r.is_3ds_card) return 'Nintendo 3DS (Fresh SD)';
-      return `${cfwLabels[r.cfw]}${r.luma_version ? ` v${r.luma_version}` : ''}`;
-    }
-    if (r.target === 'unknown') return 'Card Not Auto-Detected';
-    return hardwareOptionForTarget(r.target)?.title ?? 'Flashcart';
-  }
 
   function openDirectory() {
     pendingConfirmTarget = null;
@@ -391,7 +373,7 @@
             </Button>
           {/if}
           <div>
-            <h2 style="margin: 0;">Choose Your Flashcart or Console</h2>
+            <h2 style="margin: 0;">Choose a hardware model</h2>
             <p class="muted section-sub">
               {#if report.target === 'unknown'}
                 This card wasn't auto-detected. Pick your hardware to inspect its visual check and safe options.
@@ -411,7 +393,7 @@
               closeDirectory();
             }}
           >
-            Reset Auto-Detect
+            Use detected model-Detect
           </Button>
         {/if}
       </div>
@@ -501,26 +483,15 @@
       {/if}
     </section>
 
-  <!-- SCREEN 3: Focused Card Diagnosis & Available Options -->
+  <!-- SCREEN 3: Focused Card Diagnosis & Setup options -->
   {:else}
     <div class="overview-stack view-enter">
       <!-- Section 1: Compact Card Identity + Health Summary -->
       <section class="card summary-card">
         <div class="summary-top">
           <div class="summary-identity">
-            {#if currentHardware}
-              <button
-                type="button"
-                class="diag-thumb-btn"
-                title="Click to switch flashcart or console"
-                onclick={openDirectory}
-              >
-                <img src={currentHardware.previewImage} alt={currentHardware.title} />
-              </button>
-            {/if}
             <div>
-              <div class="eyebrow">Card Diagnosis</div>
-              <h2>{diagnosisHeading(report)}</h2>
+              <h2>{report.is_uf2_bootloader ? 'Review firmware' : 'Software on this card'}</h2>
               <div class="pill-row" style="margin-top: 6px;">
                 {#if report.target === 'dspico_uf2'}
                   <Badge tone="accent">RP2040 USB</Badge>
@@ -542,8 +513,10 @@
                     <Badge tone="accent">Aura · Up to Date</Badge>
                   {:else if softwareStatus?.aura_state === 'update_available'}
                     <Badge tone="warn">Aura · Update Ready</Badge>
-                  {:else if report.has_aura_3dsx || report.has_aura_cia_installed || report.has_aura_cia_staged}
-                    <Badge tone="accent">Aura Installed</Badge>
+                  {:else if report.has_aura_3dsx || report.has_aura_cia_installed}
+                    <Badge tone="accent">Aura installed</Badge>
+                  {:else if report.has_aura_cia_staged}
+                    <Badge>Aura installer on card</Badge>
                   {/if}
                   {#if report.has_emunand_split}
                     <Badge tone={report.likely_emunand_migrated ? 'neutral' : 'info'}>
@@ -563,7 +536,7 @@
                     <Badge tone="accent">{kernel}</Badge>
                   {/each}
                 {:else}
-                  <Badge tone="warn">No Kernel Yet</Badge>
+                  <Badge tone="warn">No startup menu found</Badge>
                 {/if}
               </div>
             </div>
@@ -572,17 +545,18 @@
           <div class="summary-actions">
             {#if targetOverride !== null}
               <Button variant="ghost" size="xs" disabled={scanning} onclick={() => onChangeTarget(null)}>
-                Reset Auto
+                Use detected model
               </Button>
             {/if}
+            {#if availableHardware.length > 1 && report.detected_target !== 'unknown'}
             <Button variant="secondary" size="sm" disabled={scanning} onclick={openDirectory}>
               <Icon name="swap" size={14} />
-              Change Hardware
+              Change flashcart model
             </Button>
+            {/if}
           </div>
         </div>
 
-        <p class="summary-text">{report.summary}</p>
 
         {#if safetyNotice || flaggedIssues.length > 0}
           <div class="health-alerts">
@@ -607,10 +581,12 @@
         {/if}
 
         <details class="disclosure health-disclosure">
-          <summary>Card Health &amp; Diagnostics ({issues.length} checks)</summary>
+          <summary>Card details and diagnostics</summary>
+          <p class="summary-text">{report.summary}</p>
+          <p class="mono">{report.card_path}</p>
           <div class="details-body">
             <ul class="issue-list">
-              {#each issues as issue}
+              {#each issues.filter(i => i.severity === 'info') as issue}
                 <li class="issue-item">
                   <Badge tone={issue.severity === 'danger' ? 'danger' : issue.severity === 'warn' ? 'warn' : 'info'}>
                     {issue.severity === 'danger' ? 'Caution' : issue.severity === 'warn' ? 'Note' : 'Info'}
@@ -765,7 +741,7 @@
           <div class="section-head">
             <div>
               <h3 class="section-title" style="margin: 0;">
-                {plans.length === 1 ? 'Available Option' : `Available Options (${plans.length})`}
+                {plans.length === 1 ? 'Setup option' : `Setup options (${plans.length})`}
               </h3>
               <p class="muted section-sub">
                 {#if report.detected_kernels.length > 0 && plans.length >= 2}
@@ -1163,30 +1139,6 @@
     align-items: center;
     gap: 6px;
     flex-shrink: 0;
-  }
-
-  .diag-thumb-btn {
-    width: 108px;
-    height: 52px;
-    padding: 4px;
-    border-radius: 10px;
-    border: 1px solid var(--border);
-    background: var(--bg-subtle);
-    cursor: pointer;
-    flex-shrink: 0;
-    transition: border-color 120ms ease, transform 120ms ease;
-  }
-
-  .diag-thumb-btn:hover {
-    border-color: var(--accent-soft-border);
-    transform: translateY(-1px);
-  }
-
-  .diag-thumb-btn img {
-    display: block;
-    width: 100%;
-    height: 100%;
-    object-fit: contain;
   }
 
   .summary-text {

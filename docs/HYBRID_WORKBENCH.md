@@ -8,16 +8,24 @@ Run `npm ci` in `ui` if dependencies are missing, then `npm run preview:offline`
 
 | Select | What to check |
 | --- | --- |
-| N3DS | Inspect the summary, library, profiles, software and warnings. Try Back up card as a separate task. |
+| N3DS | Inspect Library, Saves, Profiles, Software and Files & settings. Expand warnings in the header. Try Back up card as a separate task. |
 | PICO | Switch to a flashcart. Check the startup menu and Lumen Switcher. |
 | UNTITLED | Choose Do nothing or Set up a new card. Match a flashcart or linker, confirm the model and follow the guide. |
 | ARCHIVE | Check the same choices with files present. Expand Advanced for Identify card or console SD setup. |
 | EXTERNAL | Expand Other drives. A fixed drive has no card actions. |
 | RPI-RP2 | See USB firmware without SD library, player or backup actions. |
 | Air Sync | Choose a single file or a backdrop effect pack. Find a 3DS, enter a six-digit demo code and review the transfer. |
-| Library → Library artwork | Sync covers or prepare a custom cover for the selected card. |
+| Library → Manage covers | Sync covers or prepare a custom cover for the selected card. |
 
 The browser simulates operations and does not persist card changes. The native app uses the existing device APIs and can write to real cards after confirmation.
+
+## Selected card
+
+Recognized SD cards open in Library. Only a verified flashcart gets Startup. Unrecognized volumes stay on the choice screen, including after an unsuccessful manual inspection. USB bootloaders only offer firmware.
+
+The native scan matches installed title folders against the Aura v3 index. It reads local covers, SMDH icons, DS banners and adjacent saves. Index entries alone cannot create a title or direct Lens to a new file. When the card lacks a readable name, the grid identifies a product code or title ID. For code-only titles, open Title details and save a display name on this Mac. Clear the name and select Remove name to return to the card label. Search includes those names, native names, codes, publishers, formats and paths. Missing artwork uses the same filter as title types.
+
+Library previews have a 12 MiB budget. Files & settings shows previews for up to 12 recent Rosalina screenshots and lists all pairs. Cover downloads and custom art writes start only in Manage covers. Selecting a game opens details without running it.
 
 ## Air Sync
 
@@ -41,7 +49,7 @@ The drive list and inspection share target detection and serialization. Initial 
 
 ## Checks
 
-From `ui`, run `npm run check` and `npm test`. The latter renders Svelte views against in-memory fixtures. From the repository root, run `cargo test --locked -p aura-lens-core` with the sibling `aura-core` checkout available. Run the volume tests with `cargo test --locked -p aura-lens-ops --features tokio/rt-multi-thread --lib volumes::`. Build the UI before compiling the native app.
+From `ui`, run `npm run check` and `npm test`. The latter renders Svelte views against in-memory fixtures. From the repository root, run `cargo test --locked -p aura-lens-core` with the sibling `aura-core` checkout available. Run the volume tests with `cargo test --locked -p aura-lens-ops --features tokio/rt-multi-thread --lib volumes::`. Run the preview and cover tests with `cargo test --locked -p aura-lens-ops --features tokio/rt-multi-thread --lib -- library:: artwork::tests::discovers memories::`. Build the UI before compiling the native app.
 
 See [Card shortcuts](CARD_SHORTCUTS.md) for the planned combined device inventory.
 

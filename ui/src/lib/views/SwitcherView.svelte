@@ -379,11 +379,9 @@
     <section class="card hero-card">
       <div class="hero-top">
         <div>
-          <div class="eyebrow">Multi-Shell / Multi-Loader Bootloader</div>
-          <h2>Lumen Switcher &amp; Version Selector</h2>
+          <h2>Startup menu</h2>
           <p class="muted" style="margin: 4px 0 0; font-size: 13px;">
-            Boot directly into your default shell, hold a button on startup to jump into a test build,
-            or open Lumen from inside <strong>Aura Lite</strong> with
+            Use Lumen Switcher to choose a default menu and assign button shortcuts to other menus. Open Lumen in <strong>Aura Lite</strong> with
             <span class="mono">L + R + SELECT</span>.
           </p>
         </div>

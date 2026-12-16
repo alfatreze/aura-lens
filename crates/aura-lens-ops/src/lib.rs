@@ -5,6 +5,7 @@ pub mod artwork;
 pub mod executor;
 pub mod github;
 pub mod health;
+pub mod library;
 pub mod loaders;
 pub mod memories;
 pub mod playcard;

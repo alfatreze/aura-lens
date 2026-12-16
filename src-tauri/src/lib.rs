@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use aura_lens_core::{
-    BootHotkey, CardInventory, CardReport, CatalogShellSpec, ConsoleCheckInput, ConsoleModel,
+    BootHotkey, CardReport, CatalogShellSpec, ConsoleCheckInput, ConsoleModel,
     DeviceTarget, MigrationPhaseId, MigrationPlan, PackBundle, PicoLoaderInventory,
     ProfilesInventory, Region, ResolvedArtifact, SaveBackupInventory, SaveRestorePreview,
     ShellFamily, SwitcherConfig, SwitcherStatus, UserProfile, browse_card as core_browse_card,
@@ -449,10 +449,13 @@ async fn eject_volume(
 }
 
 #[tauri::command]
-async fn browse_card(card_path: String) -> Result<CardInventory, String> {
+async fn browse_card(card_path: String) -> Result<aura_lens_ops::library::LibraryInventory, String> {
     let path_for_err = card_path.clone();
     let task = tauri::async_runtime::spawn_blocking(move || {
-        core_browse_card(Path::new(&card_path)).map_err(|e| e.message)
+        let root = Path::new(&card_path);
+        core_browse_card(root)
+            .map(|base| aura_lens_ops::library::enrich(root, base))
+            .map_err(|e| e.message)
     });
     match tokio::time::timeout(Duration::from_secs(15), task).await {
         Ok(Ok(res)) => res,

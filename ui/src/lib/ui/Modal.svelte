@@ -5,12 +5,14 @@
 
   interface Props {
     open: boolean;
+    locked?: boolean;
     title: string;
     onclose: () => void;
     children: Snippet;
   }
 
-  let { open, title, onclose, children }: Props = $props();
+  let { open, locked = false, title, onclose, children }: Props = $props();
+  const titleId = $props.id();
   let dialogEl: HTMLDialogElement | undefined = $state();
 
   $effect(() => {
@@ -30,11 +32,11 @@
   }
 </script>
 
-<dialog bind:this={dialogEl} aria-labelledby="ds-modal-title" onclose={handleClose}>
+<dialog bind:this={dialogEl} aria-labelledby={titleId} oncancel={(event) => { if (locked) event.preventDefault(); }} onclose={handleClose}>
   <div class="modal-shell">
     <header class="modal-header">
-      <h1 id="ds-modal-title">{title}</h1>
-      <Button variant="ghost" size="xs" onclick={onclose}>
+      <h1 id={titleId}>{title}</h1>
+      <Button variant="ghost" size="xs" disabled={locked} onclick={onclose}>
         <Icon name="x" size={14} />
         Close
       </Button>

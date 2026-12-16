@@ -25,11 +25,12 @@
     type ScreenshotPullReport,
   } from '../types';
 
-  type CategoryFilter = 'all' | 'configs' | 'games' | 'homebrew' | 'extras';
-
-  const ALL_PREVIEW_LIMIT = 6;
+  import LibraryArtwork from './LibraryArtwork.svelte';
+  import { groups, inGroup, libraryItems, type Filter, type LibraryItem } from '../library';
 
   interface Props {
+    section: 'browse' | 'saves' | 'files';
+    artworkBusy?: boolean;
     cardPath: string;
     inventory: CardInventory | null;
     loading: boolean;
@@ -41,6 +42,7 @@
   }
 
   let {
+    section, artworkBusy = $bindable(false),
     cardPath,
     inventory,
     loading,
@@ -52,8 +54,7 @@
   }: Props = $props();
 
   let searchQuery = $state('');
-  let category = $state<CategoryFilter>('all');
-  let formatFilter = $state<string>('all');
+  let category = $state<Filter>('all');
 
   let editorOpen = $state(false);
   let activeConfig = $state<ConfigFileEntry | null>(null);
@@ -75,26 +76,23 @@
   let pullBusy = $state(false);
   let pullError = $state<string | null>(null);
 
+  let supplementalError = $state('');
+  let supplementalLoading = $state(false);
   $effect(() => {
     const path = cardPath;
-    exportReport = null;
-    previewError = null;
-    pullReport = null;
-    pullError = null;
-    listSaveBackups(path)
-      .then((res) => {
-        saveInventory = res;
-      })
-      .catch(() => {
-        saveInventory = null;
-      });
-    listRosalinaScreenshots(path)
-      .then((res) => {
-        galleryReport = res;
-      })
-      .catch(() => {
-        galleryReport = null;
-      });
+    const active = section;
+    if (!inventory || active === 'browse') return;
+    let cancelled = false;
+    supplementalLoading = true;
+    supplementalError = '';
+    saveInventory = null;
+    galleryReport = null;
+    const pending = active === 'saves'
+      ? listSaveBackups(path).then(data => { if (!cancelled) saveInventory = data; })
+      : listRosalinaScreenshots(path).then(data => { if (!cancelled) galleryReport = data; });
+    pending.catch(e => { if (!cancelled) supplementalError = String(e); })
+      .finally(() => { if (!cancelled) supplementalLoading = false; });
+    return () => { cancelled = true; };
   });
 
   async function handlePullScreenshots() {
@@ -229,439 +227,150 @@
     }
   }
 
-  const normalizedQuery = $derived(searchQuery.trim().toLowerCase());
-  const capAllView = $derived(category === 'all' && !normalizedQuery && formatFilter === 'all');
-
-  const availableFormats = $derived.by(() => {
-    if (!inventory) return [];
-    const set = new Set<string>();
-    for (const g of inventory.games) set.add(g.format);
-    return Array.from(set).sort();
-  });
-
-  const filteredConfigs = $derived.by(() => {
-    if (!inventory) return [];
-    if (!normalizedQuery) return inventory.configs;
-    return inventory.configs.filter(
-      (c) =>
-        c.title.toLowerCase().includes(normalizedQuery) ||
-        c.rel_path.toLowerCase().includes(normalizedQuery) ||
-        c.summary.toLowerCase().includes(normalizedQuery),
-    );
-  });
-
-  const filteredGames = $derived.by(() => {
-    if (!inventory) return [];
-    return inventory.games.filter((g) => {
-      if (formatFilter !== 'all' && g.format !== formatFilter) return false;
-      if (!normalizedQuery) return true;
-      return (
-        g.name.toLowerCase().includes(normalizedQuery) ||
-        g.filename.toLowerCase().includes(normalizedQuery) ||
-        g.platform.toLowerCase().includes(normalizedQuery) ||
-        g.rel_path.toLowerCase().includes(normalizedQuery) ||
-        (g.internal_title?.toLowerCase().includes(normalizedQuery) ?? false)
-      );
-    });
-  });
-
-  const filteredHomebrew = $derived.by(() => {
-    if (!inventory) return [];
-    if (!normalizedQuery) return inventory.homebrew;
-    return inventory.homebrew.filter(
-      (h) =>
-        h.name.toLowerCase().includes(normalizedQuery) ||
-        h.rel_path.toLowerCase().includes(normalizedQuery) ||
-        h.note.toLowerCase().includes(normalizedQuery),
-    );
-  });
-
-  const filteredExtras = $derived.by(() => {
-    if (!inventory) return [];
-    if (!normalizedQuery) return inventory.extras;
-    return inventory.extras.filter(
-      (x) =>
-        x.name.toLowerCase().includes(normalizedQuery) ||
-        x.rel_path.toLowerCase().includes(normalizedQuery) ||
-        x.detail.toLowerCase().includes(normalizedQuery),
-    );
-  });
-
-  const visibleConfigs = $derived(
-    capAllView ? filteredConfigs.slice(0, ALL_PREVIEW_LIMIT) : filteredConfigs,
-  );
-  const visibleGames = $derived(
-    capAllView ? filteredGames.slice(0, ALL_PREVIEW_LIMIT) : filteredGames,
-  );
-  const visibleHomebrew = $derived(
-    capAllView ? filteredHomebrew.slice(0, ALL_PREVIEW_LIMIT) : filteredHomebrew,
-  );
-  const visibleExtras = $derived(
-    capAllView ? filteredExtras.slice(0, ALL_PREVIEW_LIMIT) : filteredExtras,
-  );
-
-  function homebrewBadgeTone(cat: string): 'accent' | 'warn' | 'neutral' {
-    if (cat === 'modern') return 'accent';
-    if (cat === 'legacy') return 'warn';
-    return 'neutral';
-  }
-
-  function extraKindLabel(kind: string): string {
-    switch (kind) {
-      case 'nand_backup':
-        return 'NAND Backup';
-      case 'save':
-        return 'Save';
-      case 'theme':
-        return 'Theme';
-      case 'cheat_db':
-        return 'Cheats';
-      case 'bios':
-        return 'BIOS';
-      case 'media':
-        return 'Media';
-      default:
-        return kind;
+  let selected = $state<LibraryItem | null>(null);
+  let artworkOpen = $state(false);
+  // Only user-supplied names are saved. No card paths or library scans are persisted.
+  const keyFor = (id: string) => 'aura-lens.title.' + id;
+  let revision = $state(0);
+  let draftName = $state('');
+  let nameError = $state('');
+  const items = $derived.by(() => {
+    revision;
+    const names: Record<string, string> = {};
+    if (typeof window !== 'undefined') {
+      try {
+        for (const low of Object.keys(inventory?.installed_paths ?? {})) {
+          const id = '00040000' + low.toUpperCase();
+          const name = window.localStorage.getItem(keyFor(id));
+          if (name) names[id] = name;
+        }
+      } catch { /* Continue with card metadata when local storage is unavailable. */ }
     }
+    return libraryItems(inventory, names);
+  });
+
+  function showTitle(item: LibraryItem) {
+    selected = item;
+    draftName = item.alias;
+    nameError = '';
   }
+
+  function saveName() {
+    if (!selected?.unnamed) return;
+    try {
+      const key = keyFor(selected.id);
+      if (draftName.trim()) window.localStorage.setItem(key, draftName.trim());
+      else window.localStorage.removeItem(key);
+      revision++;
+      selected = null;
+    } catch { nameError = 'Lens could not save this name on your Mac.'; }
+  }
+  const options = $derived((Object.keys(groups) as Filter[]).map(id => ({
+    id, count: items.filter(item => inGroup(item, id)).length,
+  })).filter(opt => opt.id === 'all' || opt.count || category === opt.id));
+  const query = $derived(searchQuery.trim().toLowerCase());
+  const visible = $derived(items.filter(item => inGroup(item, category) && item.search.includes(query)));
+  const saves = $derived(items.filter(item => item.save));
+  const extraSaves = $derived((inventory?.extras ?? []).filter(e => e.kind === 'save' &&
+    !saveInventory?.groups.some(group => group.snapshots.some(snap =>
+      snap.rel_path === e.rel_path || snap.rel_path.startsWith(e.rel_path + '/') || e.rel_path.startsWith(snap.rel_path + '/')))));
+  const files = $derived([
+    ...(inventory?.homebrew ?? []).filter(a => ['gm9_script', 'firm_payload'].includes(a.kind)).map(a => ({...a, detail:a.note})),
+    ...(inventory?.extras ?? []).filter(e => e.kind !== 'save'),
+  ]);
 </script>
 
-<div class="browse-wrap view-enter">
-  {#if loading && !inventory}
-    <div class="activity-banner">
-      <Spinner size={16} />
-      <span>Scanning games, homebrew, saves, and editable configs…</span>
-    </div>
-  {:else if error}
-    <div class="notice danger" style="display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;">
-      <div class="notice-row">
-        <span class="notice-icon"><Icon name="warning" size={15} /></span>
-        <span>{error}</span>
-      </div>
-      <Button variant="secondary" size="xs" loading={loading} onclick={onRefresh}>
-        {#if !loading}
-          <Icon name="refresh" size={13} />
-        {/if}
-        Retry Browse
-      </Button>
-    </div>
+{#snippet thumb(item: LibraryItem)}
+  <span class="thumb" class:covered={!!item.cover}>
+    {#if item.cover}
+      <img class="cover" src={item.cover} alt="" loading="lazy" />
+      {#if item.icon}<img class="inset" src={item.icon} alt="" />{/if}
+    {:else if item.icon}
+      <img class="native" src={item.icon} alt="" loading="lazy" />
+    {:else}
+      <Icon name={item.kind === 'package' ? 'package' : item.kind === 'app' ? 'layers' : 'gamepad'} size={32}/>
+      <span>{item.platform}</span>
+    {/if}
+  </span>
+{/snippet}
+
+{#snippet reveal(rel:string)}
+  <Button variant="ghost" size="xs" onclick={() => onReveal(joinCardPath(rel))}><Icon name="folder" size={15}/> Show in Finder</Button>
+{/snippet}
+
+<div class="collection view-enter">
+  {#if error}
+    <div role="alert" class="notice danger">{error} <Button onclick={onRefresh}>Try again</Button></div>
+  {:else if loading && !inventory}
+    <div class="activity-banner" role="status"><Spinner size={16}/> Reading titles and artwork from the card…</div>
   {:else if inventory}
-    {#if inventory.truncated}
-      <div class="notice warn notice-row">
-        <span class="notice-icon"><Icon name="info" size={15} /></span>
-        <span>Large SD card detected — showing the first 8,000 scanned entries for fast browsing.</span>
-      </div>
-    {/if}
-
-    <div class="stats-grid">
-      <button
-        type="button"
-        class={`card stat-card ${category === 'games' ? 'active' : ''}`}
-        onclick={() => (category = category === 'games' ? 'all' : 'games')}
-      >
-        <div class="stat-top">
-          <div class="eyebrow">Games &amp; ROMs</div>
-          <span class="stat-well accent"><Icon name="gamepad" size={15} /></span>
-        </div>
-        <div class="stat-num tnum">{inventory.games.length}</div>
-        <div class="muted stat-sub">
-          {inventory.installed_3ds_title_count > 0
-            ? `+ ${inventory.installed_3ds_title_count} installed 3DS titles`
-            : 'ROMs & .3ds/.cia files'}
-        </div>
-      </button>
-
-      <button
-        type="button"
-        class={`card stat-card ${category === 'homebrew' ? 'active' : ''}`}
-        onclick={() => (category = category === 'homebrew' ? 'all' : 'homebrew')}
-      >
-        <div class="stat-top">
-          <div class="eyebrow">Homebrew</div>
-          <span class="stat-well info"><Icon name="sparkles" size={15} /></span>
-        </div>
-        <div class="stat-num tnum">{inventory.homebrew.length}</div>
-        <div class="muted stat-sub">Apps, CIAs &amp; payloads</div>
-      </button>
-
-      <button
-        type="button"
-        class={`card stat-card ${category === 'configs' ? 'active' : ''}`}
-        onclick={() => (category = category === 'configs' ? 'all' : 'configs')}
-      >
-        <div class="stat-top">
-          <div class="eyebrow">Configs</div>
-          <span class="stat-well warn"><Icon name="sliders" size={15} /></span>
-        </div>
-        <div class="stat-num tnum">{inventory.configs.length}</div>
-        <div class="muted stat-sub">Editable on card</div>
-      </button>
-
-      <button
-        type="button"
-        class={`card stat-card ${category === 'extras' ? 'active' : ''}`}
-        onclick={() => (category = category === 'extras' ? 'all' : 'extras')}
-      >
-        <div class="stat-top">
-          <div class="eyebrow">Saves &amp; Extras</div>
-          <span class="stat-well neutral"><Icon name="save" size={15} /></span>
-        </div>
-        <div class="stat-num tnum">{inventory.extras.length}</div>
-        <div class="muted stat-sub">Backups, themes, saves</div>
-      </button>
-    </div>
-
-    <section class="card filter-card">
-      <div class="filter-top">
-        <div class="search-field search-grow">
-          <span class="search-field-icon"><Icon name="search" size={14} /></span>
-          <input
-            type="search"
-            aria-label="Filter card contents"
-            placeholder="Search games, homebrew, configs, saves…"
-            bind:value={searchQuery}
-          />
-          {#if searchQuery}
-            <button
-              type="button"
-              class="search-clear-btn"
-              aria-label="Clear filter"
-              onclick={() => (searchQuery = '')}
-            >
-              <Icon name="x" size={13} />
-            </button>
-          {/if}
-        </div>
-        <div class="pill-row" role="tablist" aria-label="Category filter">
-          {#each [
-            ['all', 'All'],
-            ['configs', 'Configs'],
-            ['games', 'Games'],
-            ['homebrew', 'Homebrew'],
-            ['extras', 'Saves & Extras'],
-          ] as [id, label]}
-            <button
-              type="button"
-              role="tab"
-              aria-selected={category === id}
-              class={`filter-pill ${category === id ? 'active' : ''}`}
-              onclick={() => (category = id as CategoryFilter)}
-            >
-              {label}
-            </button>
+    {#if inventory.truncated}<p class="notice warn">Scan limit reached. Some files may be missing from this view.</p>{/if}
+    {#if section === 'browse'}
+      {#if inventory.previews_limited}<p class="notice info">Preview limit reached. Some titles appear without artwork.</p>{/if}
+      <div class="library-tools">
+        <label class="find"><Icon name="search" size={17}/>
+          <input type="search" aria-label="Search library" bind:value={searchQuery} placeholder="Search titles, codes or publishers" />
+        </label>
+        <select aria-label="Filter library" bind:value={category}>
+          {#each options as option}
+            <option value={option.id}>{groups[option.id]} ({option.count})</option>
           {/each}
-        </div>
+        </select>
+        <button class="art-action" onclick={() => artworkOpen = true}><Icon name="layers"/> Manage covers</button>
       </div>
-
-      {#if (category === 'all' || category === 'games') && availableFormats.length > 1}
-        <div class="format-row">
-          <span class="muted" style="font-size: 12px;">Format:</span>
-          <button
-            type="button"
-            class={`filter-pill small tnum ${formatFilter === 'all' ? 'active' : ''}`}
-            onclick={() => (formatFilter = 'all')}
-          >
-            All ({inventory.games.length})
-          </button>
-          {#each availableFormats as fmt}
-            <button
-              type="button"
-              class={`filter-pill small ${formatFilter === fmt ? 'active' : ''}`}
-              onclick={() => (formatFilter = fmt)}
-            >
-              {fmt}
-            </button>
+      {#if loading}<p role="status">Updating library…</p>{/if}
+      {#if !items.length}
+        <section class="blank"><Icon name="gamepad" size={38}/><h2>No titles found</h2>
+          <p>Games, installed titles and homebrew will appear here. Check the folder or explore Software to set up this card.</p>
+          {@render reveal('')}
+        </section>
+      {:else if !visible.length}
+        <section class="blank"><h2>No matching titles</h2>
+          <Button onclick={() => { searchQuery = ''; category = 'all'; }}>Show all titles</Button>
+        </section>
+      {:else}
+        {#if query}<p role="status" class="muted">{visible.length} {visible.length === 1 ? 'match' : 'matches'}</p>{/if}
+        <ul class="shelf" aria-label="Library titles">
+          {#each visible as item (item.path)}
+            <li>
+              <button class="book" onclick={() => showTitle(item)} aria-haspopup="dialog" title={item.name + ' · ' + item.label}>
+                {@render thumb(item)}
+                <strong class:code={item.caption === 'Product code' || item.caption === 'Title ID'}>{item.name}</strong>
+                <small>{item.caption}</small>
+              </button>
+            </li>
           {/each}
-        </div>
+        </ul>
       {/if}
-    </section>
-
-    {#if category === 'all' || category === 'configs'}
-      <section class="card">
-        <div class="section-head">
-          <h3 class="tnum">Editable Configs ({filteredConfigs.length})</h3>
-          <span class="muted" style="font-size: 12px;">Atomic save with SHA-256 verification &amp; backup</span>
-        </div>
-        {#if filteredConfigs.length === 0}
-          <p class="muted" style="margin: 0;">No editable configuration files found matching this filter.</p>
-        {:else}
-          <ul class="item-list">
-            {#each visibleConfigs as cfg}
-              <li class="item-row">
-                <span class="row-icon warn"><Icon name="sliders" size={15} /></span>
-                <div class="item-main">
-                  <div class="item-title-row">
-                    <strong>{cfg.title}</strong>
-                    <Badge tone="info">{cfg.kind.replace('_', ' ')}</Badge>
-                    {#if cfg.settings.length > 0}
-                      <Badge tone="accent">{cfg.settings.length} toggles</Badge>
-                    {/if}
-                  </div>
-                  <div class="mono muted item-path tnum">{cfg.rel_path} · {formatBytes(cfg.size_bytes)}</div>
-                  <div class="muted item-desc">{cfg.summary}</div>
-                </div>
-                <div class="row-gap">
-                  <Button variant="primary" size="xs" onclick={() => openConfigEditor(cfg)}>
-                    <Icon name="wrench" size={12} />
-                    Configure
-                  </Button>
-                  <Button variant="ghost" size="xs" onclick={() => onReveal(joinCardPath(cfg.rel_path))}>
-                    <Icon name="external-link" size={12} />
-                    Reveal
-                  </Button>
-                </div>
-              </li>
-            {/each}
-          </ul>
-          {#if capAllView && filteredConfigs.length > ALL_PREVIEW_LIMIT}
-            <div class="section-more">
-              <Button variant="ghost" size="xs" onclick={() => (category = 'configs')}>
-                View all {filteredConfigs.length} Configs
-                <Icon name="arrow-right" size={13} />
-              </Button>
-            </div>
-          {/if}
-        {/if}
+    {:else if section === 'saves'}
+      <section>
+        <h2>Game saves</h2>
+        <p class="intro">Save files found beside games or elsewhere on the card. Encrypted HOME Menu saves stay on the console.</p>
+        <ul class="item-list">
+          {#each saves as item}
+            <li class="item-row">
+              {#if item.image}<img class="mini" src={item.icon || item.image} alt="" />{:else}<Icon name="save" />{/if}
+              <div class="item-main"><strong>{item.name}</strong><div class="item-path mono">{item.save}</div></div>
+              {@render reveal(item.save!)}
+            </li>
+          {/each}
+          {#each extraSaves as save}
+            <li class="item-row"><Icon name="save"/><div class="item-main"><strong>{save.name}</strong>
+              <div class="item-path">{save.detail} · {formatBytes(save.size_bytes)}</div><div class="item-path mono">{save.rel_path}</div></div>
+              {@render reveal(save.rel_path)}
+            </li>
+          {/each}
+        </ul>
+        {#if !saves.length && !extraSaves.length}<p class="quiet">No separate save files found.</p>{/if}
       </section>
-    {/if}
-
-    {#if category === 'all' || category === 'games'}
-      <section class="card">
-        <div class="section-head">
-          <h3 class="tnum">Games &amp; ROMs ({filteredGames.length})</h3>
-          {#if inventory.installed_3ds_title_count > 0}
-            <Badge>{inventory.installed_3ds_title_count} installed 3DS titles in Nintendo 3DS/</Badge>
-          {/if}
-        </div>
-        {#if filteredGames.length === 0}
-          <p class="muted" style="margin: 0;">No standalone ROM files (.nds, .3ds, .cia, .gba, etc.) matched.</p>
-        {:else}
-          <ul class="item-list">
-            {#each visibleGames as game}
-              <li class="item-row">
-                <span class="row-icon accent"><Icon name="gamepad" size={15} /></span>
-                <div class="item-main">
-                  <div class="item-title-row">
-                    <strong>{game.internal_title ?? game.name}</strong>
-                    <Badge tone="info">{game.platform}</Badge>
-                    <Badge>{game.format}</Badge>
-                    {#if game.has_save}
-                      <Badge tone="accent">Has Save</Badge>
-                    {/if}
-                  </div>
-                  <div class="mono muted item-path tnum">
-                    {game.rel_path} · {formatBytes(game.size_bytes)}
-                    {#if game.save_rel_path}
-                      · Save: {game.save_rel_path}
-                    {/if}
-                  </div>
-                </div>
-                <Button variant="ghost" size="xs" onclick={() => onReveal(joinCardPath(game.rel_path))}>
-                  <Icon name="external-link" size={12} />
-                  Reveal
-                </Button>
-              </li>
-            {/each}
-          </ul>
-          {#if capAllView && filteredGames.length > ALL_PREVIEW_LIMIT}
-            <div class="section-more">
-              <Button variant="ghost" size="xs" onclick={() => (category = 'games')}>
-                View all {filteredGames.length} Games &amp; ROMs
-                <Icon name="arrow-right" size={13} />
-              </Button>
-            </div>
-          {/if}
-        {/if}
-      </section>
-    {/if}
-
-    {#if category === 'all' || category === 'homebrew'}
-      <section class="card">
-        <div class="section-head">
-          <h3 class="tnum">Homebrew &amp; Payloads ({filteredHomebrew.length})</h3>
-        </div>
-        {#if filteredHomebrew.length === 0}
-          <p class="muted" style="margin: 0;">No homebrew apps or payloads matched.</p>
-        {:else}
-          <ul class="item-list">
-            {#each visibleHomebrew as item}
-              <li class="item-row">
-                <span class="row-icon info"><Icon name="sparkles" size={15} /></span>
-                <div class="item-main">
-                  <div class="item-title-row">
-                    <strong>{item.name}</strong>
-                    <Badge tone={homebrewBadgeTone(item.category)}>{item.kind.replace('_', ' ')}</Badge>
-                  </div>
-                  <div class="mono muted item-path tnum">
-                    {item.rel_path}
-                    {#if item.size_bytes > 0}
-                      · {formatBytes(item.size_bytes)}
-                    {/if}
-                  </div>
-                  <div class="muted item-desc">{item.note}</div>
-                </div>
-                <Button variant="ghost" size="xs" onclick={() => onReveal(joinCardPath(item.rel_path))}>
-                  <Icon name="external-link" size={12} />
-                  Reveal
-                </Button>
-              </li>
-            {/each}
-          </ul>
-          {#if capAllView && filteredHomebrew.length > ALL_PREVIEW_LIMIT}
-            <div class="section-more">
-              <Button variant="ghost" size="xs" onclick={() => (category = 'homebrew')}>
-                View all {filteredHomebrew.length} Homebrew &amp; Payloads
-                <Icon name="arrow-right" size={13} />
-              </Button>
-            </div>
-          {/if}
-        {/if}
-      </section>
-    {/if}
-
-    {#if category === 'all' || category === 'extras'}
-      <section class="card">
-        <div class="section-head">
-          <h3 class="tnum">Saves, Backups &amp; Extras ({filteredExtras.length})</h3>
-        </div>
-        {#if filteredExtras.length === 0}
-          <p class="muted" style="margin: 0;">No extra saves, backups, themes, or media matched.</p>
-        {:else}
-          <ul class="item-list">
-            {#each visibleExtras as item}
-              <li class="item-row">
-                <span class="row-icon neutral"><Icon name="save" size={15} /></span>
-                <div class="item-main">
-                  <div class="item-title-row">
-                    <strong>{item.name}</strong>
-                    <Badge>{extraKindLabel(item.kind)}</Badge>
-                  </div>
-                  <div class="mono muted item-path tnum">{item.rel_path} · {formatBytes(item.size_bytes)}</div>
-                  <div class="muted item-desc">{item.detail}</div>
-                </div>
-                <Button variant="ghost" size="xs" onclick={() => onReveal(joinCardPath(item.rel_path))}>
-                  <Icon name="external-link" size={12} />
-                  Reveal
-                </Button>
-              </li>
-            {/each}
-          </ul>
-          {#if capAllView && filteredExtras.length > ALL_PREVIEW_LIMIT}
-            <div class="section-more">
-              <Button variant="ghost" size="xs" onclick={() => (category = 'extras')}>
-                View all {filteredExtras.length} Saves &amp; Extras
-                <Icon name="arrow-right" size={13} />
-              </Button>
-            </div>
-          {/if}
-        {/if}
-      </section>
-
+      {#if supplementalLoading}<p role="status">Checking for backups…</p>
+      {:else if supplementalError}<p class="notice warn">{supplementalError}</p>
+      {:else if !saveInventory?.groups.length}<h2>Save backups</h2><p class="quiet">No Checkpoint or Aura backups found.</p>{/if}
       {#if saveInventory && saveInventory.groups.length > 0}
-        <section class="card">
+        <section >
           <div class="section-head">
             <h3 class="tnum">
-              Checkpoint &amp; Aura Save Backups ({saveInventory.total_snapshots} snapshots · {formatBytes(saveInventory.total_bytes)})
+              Save backups ({saveInventory.total_snapshots} snapshots · {formatBytes(saveInventory.total_bytes)})
             </h3>
           </div>
           {#if exportReport}
@@ -693,7 +402,7 @@
                   </div>
                   <div style="display: flex; gap: 6px; flex-wrap: wrap;">
                     <Button variant="secondary" size="xs" onclick={() => handleOpenSavePreview(snap.rel_path)}>
-                      Restore Preview
+                      Preview restore
                     </Button>
                     <Button variant="ghost" size="xs" disabled={saveBusy} onclick={() => handleExportSnapshot(snap.rel_path)}>
                       Export to Mac…
@@ -706,12 +415,43 @@
         </section>
       {/if}
 
+
+    {:else}
+      <section>
+        <h2>Configuration files</h2>
+        <p class="intro">Edit supported settings or open the original files in Finder.</p>
+        <ul class="item-list">
+          {#each inventory.configs as cfg}
+            <li class="item-row"><Icon name="sliders"/><div class="item-main"><strong>{cfg.title}</strong>
+              <div class="item-path mono">{cfg.rel_path}</div></div>
+              {@render reveal(cfg.rel_path)}
+              <Button onclick={() => openConfigEditor(cfg)}>Edit</Button>
+            </li>
+          {:else}<li class="quiet">No supported settings files found.</li>{/each}
+        </ul>
+      </section>
+      {#if files.length}
+        <section>
+          <h2>Tools, backups and media</h2>
+          <ul class="item-list">
+            {#each files as file}
+              <li class="item-row"><Icon name="folder"/><div class="item-main"><strong>{file.name}</strong>
+                <div class="item-path">{file.detail}{file.size_bytes ? ' · ' + formatBytes(file.size_bytes) : ''}</div>
+                <div class="item-path mono">{file.rel_path}</div></div>
+                {@render reveal(file.rel_path)}
+              </li>
+            {/each}
+          </ul>
+        </section>
+      {/if}
+      {#if supplementalLoading}<p role="status">Checking for screenshots…</p>
+      {:else if supplementalError}<p class="notice warn">{supplementalError}</p>{/if}
       {#if galleryReport && galleryReport.pairs.length > 0}
-        <section class="card">
+        <section >
           <div class="section-head">
-            <h3 class="tnum">Memories · Rosalina Screenshots ({galleryReport.pairs.length} pairs)</h3>
+            <h3 class="tnum">Rosalina screenshots ({galleryReport.pairs.length} pairs)</h3>
             <Button variant="secondary" size="xs" loading={pullBusy} onclick={handlePullScreenshots}>
-              Pull All to Mac as PNG…
+              Export all as PNG…
             </Button>
           </div>
           {#if pullError}
@@ -723,13 +463,14 @@
             </div>
           {/if}
           <ul class="item-list">
-            {#each galleryReport.pairs.slice(0, 6) as pair}
+            {#each galleryReport.pairs as pair}
               <li class="item-row">
-                <span class="row-icon accent"><Icon name="sparkles" size={15} /></span>
+                {#if pair.preview}<img class="mini" src={pair.preview} alt=""/>{:else}<Icon name="grid"/>{/if}
                 <div class="item-main">
                   <strong class="mono">{pair.stem}</strong>
                   <div class="mono muted item-path tnum">{formatBytes(pair.total_bytes)}</div>
                 </div>
+                {#if pair.top_rel_path || pair.bot_rel_path}{@render reveal(pair.top_rel_path || pair.bot_rel_path!)}{/if}
               </li>
             {/each}
           </ul>
@@ -739,9 +480,50 @@
   {/if}
 </div>
 
+<Modal open={!!selected} title="Title details" onclose={() => selected = null}>
+  {#if selected}
+    {@const item = selected}
+    <div class="detail">
+      {@render thumb(item)}
+      <div>
+        <h2>{item.name}</h2>
+        <p>{item.platform} · {item.format}</p>
+        {#if item.publisher}<p>{item.publisher}</p>{/if}
+        {#if item.caption === 'Product code' || item.caption === 'Title ID'}
+          <p class="muted">The card provides a {item.caption.toLowerCase()} without a display name.</p>
+        {/if}
+        {#if item.note && item.note !== item.name}<p class="muted">{item.note}</p>{/if}
+      </div>
+    </div>
+    {#if item.unnamed}
+      <form class="local-name" onsubmit={event => {event.preventDefault(); saveName();}}>
+        <label for="title-name">Display name on this Mac</label>
+        <div><input id="title-name" maxlength="120" placeholder="Enter a title" bind:value={draftName} />
+          <Button type="submit" disabled={draftName.trim() === item.alias}>{draftName.trim() || !item.alias ? 'Save name' : 'Remove name'}</Button>
+        </div>
+        {#if nameError}<p class="notice danger">{nameError}</p>{/if}
+      </form>
+    {/if}
+    <dl>
+      {#if item.code && item.name !== item.code}<dt>Product code</dt><dd class="mono">{item.code}</dd>{/if}
+      {#if item.id && item.name !== item.id}<dt>Title ID</dt><dd class="mono">{item.id}</dd>{/if}
+      {#if item.size}<dt>Size</dt><dd>{formatBytes(item.size)}</dd>{/if}
+      <dt>Location</dt><dd class="mono">{item.path}</dd>
+      {#if item.save}<dt>Save file</dt><dd class="mono">{item.save}</dd>{/if}
+    </dl>
+    <div class="actions">
+      {#if item.save}<Button onclick={() => onReveal(joinCardPath(item.save!))}>Show save in Finder</Button>{/if}
+      <Button variant="primary" onclick={() => onReveal(joinCardPath(item.path))}>Show {item.kind === 'installed' ? 'folder' : 'item'} in Finder</Button>
+    </div>
+  {/if}
+</Modal>
+<Modal open={artworkOpen} title="Manage covers" locked={artworkBusy} onclose={() => artworkOpen = false}>
+  {#if artworkOpen}<LibraryArtwork {cardPath} bind:busy={artworkBusy} onChanged={onRefresh}/>{/if}
+</Modal>
+
 <Modal
   open={previewOpen}
-  title="Dry-Run Save Restore Preview"
+  title="Preview restore"
   onclose={() => (previewOpen = false)}
 >
   {#if saveBusy}
@@ -890,245 +672,55 @@
 </Modal>
 
 <style>
-  .browse-wrap {
-    max-width: 980px;
-    display: flex;
-    flex-direction: column;
-    gap: 16px;
-  }
-
-  .eyebrow {
-    font-size: 11px;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
-    color: var(--text-muted);
-    font-weight: 650;
-  }
-
-  .stats-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
-    gap: 12px;
-  }
-
-  .stat-card {
-    text-align: left;
-    cursor: pointer;
-    font: inherit;
-    color: inherit;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    transition: border-color 120ms ease, background-color 120ms ease;
-  }
-
-  .stat-card:hover {
-    background: var(--bg-hover);
-  }
-
-  .stat-card.active {
-    border-color: var(--accent-soft-border);
-    background: var(--accent-soft-bg);
-  }
-
-  .stat-top {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 8px;
-  }
-
-  .stat-well {
-    width: 28px;
-    height: 28px;
-    border-radius: 8px;
-    display: grid;
-    place-items: center;
-    flex-shrink: 0;
-  }
-
-  .stat-well.accent {
-    background: var(--accent-soft-bg);
-    color: var(--accent-soft-text);
-  }
-
-  .stat-well.info {
-    background: var(--info-bg);
-    color: var(--info-text);
-  }
-
-  .stat-well.warn {
-    background: var(--warn-bg);
-    color: var(--warn-text);
-  }
-
-  .stat-well.neutral {
-    background: var(--bg-subtle);
-    color: var(--text-secondary);
-    border: 1px solid var(--border-subtle);
-  }
-
-  .stat-num {
-    font-size: 24px;
-    font-weight: 700;
-    line-height: 1.1;
-  }
-
-  .stat-sub {
-    font-size: 12px;
-  }
-
-  .filter-card {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-
-  .filter-top {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    flex-wrap: wrap;
-  }
-
-  .search-grow {
-    flex: 1 1 240px;
-    width: auto;
-  }
-
-  .pill-row {
-    display: flex;
-    gap: 6px;
-    flex-wrap: wrap;
-  }
-
-  .format-row {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
-  }
-
-  .filter-pill {
-    border: 1px solid var(--border);
-    background: var(--bg-subtle);
-    color: var(--text-secondary);
-    border-radius: 999px;
-    padding: 4px 11px;
-    font: inherit;
-    font-size: 12px;
-    font-weight: 550;
-    cursor: pointer;
-  }
-
-  .filter-pill.small {
-    padding: 2px 9px;
-    font-size: 11.5px;
-  }
-
-  .filter-pill.active {
-    background: var(--accent-soft-bg);
-    border-color: var(--accent-soft-border);
-    color: var(--accent-soft-text);
-    font-weight: 650;
-  }
-
-  .section-head {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 10px;
-    flex-wrap: wrap;
-    margin-bottom: 12px;
-  }
-
-  .section-head h3 {
-    margin: 0;
-    font-size: 15px;
-    font-weight: 650;
-  }
-
-  .item-list {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-
-  .item-row {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 12px;
-    padding: 10px 12px;
-    border-radius: 10px;
-    background: var(--bg-subtle);
-    border: 1px solid var(--border-subtle);
-  }
-
-  .row-icon {
-    width: 30px;
-    height: 30px;
-    border-radius: 8px;
-    display: grid;
-    place-items: center;
-    flex-shrink: 0;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-secondary);
-  }
-
-  .row-icon.accent {
-    color: var(--accent);
-  }
-
-  .row-icon.info {
-    color: var(--info-text);
-  }
-
-  .row-icon.warn {
-    color: var(--warn-text);
-  }
-
-  .item-main {
-    min-width: 0;
-    flex: 1;
-  }
-
-  .item-title-row {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
-    font-size: 13.5px;
-  }
-
-  .item-path {
-    font-size: 11.5px;
-    margin-top: 2px;
-    word-break: break-all;
-  }
-
-  .item-desc {
-    font-size: 12px;
-    margin-top: 2px;
-  }
-
-  .section-more {
-    margin-top: 10px;
-    display: flex;
-    justify-content: flex-end;
-  }
-
-  .row-gap {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-shrink: 0;
-  }
-
+  .collection {color:var(--ink)}
+  h2,h3 {font-size:20px;letter-spacing:-.025em;margin:0;font-weight:680;line-height:1.25}
+  .library-tools,.find,.art-action,.actions,.section-head,.item-row,.item-title-row {display:flex;align-items:center;gap:10px}
+  .library-tools {gap:12px;flex-wrap:wrap;margin:0 0 24px}
+  .find,select,.art-action {box-sizing:border-box;font:inherit;font-size:14px;color:inherit;height:39px;border-radius:9px;padding:0 12px;border:1px solid var(--rule);background:var(--paper)}
+  .find {flex:1;min-width:195px;color:var(--note);background:var(--bg-subtle)}
+  .find input {appearance:none;background:transparent;width:100%;min-width:0;color:var(--ink);font:inherit;border:0;padding:0;outline:0;box-shadow:none}
+  .find:focus-within,.book:focus-visible {outline:2px solid var(--accent);outline-offset:3px}
+  select,.art-action {cursor:pointer;font-weight:550}
+  .art-action {color:var(--accent);border-color:transparent}
+  .art-action:hover {background:var(--bg-subtle)}
+  .shelf,.item-list {list-style:none;padding:0;margin:0}
+  .shelf {display:grid;grid-template-columns:repeat(auto-fill,minmax(122px,1fr));gap:26px 20px}
+  .shelf li {min-width:0}
+  .book {background:transparent;border:0;text-align:left;color:inherit;font:inherit;cursor:pointer;width:100%;padding:0;border-radius:10px;display:block}
+  .thumb {display:flex;flex-direction:column;align-items:center;justify-content:center;aspect-ratio:1;position:relative;
+    background:color-mix(in srgb,var(--accent) 6%,var(--paper));border:1px solid color-mix(in srgb,var(--accent) 11%,var(--paper));
+    border-radius:11px;color:var(--accent);gap:8px;font-size:12px;font-weight:550;overflow:hidden}
+  .thumb.covered {background:var(--rail);border:0;box-shadow:0 1px 3px #12232122,0 0 0 1px #1923210a}
+  .book:hover .thumb {outline:2px solid var(--accent);outline-offset:3px}
+  .book:hover strong {color:var(--accent)}
+  .cover {width:100%;height:100%;object-fit:contain}
+  .native {width:48%;max-width:96px;image-rendering:pixelated}
+  .inset {position:absolute;bottom:6px;right:6px;width:28%;border-radius:6px;box-shadow:0 1px 4px #0006}
+  .book strong {display:-webkit-box;-webkit-line-clamp:2;line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-size:14px;margin:10px 0 3px;line-height:1.25;overflow-wrap:anywhere;letter-spacing:-.01em}
+  .book .code {font:620 13px/1.35 ui-monospace,Menlo,monospace}
+  .book small,.item-path,.intro,.quiet,.blank p,dt {color:var(--note)}
+  .book small {font-size:12.5px;line-height:1.25;display:block}
+  .blank {max-width:400px;margin:60px auto;text-align:center}
+  .blank h2 {margin:14px 0}
+  .detail {display:grid;grid-template-columns:minmax(106px,32%) 1fr;align-items:center;gap:24px;overflow-wrap:anywhere}
+  .detail p {margin:6px 0 0}
+  .local-name {margin-top:20px;display:grid;gap:6px;font-weight:600}
+  .local-name div {display:flex;gap:8px}
+  .local-name input {min-width:0;flex:1;font-weight:400}
+  dl {display:grid;grid-template-columns:106px 1fr;gap:10px;border-block:1px solid var(--rule);padding:18px 0;margin:20px 0;font-size:13px}
+  dd {overflow-wrap:anywhere;margin:0}
+  .actions {justify-content:flex-end;flex-wrap:wrap}
+  .intro {margin:5px 0 12px;font-size:14px}
+  .quiet {padding:14px;background:var(--bg-subtle);border-radius:8px;margin:12px 0 24px}
+  section {margin:0 0 30px}
+  .item-row {gap:14px;min-height:60px;padding:12px 0;border-bottom:1px solid var(--rule)}
+  .item-main {min-width:0;flex:1;overflow-wrap:anywhere}
+  .item-title-row {flex-wrap:wrap;gap:6px}
+  .item-path {font-size:12px;margin-top:3px}
+  .mini {width:40px;height:40px;object-fit:contain;border-radius:5px}
+  .section-head {justify-content:space-between;margin-bottom:12px;flex-wrap:wrap}
+  .row-icon {color:var(--accent)}
+  @media(max-width:1000px){.shelf {grid-template-columns:repeat(auto-fill,minmax(113px,1fr));gap:20px 16px}.library-tools {gap:7px}.find,select,.art-action {padding-inline:9px;font-size:13px}}
   .editor-stack {
     display: flex;
     flex-direction: column;

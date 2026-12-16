@@ -22,7 +22,7 @@
     stageAura3dsToSd,
     stageLocalUf2,
   } from './lib/api';
-  import { backupTask, device, illustrations, isStorageVolume, preferredVolume, overview, type Task } from './lib/workbench';
+  import { backupTask, device, illustrations, isStorageVolume, preferredVolume, type Task } from './lib/workbench';
   import SetupOptions from './lib/views/SetupOptions.svelte';
   import CardShelf from './lib/views/CardShelf.svelte';
   import Button from './lib/ui/Button.svelte';
@@ -34,7 +34,6 @@
   import OverviewAndPlansView from './lib/views/OverviewAndPlansView.svelte';
   import ProfilesView from './lib/views/ProfilesView.svelte';
   import AirSyncView from './lib/views/AirSyncView.svelte';
-  import LibraryArtwork from './lib/views/LibraryArtwork.svelte';
   import SwitcherView from './lib/views/SwitcherView.svelte';
   import {
     formatBytes,
@@ -63,7 +62,7 @@
   let report = $state<CardReport | null>(null);
   let inspectError = $state<string | null>(null);
 
-  let activeTab = $state<'summary' | 'overview' | 'switcher' | 'profiles' | 'browse' | 'push3ds'>('summary');
+  let activeTab = $state<'saves' | 'files' | 'overview' | 'switcher' | 'profiles' | 'browse' | 'push3ds'>('overview');
   let auraStageBusy = $state(false);
   let auraStageNotice = $state<string | null>(null);
   let auraStageError = $state<string | null>(null);
@@ -121,7 +120,7 @@
   let dismissed = $state<string[]>([]);
   const canUseSwitcher = $derived(isDsFlashcartTarget(report?.target));
   const canUseProfiles = $derived(report?.target === 'nintendo_3ds' || canUseSwitcher);
-  const canUseBrowse = $derived(canUseProfiles);
+  const canUseBrowse = $derived(canUseProfiles && report?.detected_target !== 'unknown');
 
   function scrollMainToTop() {
     mainEl?.scrollTo({ top: 0, behavior: 'instant' });
@@ -142,7 +141,7 @@
       activeTab = 'overview';
     } else if (activeTab === 'profiles' && !canUseProfiles) {
       activeTab = 'overview';
-    } else if (activeTab === 'browse' && !canUseBrowse) {
+    } else if (['browse','files','saves'].includes(activeTab) && !canUseBrowse) {
       activeTab = 'overview';
     }
   });
@@ -163,7 +162,7 @@
     selectedPath = null;
     report = null;
     targetOverride = null;
-    activeTab = 'summary';
+    activeTab = 'overview';
     inventory = null;
     inventoryRequest++;
     browsing = false;
@@ -181,7 +180,11 @@
     selectedPlan = null;
     inspectError = null;
     stepIndex = 0;
-    activeTab = 'summary';
+    activeTab = 'overview';
+    if (!ejected && canUseBrowse) {
+      inventory = null;
+      handleOpenBrowse();
+    }
     if (!ejected && selectedPath && (choosingSetup || (targetOverride && report?.detected_target === 'unknown'))) {
       choosingSetup = false;
       void selectCard(selectedPath, null, true);
@@ -206,7 +209,7 @@
         inventory = null;
         inventoryRequest++;
         browsing = false;
-        activeTab = 'summary';
+        activeTab = 'overview';
         if (!autoSelect) return;
       }
       if (autoSelect && selectedVolume) {
@@ -242,7 +245,7 @@
       report = null;
       ejected = false;
       choosingSetup = false;
-      activeTab = nextOverride ? 'overview' : 'summary';
+      activeTab = 'overview';
       inventoryRequest++;
       browsing = false;
       inventory = null;
@@ -293,7 +296,10 @@
       if (ejected) ejectMessage = null;
       ejected = false;
       report = result;
-      if (activeTab === 'browse' && canUseBrowse) {
+      if (!selectedPlan && !nextOverride && (switchingCard || switchingTarget || reset)) {
+        activeTab = canUseBrowse ? 'browse' : 'overview';
+      }
+      if (!selectedPlan && ['browse','saves','files'].includes(activeTab) && canUseBrowse) {
         void loadInventory(path);
       }
     } catch (e) {
@@ -320,10 +326,10 @@
     }
   }
 
-  function handleOpenBrowse() {
+  function handleOpenBrowse(section: 'browse' | 'saves' | 'files' = 'browse') {
     if (!canUseBrowse) return;
     selectedPlan = null;
-    activeTab = 'browse';
+    activeTab = section;
     if (selectedPath && !inventory && !browsing) {
       void loadInventory(selectedPath);
     }
@@ -645,33 +651,49 @@
         {/if}
       </header>
     {:else if activeTab !== 'push3ds' && report}
-      <header>
-        <div>
+      <header class="card-head" data-device={info.art}>
+        {#if info.art}<img src={illustrations[info.art]} alt="" />{/if}
+        <div class="identity">
           <h1>{info.title}</h1>
-          <p title={selectedPath ?? ''}>{info.role}　/　{targetName}{selectedVolume?.total_bytes ? '　/　' + formatBytes(selectedVolume.total_bytes) : ''}</p>
+          <p title={selectedPath ?? ''}>{targetName}{info.role !== info.title ? ' · ' + info.role : ''}</p>
         </div>
+        {#if selectedVolume && selectedVolume.total_bytes > 0 && !report.is_uf2_bootloader}
+          <div class="storage">
+            <span>{formatBytes(selectedVolume.available_bytes)} free of {formatBytes(selectedVolume.total_bytes)}</span>
+            <progress aria-label="Storage used" value={Math.max(0,selectedVolume.total_bytes-selectedVolume.available_bytes)} max={selectedVolume.total_bytes}></progress>
+          </div>
+        {/if}
         <div class="controls">
-          {#if !report.is_uf2_bootloader && report.target !== 'dspico_uf2'}
+          {#if !report.is_uf2_bootloader}
             <button class="black" disabled={busy} onclick={() => handleSelectPlan(backupTask)}>Back up card</button>
           {/if}
-          <button aria-label="Rescan card" title="Rescan card" disabled={busy} onclick={() => selectCard(report!.card_path, null, true)}><Icon name="refresh"/></button>
           {#if selectedVolume}
-            <button aria-label="Eject card" title="Eject card" disabled={busy} onclick={handleEject}><Icon name="eject"/></button>
+            <button aria-label="Eject card" title="Eject card" disabled={busy || browsing} onclick={handleEject}><Icon name="eject"/></button>
+          {:else}
+            <button aria-label="Refresh folder" title="Refresh folder" disabled={busy} onclick={() => selectCard(report!.card_path, null, true)}><Icon name="refresh"/></button>
           {/if}
         </div>
       </header>
+      {#if report.warnings.length}
+        <details class="caution"><summary><Icon name="warning" size={16}/>{report.warnings.length} {report.warnings.length === 1 ? 'warning' : 'warnings'} to review <Icon name="chevron-down" size={14}/></summary>
+          {#each report.warnings as warning}<p>{warning}</p>{/each}
+        </details>
+      {/if}
+      {#if canUseBrowse}
         <nav class="tabs" aria-label="Card tools" inert={artworkBusy}>
-          <button class:chosen={activeTab === 'summary'} onclick={() => activeTab = 'summary'}>Summary</button>
-          {#if canUseBrowse}<button class:chosen={activeTab === 'browse'} onclick={handleOpenBrowse}>Library</button>{/if}
-          {#if canUseProfiles}<button class:chosen={activeTab === 'profiles'} onclick={() => activeTab = 'profiles'}>Profiles</button>{/if}
-          {#if canUseSwitcher}<button class:chosen={activeTab === 'switcher'} onclick={() => activeTab = 'switcher'}>Lumen Switcher</button>{/if}
-          <button class:chosen={activeTab === 'overview'} onclick={() => activeTab = 'overview'}>
-            {report.target === 'dspico_uf2' ? 'Firmware' : 'Software'}
-          </button>
-          {#if report.detected_target === 'unknown'}
-            <button disabled={busy} onclick={() => selectCard(report!.card_path, null, true)}>Change setup</button>
-          {/if}
+          {#each ['browse','saves','profiles','switcher','overview','files'] as tab}
+            {#if tab !== 'switcher' || canUseSwitcher}
+              <button class:chosen={activeTab === tab} aria-current={activeTab === tab ? 'page' : undefined}
+                onclick={() => {
+                  if (tab === 'profiles' || tab === 'switcher' || tab === 'overview') activeTab = tab;
+                  else if (tab === 'browse' || tab === 'saves' || tab === 'files') handleOpenBrowse(tab);
+                }}>{tab === 'browse' ? 'Library' : tab === 'saves' ? 'Saves' : tab === 'profiles' ? 'Profiles' : tab === 'switcher' ? 'Startup' : tab === 'overview' ? 'Software' : 'Files & settings'}</button>
+            {/if}
+          {/each}
         </nav>
+      {:else if report.detected_target === 'unknown'}
+        <button class="change" disabled={busy} onclick={() => selectCard(report!.card_path, null, true)}>Change setup</button>
+      {/if}
     {/if}
     {#if ejectMessage && !selectedPlan && activeTab !== 'push3ds'}<p role="status" class="notice info">{ejectMessage}</p>{/if}
     {#if !selectedPlan && activeTab === 'push3ds'}
@@ -726,36 +748,6 @@
       </section>
     {:else if choosingSetup}
       <SetupOptions {report} onPlan={handleSelectPlan} onMore={() => choosingSetup = false} />
-    {:else if !selectedPlan && activeTab === 'summary'}
-      {@const status = overview(report)}
-      <section class="summary view-enter" data-device={info.art}>
-        <div class="hero">
-          {#if info.art}<img src={illustrations[info.art]} alt="" />{/if}
-          <div>
-            <h2>{status.title}</h2><p>{status.description}</p>
-            <button class="primary" onclick={() => activeTab = 'overview'}>{status.action}</button>
-          </div>
-        </div>
-        {#if report.warnings.length}
-          <details class="caution"><summary><Icon name="warning" size={17}/>{report.warnings.length} {report.warnings.length === 1 ? 'warning' : 'warnings'} to review</summary>
-            {#each report.warnings as warning}<p>{warning}</p>{/each}
-          </details>
-        {/if}
-        {#if selectedVolume && selectedVolume.total_bytes > 0 && !report.is_uf2_bootloader}
-          <div class="storage"><strong>Storage</strong><span>{formatBytes(selectedVolume.available_bytes)} free of {formatBytes(selectedVolume.total_bytes)}</span></div>
-          <progress aria-label="Storage used" value={Math.max(0,selectedVolume.total_bytes-selectedVolume.available_bytes)} max={selectedVolume.total_bytes}></progress>
-        {/if}
-        {#if canUseBrowse}
-          <button class="tool" onclick={handleOpenBrowse}><Icon name="folder" size={22}/><span>Browse library<small>Games, artwork and settings</small></span><Icon name="chevron-right"/></button>
-        {/if}
-        {#if canUseProfiles}
-          <button class="tool" onclick={() => activeTab = 'profiles'}><Icon name="users" size={22}/><span>Manage profiles<small>Players and save files</small></span><Icon name="chevron-right"/></button>
-        {/if}
-        {#if canUseSwitcher}
-          <button class="tool" onclick={() => activeTab = 'switcher'}><Icon name="swap" size={22}/><span>Lumen Switcher<small>Choose the menu that opens at startup</small></span><Icon name="chevron-right"/></button>
-        {/if}
-        <details class="details"><summary>Card details</summary><p>{report.card_path}</p><p>{report.summary}</p></details>
-      </section>
     {:else if !selectedPlan && activeTab === 'switcher' && canUseSwitcher}
       <SwitcherView
         cardPath={selectedPath!}
@@ -767,12 +759,11 @@
         cardPath={selectedPath!}
         onChanged={() => selectedPath && selectCard(selectedPath, targetOverride)}
       />
-    {:else if !selectedPlan && activeTab === 'browse' && canUseBrowse}
+    {:else if !selectedPlan && (activeTab === 'browse' || activeTab === 'saves' || activeTab === 'files') && canUseBrowse}
       {#key selectedPath}
-        <LibraryArtwork cardPath={selectedPath!} bind:busy={artworkBusy} />
-      {/key}
-      <div inert={artworkBusy}>
       <BrowseCardView
+        section={activeTab}
+        bind:artworkBusy
         cardPath={selectedPath!}
         {inventory}
         loading={browsing}
@@ -782,7 +773,7 @@
         onReadConfig={(relPath) => readConfigFile(selectedPath!, relPath)}
         onSaveConfig={handleSaveConfig}
       />
-      </div>
+      {/key}
     {:else if !selectedPlan}
       <OverviewAndPlansView
         {report}
@@ -901,7 +892,7 @@
   aside {display:flex;flex-direction:column;overflow:auto;background:var(--rail);padding:20px 14px;border-right:1px solid var(--rule)}
   button {color:inherit;background:none;border:none;padding:0;cursor:pointer;font:inherit}
   button:disabled {opacity:.55;cursor:default}
-  .brand,.rail-head,.utility,.volume,.controls,.exit,.tool,.caution summary {display:flex;align-items:center;gap:12px}
+  .brand,.rail-head,.utility,.volume,.controls,.exit,.caution summary {display:flex;align-items:center;gap:12px}
   .brand {font-size:18px;font-weight:720;letter-spacing:-.03em;padding-left:9px;gap:7px}
   .dev-label {font:700 11px/1.5 ui-monospace,monospace;letter-spacing:.04em;color:#16332d;background:#b3f5c9;padding:2px 6px;border-radius:5px}
   .brand small {margin-left:auto;font:500 11px ui-monospace,monospace;letter-spacing:0;color:var(--note)}
@@ -925,42 +916,33 @@
   .spacer {flex:1;min-height:28px}
   main {overflow:auto;padding:28px clamp(24px,4vw,60px) 48px;min-width:0}
   main > * {max-width:1120px;margin-inline:auto}
-  header,.storage {display:flex;justify-content:space-between;align-items:center;gap:14px}
+  header {display:flex;justify-content:space-between;align-items:center;gap:14px}
   header {margin-bottom:24px}
   header > div {min-width:0}
   h1,h2 {line-height:1.16;letter-spacing:-.035em;margin:0;font-weight:700}
   h1 {font-size:clamp(23px,2.5vw,32px)}
   header p {margin:8px 0 0;overflow-wrap:anywhere;color:var(--accent)}
   .controls {flex-shrink:0;gap:5px}
-  .black,.primary {border-radius:9px;min-height:42px;padding:9px 22px;font-weight:600}
-  .black:hover,.primary:hover {filter:brightness(1.3)}
-  .tabs {display:flex;gap:clamp(16px,3vw,54px);border-bottom:1px solid var(--rule);margin-bottom:32px;flex-wrap:wrap;row-gap:0}
+  .black {border-radius:9px;min-height:42px;padding:9px 22px;font-weight:600}
+  .black:hover {filter:brightness(1.3)}
+  .tabs {display:flex;gap:clamp(16px,3vw,54px);border-bottom:1px solid var(--rule);margin-bottom:20px;flex-wrap:wrap;row-gap:0}
   .tabs button {font-size:15px;color:var(--note);font-weight:500;padding:12px 0;border-bottom:3px solid transparent}
   .tabs button:hover {color:var(--ink)}
   .tabs .chosen {font-weight:680;color:var(--ink);border-color:var(--accent)}
   main:has([data-device="console"]) {--accent:var(--purple)}
   main:has([data-device="flashcart"]) {--accent:var(--orange)}
-  .hero {display:flex;align-items:center;gap:8%;color:#192321;background:#e1f2ea;border-radius:16px;padding:26px 6%;margin-bottom:28px}
-  [data-device="console"] .hero {background:#eae8ff}
-  [data-device="flashcart"] .hero {background:#ffe5d4}
-  .hero img {width:30%;max-width:194px}
   h2 {font-size:clamp(22px,2.3vw,31px)}
-  .hero p {margin:10px 0 20px;font-size:16px;overflow-wrap:anywhere}
-  .primary {background:#10624c;color:white}
-  [data-device="console"] .primary {background:#4337aa}
-  [data-device="flashcart"] .primary {background:#9a3d14}
-  .storage {margin:26px 0 12px;color:var(--note)}
-  .storage strong {font-size:19px;color:var(--ink)}
-  progress {width:100%;appearance:none;display:block;height:8px;margin-bottom:26px;border:0;border-radius:9px;overflow:hidden}
+  .card-head {margin-bottom:16px;gap:16px}
+  .card-head img {width:74px;height:68px;object-fit:contain;background:color-mix(in srgb,var(--accent) 11%,var(--paper));border-radius:14px;padding:4px}
+  .identity {flex:1}
+  .identity p {margin-top:4px}
+  .storage {color:var(--note);font-size:13px;font-weight:500;min-width:145px;margin-right:8px;font-variant-numeric:tabular-nums}
+  progress {width:100%;appearance:none;display:block;height:6px;margin-top:8px;border:0;border-radius:9px;overflow:hidden}
+  .change {color:var(--accent);margin-bottom:20px;font-weight:600}
   progress::-webkit-progress-bar {background:var(--rule)}
   progress::-webkit-progress-value {background:var(--accent);border-radius:9px}
-  .tool {text-align:left;border-bottom:1px solid var(--rule);width:100%;padding:16px 8px;gap:18px;color:var(--accent)}
-  .tool:hover {background:var(--bg-subtle)}
-  .tool span {flex:1;color:var(--ink);font-weight:600;font-size:16px}
-  .tool small {display:block;color:var(--note);font-weight:400;font-size:13px}
-  .details {margin-top:24px;color:var(--note);overflow-wrap:anywhere}
   summary {cursor:pointer;font-weight:600}
-  .caution {color:var(--warn-text);background:var(--warn-bg);padding:12px 16px;border-radius:10px}
+  .caution {color:var(--warn-text);background:var(--warn-bg);padding:8px 14px;border-radius:9px;font-size:13px;margin-bottom:8px;overflow-wrap:anywhere}
   .empty-state {max-width:560px;margin:6vh auto;text-align:center;padding:32px}
   .empty-actions {display:flex;gap:12px;justify-content:center;flex-wrap:wrap}
   .pack-json {max-height:460px;overflow:auto;font-size:12px}
@@ -990,6 +972,9 @@
     .volume {gap:8px;padding:10px 7px}
     .tabs {gap:18px}
     .tabs button {font-size:14px}
-    .hero img {max-width:150px}
+    .card-head {gap:10px}
+    .card-head img {width:54px;height:54px}
+    .storage {font-size:12px;margin:0}
+    .black {padding-inline:13px}
   }
 </style>

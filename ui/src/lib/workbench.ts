@@ -1,5 +1,5 @@
 import { hardwareOptionForTarget, type ProposedPlan } from './plans';
-import { isDsFlashcartTarget, type CardReport, type DeviceTarget, type MediaKind, type VolumeInfo } from './types';
+import { isDsFlashcartTarget, type DeviceTarget, type MediaKind, type VolumeInfo } from './types';
 
 export type Task = Pick<ProposedPlan, 'id' | 'title' | 'steps'>;
 export const backupTask: Task = {
@@ -36,21 +36,4 @@ export function device(t: DeviceTarget, kind: MediaKind = 'unknown'): { role: st
   if (isDsFlashcartTarget(t)) return { role: 'DS flashcart', title: hardwareOptionForTarget(t)?.title ?? 'DS flashcart', art: 'flashcart' };
   const label = mediaNames[kind] ?? 'Volume';
   return { role: label, title: label, art: kind === 'sd' ? 'card' : null };
-}
-
-export function overview(r: CardReport) {
-  if (r.target === 'dspico_uf2') return {
-    title: 'USB bootloader', description: r.uf2_board_info || 'Check the board before choosing firmware.',
-    action: 'Review firmware',
-  };
-  if (r.target === 'nintendo_3ds') {
-    const tools = [r.luma_version || r.cfw === 'luma3ds' ? 'Luma3DS' : '',
-      r.has_godmode9 ? 'GodMode9' : '', r.has_aura_3dsx || r.has_aura_cia_installed ? 'Aura' : '',
-      r.has_reinand_files ? 'ReiNand' : '', r.has_menuhax_files ? 'MenuHax' : ''].filter(Boolean);
-    return { title: tools.length ? 'Software detected' : 'Console software',
-      description: tools.join(' · ') || 'Review this card’s software and setup options.',
-      action: 'Review software' };
-  }
-  return { title: 'Startup menu', description: r.detected_kernels.join(' · ') || 'Check compatible menus for this flashcart.',
-    action: 'Explore menus' };
 }
