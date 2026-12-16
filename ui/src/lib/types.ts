@@ -1,22 +1,22 @@
-export type DeviceTarget =
-  | 'nintendo_3ds'
-  | 'm3ds_real'
-  | 'm3i_zero_g003'
-  | 'dspico_sd'
-  | 'dspico_uf2'
-  | 'ace3ds_r4ils'
-  | 'dstti_demon'
-  | 'dstti_clone'
-  | 'r4ids_cn'
-  | 'acekard2i'
-  | 'bl2ck_clone'
-  | 'r4_original'
-  | 'supercard_dsone'
-  | 'supercard_dstwo'
-  | 'ezflash_parallel'
-  | 'cyclods_edge'
-  | 'stargate3ds'
-  | 'unknown';
+const flashcartTargets = [
+  'm3ds_real',
+  'm3i_zero_g003',
+  'dspico_sd',
+  'ace3ds_r4ils',
+  'dstti_demon',
+  'dstti_clone',
+  'r4ids_cn',
+  'acekard2i',
+  'bl2ck_clone',
+  'r4_original',
+  'supercard_dsone',
+  'supercard_dstwo',
+  'ezflash_parallel',
+  'cyclods_edge',
+  'stargate3ds',
+] as const;
+
+export type DeviceTarget = typeof flashcartTargets[number] | 'nintendo_3ds' | 'dspico_uf2' | 'unknown';
 
 export type CfwKind =
   | 'luma3ds'
@@ -67,7 +67,10 @@ export type MigrationPhaseId =
   | 'flashcart_cyclo_or_edge'
   | 'flashcart_stargate';
 
+export type MediaKind = 'sd' | 'usb_storage' | 'nvme' | 'ssd' | 'hard_drive' | 'external_drive' | 'unknown';
+
 export interface VolumeInfo {
+  media_kind: MediaKind;
   name: string;
   path: string;
   total_bytes: number;
@@ -820,9 +823,7 @@ export interface SaveTransferReport {
 }
 
 export function isDsFlashcartTarget(target: DeviceTarget | null | undefined): boolean {
-  return Boolean(
-    target && target !== 'nintendo_3ds' && target !== 'dspico_uf2' && target !== 'unknown',
-  );
+  return flashcartTargets.some(model => model === target);
 }
 
 export function formatBytes(bytes: number): string {

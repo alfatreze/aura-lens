@@ -7,6 +7,7 @@ use std::path::Path;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeviceTarget {
+    #[serde(rename = "nintendo_3ds", alias = "nintendo3ds")]
     Nintendo3ds,
     M3dsReal,
     M3iZeroG003,
@@ -906,6 +907,116 @@ fn read_uf2_board_info(path: &Path) -> Option<String> {
     }
 }
 
+/// Fast path for the drive list. Only check known paths, without enumerating
+/// directories or reading file contents. A full scan can also find legacy
+/// MenuHax payloads by their variable filenames.
+pub fn detect_card_target(root: &Path) -> DeviceTarget {
+    TargetMarkers::read(root).target(root, false)
+}
+
+struct TargetMarkers {
+    has_n3ds_dir: bool,
+    has_boot_firm: bool,
+    has_a9lh_payload: bool,
+    has_reinand_files: bool,
+    m3_has_sakura: bool,
+    m3_has_sakura_or_shim: bool,
+    m3_has_ysmenu: bool,
+    dspico_has_picoboot: bool,
+    dspico_has_loader: bool,
+    is_uf2_bootloader: bool,
+    has_menuhax_config: bool,
+}
+
+impl TargetMarkers {
+    fn read(root: &Path) -> Self {
+        let has_n3ds_dir = root.join("Nintendo 3DS").is_dir();
+        let has_boot_firm = root.join("boot.firm").is_file();
+        let has_a9lh_payload = root.join("arm9loaderhax.bin").is_file();
+        let has_reinand_files = root.join("ReiNand.dat").is_file() || root.join("rei").is_dir();
+        let m3_has_sakura = root.join("SYSTEM/G003_gba.gb").is_file()
+            || root.join("SYSTEM/font").is_dir()
+            || root.join("SYSTEM/menu.eng").is_file()
+            || root.join("SYSTEM/m3sakura.dat").is_file();
+        let m3_has_sakura_or_shim = m3_has_sakura || root.join("SYSTEM/g6dsload.eng").is_file();
+        let m3_has_ysmenu =
+            root.join("TTMenu/m3dldi.dat").is_file() || root.join("YSMenu.nds").is_file();
+        let dspico_has_picoboot = root.join("_picoboot.nds").is_file();
+        let dspico_has_loader = root.join("_pico/picoLoader7.bin").is_file()
+            && root.join("_pico/picoLoader9.bin").is_file();
+        let is_uf2_bootloader = root.join("INFO_UF2.TXT").is_file();
+        Self {
+            has_n3ds_dir,
+            has_boot_firm,
+            has_a9lh_payload,
+            has_reinand_files,
+            m3_has_sakura,
+            m3_has_sakura_or_shim,
+            m3_has_ysmenu,
+            dspico_has_picoboot,
+            dspico_has_loader,
+            is_uf2_bootloader,
+            has_menuhax_config: root.join("menuhax_padcfg.bin").is_file(),
+        }
+    }
+
+    fn is_console(&self) -> bool {
+        self.has_n3ds_dir
+            || self.has_boot_firm
+            || self.has_reinand_files
+            || self.has_a9lh_payload
+            || self.has_menuhax_config
+    }
+
+    fn target(&self, root: &Path, has_menuhax_ropbin: bool) -> DeviceTarget {
+        if self.is_uf2_bootloader {
+            DeviceTarget::DspicoUf2
+        } else if self.is_console() || has_menuhax_ropbin {
+            DeviceTarget::Nintendo3ds
+        } else if root.join("_dstwo").is_dir() {
+            DeviceTarget::SupercardDstwo
+        } else if root.join("_dsone").is_dir()
+            || root.join("SCFW.SC").is_file()
+            || root.join("scfw.sc").is_file()
+        {
+            DeviceTarget::SupercardDsone
+        } else if root.join("R4iMenu").is_dir() {
+            DeviceTarget::DsttiDemon
+        } else if root.join("__aio").is_dir() {
+            DeviceTarget::Acekard2i
+        } else if root.join("sg_system").is_dir() {
+            DeviceTarget::Stargate3ds
+        } else if root.join("EDGE.DAT").is_file() || root.join("update.evo").is_file() {
+            DeviceTarget::CyclodsEdge
+        } else if root.join("ezds.dat").is_file() {
+            DeviceTarget::EzflashParallel
+        } else if self.m3_has_sakura_or_shim || self.m3_has_ysmenu {
+            DeviceTarget::M3dsReal
+        } else if root.join("TTMenu").is_dir()
+            && (root.join("R4.dat").is_file() || root.join("r4.dat").is_file())
+        {
+            DeviceTarget::DsttiDemon
+        } else if root.join("TTMenu").is_dir()
+            || root.join("TTMenu.dat").is_file()
+            || root.join("ttmenu.dat").is_file()
+        {
+            DeviceTarget::DsttiClone
+        } else if (root.join("_picoboot.nds").is_file() && root.join("_ds_menu.dat").is_file())
+            || (root.join("__rpg").is_dir() && root.join("_DSMENU.DAT").is_file())
+        {
+            DeviceTarget::Ace3dsR4ils
+        } else if root.join("__rpg").is_dir() && root.join("akmenu4.nds").is_file() {
+            DeviceTarget::Bl2ckClone
+        } else if self.dspico_has_picoboot || self.dspico_has_loader {
+            DeviceTarget::DspicoSd
+        } else if root.join("__rpg").is_dir() {
+            DeviceTarget::Ace3dsR4ils
+        } else {
+            DeviceTarget::Unknown
+        }
+    }
+}
+
 /// Performs a read-only inspection of a volume, optionally overriding the target device profile.
 pub fn inspect_card_for_target(
     root: &Path,
@@ -918,9 +1029,21 @@ pub fn inspect_card_for_target(
         ));
     }
 
-    let has_n3ds_dir = root.join("Nintendo 3DS").is_dir();
+    let markers = TargetMarkers::read(root);
+    let TargetMarkers {
+        has_n3ds_dir,
+        has_boot_firm,
+        has_a9lh_payload,
+        has_reinand_files,
+        m3_has_sakura,
+        m3_has_sakura_or_shim,
+        m3_has_ysmenu,
+        dspico_has_picoboot,
+        dspico_has_loader,
+        is_uf2_bootloader,
+        ..
+    } = markers;
     let boot_firm_path = root.join("boot.firm");
-    let has_boot_firm = boot_firm_path.is_file();
     let has_boot_3dsx = root.join("boot.3dsx").is_file();
     let has_luma_config =
         root.join("luma/config.ini").is_file() || root.join("luma/config.bin").is_file();
@@ -937,9 +1060,7 @@ pub fn inspect_card_for_target(
     let has_finalize_script = root.join("gm9/scripts/finalize.gm9").is_file();
     let has_nand_backup = detect_nand_backup(root);
 
-    let has_a9lh_payload = root.join("arm9loaderhax.bin").is_file();
     let has_ctrbootmanager = root.join("boot.cfg").is_file();
-    let has_reinand_files = root.join("ReiNand.dat").is_file() || root.join("rei").is_dir();
 
     let mut menuhax_region: Option<Region> = None;
     let mut menuhax_model: Option<ConsoleModel> = None;
@@ -961,7 +1082,7 @@ pub fn inspect_card_for_target(
         }
     }
 
-    let has_menuhax_files = has_menuhax_ropbin || root.join("menuhax_padcfg.bin").is_file();
+    let has_menuhax_files = has_menuhax_ropbin || markers.has_menuhax_config;
     let luma_version = if has_boot_firm {
         read_luma_version(&boot_firm_path)
     } else {
@@ -990,20 +1111,10 @@ pub fn inspect_card_for_target(
     let legacy_clutter = scan_legacy_clutter(root, has_boot_firm && has_luma_config);
 
     // M3DS Real & DSpico / UF2 markers
-    let m3_has_sakura = root.join("SYSTEM/G003_gba.gb").is_file()
-        || root.join("SYSTEM/font").is_dir()
-        || root.join("SYSTEM/menu.eng").is_file()
-        || root.join("SYSTEM/m3sakura.dat").is_file();
-    let m3_has_sakura_or_shim = m3_has_sakura || root.join("SYSTEM/g6dsload.eng").is_file();
-    let m3_has_ysmenu =
-        root.join("TTMenu/m3dldi.dat").is_file() || root.join("YSMenu.nds").is_file();
     let m3_has_pico = root.join("_picoboot.nds").is_file()
         && root.join("_pico/picoLoader9.bin").is_file()
         && m3_has_sakura_or_shim;
 
-    let dspico_has_picoboot = root.join("_picoboot.nds").is_file();
-    let dspico_has_loader = root.join("_pico/picoLoader7.bin").is_file()
-        && root.join("_pico/picoLoader9.bin").is_file();
     let has_akmenu = root.join("_nds/akmenunext").is_dir();
 
     let (detected_kernels, detected_kernel_paths) = scan_detected_kernels(root);
@@ -1011,61 +1122,15 @@ pub fn inspect_card_for_target(
     let legacy_m3_dot0_saves = scan_legacy_m3_dot0_saves(root);
 
     let info_uf2_path = root.join("INFO_UF2.TXT");
-    let is_uf2_bootloader = info_uf2_path.is_file();
     let uf2_board_info = if is_uf2_bootloader {
         read_uf2_board_info(&info_uf2_path)
     } else {
         None
     };
 
-    let is_3ds_card =
-        has_n3ds_dir || has_boot_firm || has_reinand_files || has_a9lh_payload || has_menuhax_files;
+    let is_3ds_card = markers.is_console() || has_menuhax_ropbin;
 
-    let detected_target = if is_uf2_bootloader {
-        DeviceTarget::DspicoUf2
-    } else if is_3ds_card {
-        DeviceTarget::Nintendo3ds
-    } else if root.join("_dstwo").is_dir() {
-        DeviceTarget::SupercardDstwo
-    } else if root.join("_dsone").is_dir()
-        || root.join("SCFW.SC").is_file()
-        || root.join("scfw.sc").is_file()
-    {
-        DeviceTarget::SupercardDsone
-    } else if root.join("R4iMenu").is_dir() {
-        DeviceTarget::DsttiDemon
-    } else if root.join("__aio").is_dir() {
-        DeviceTarget::Acekard2i
-    } else if root.join("sg_system").is_dir() {
-        DeviceTarget::Stargate3ds
-    } else if root.join("EDGE.DAT").is_file() || root.join("update.evo").is_file() {
-        DeviceTarget::CyclodsEdge
-    } else if root.join("ezds.dat").is_file() {
-        DeviceTarget::EzflashParallel
-    } else if m3_has_sakura_or_shim || m3_has_ysmenu {
-        DeviceTarget::M3dsReal
-    } else if root.join("TTMenu").is_dir()
-        && (root.join("R4.dat").is_file() || root.join("r4.dat").is_file())
-    {
-        DeviceTarget::DsttiDemon
-    } else if root.join("TTMenu").is_dir()
-        || root.join("TTMenu.dat").is_file()
-        || root.join("ttmenu.dat").is_file()
-    {
-        DeviceTarget::DsttiClone
-    } else if (root.join("_picoboot.nds").is_file() && root.join("_ds_menu.dat").is_file())
-        || (root.join("__rpg").is_dir() && root.join("_DSMENU.DAT").is_file())
-    {
-        DeviceTarget::Ace3dsR4ils
-    } else if root.join("__rpg").is_dir() && root.join("akmenu4.nds").is_file() {
-        DeviceTarget::Bl2ckClone
-    } else if dspico_has_picoboot || dspico_has_loader {
-        DeviceTarget::DspicoSd
-    } else if root.join("__rpg").is_dir() {
-        DeviceTarget::Ace3dsR4ils
-    } else {
-        DeviceTarget::Unknown
-    };
+    let detected_target = markers.target(root, has_menuhax_ropbin);
 
     let target = match target_override {
         Some(t) if t != DeviceTarget::Unknown => t,
@@ -1635,6 +1700,21 @@ mod tests {
     }
 
     #[test]
+    fn console_selection_preserves_the_volume_target() {
+        let card = tempdir().unwrap();
+        fs::create_dir(card.path().join("Nintendo 3DS")).unwrap();
+        fs::write(card.path().join("_picoboot.nds"), b"").unwrap();
+        assert_eq!(detect_card_target(card.path()), DeviceTarget::Nintendo3ds);
+        let report = serde_json::to_value(inspect_card(card.path()).unwrap()).unwrap();
+        assert_eq!(report["target"], "nintendo_3ds");
+        assert_eq!(report["detected_target"], "nintendo_3ds");
+        for name in ["nintendo3ds", "nintendo_3ds"] {
+            let target: DeviceTarget = serde_json::from_value(name.into()).unwrap();
+            assert_eq!(target, DeviceTarget::Nintendo3ds);
+        }
+    }
+
+    #[test]
     fn empty_card_requires_positive_evidence() {
         let card = tempdir().unwrap();
         let root = card.path();
@@ -1788,7 +1868,11 @@ mod tests {
         )
         .unwrap();
         fs::create_dir_all(dir.path().join("luma")).unwrap();
-        fs::write(dir.path().join("luma/config.ini"), b"autoboot_emunand = 0\n").unwrap();
+        fs::write(
+            dir.path().join("luma/config.ini"),
+            b"autoboot_emunand = 0\n",
+        )
+        .unwrap();
         fs::create_dir_all(dir.path().join("3ds/Aura")).unwrap();
         fs::write(dir.path().join("3ds/Aura/Aura.3dsx"), b"3DSX").unwrap();
         fs::create_dir_all(dir.path().join("cias")).unwrap();

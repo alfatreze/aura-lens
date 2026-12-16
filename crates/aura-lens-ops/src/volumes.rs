@@ -1,3 +1,6 @@
+mod media;
+use aura_lens_core::{DeviceTarget, inspect::detect_card_target};
+pub use media::MediaKind;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
@@ -12,71 +15,22 @@ pub struct VolumeInfo {
     pub total_bytes: u64,
     pub available_bytes: u64,
     pub is_removable: bool,
+    #[serde(default)]
+    pub media_kind: MediaKind,
     pub has_3ds_markers: bool,
-    pub detected_target: String,
+    pub detected_target: DeviceTarget,
 }
 
-fn detect_volume_target(root: &Path, volume_name: &str) -> &'static str {
-    if root.join("INFO_UF2.TXT").is_file() || volume_name.eq_ignore_ascii_case("RPI-RP2") {
-        return "dspico_uf2";
+fn detect_volume_target(root: &Path, volume_name: &str, kind: MediaKind) -> DeviceTarget {
+    if kind.fixed_drive() {
+        return if volume_name.eq_ignore_ascii_case("RPI-RP2") && root.join("INFO_UF2.TXT").is_file()
+        {
+            DeviceTarget::DspicoUf2
+        } else {
+            DeviceTarget::Unknown
+        };
     }
-    if root.join("Nintendo 3DS").is_dir()
-        || root.join("boot.firm").is_file()
-        || root.join("ReiNand.dat").is_file()
-        || root.join("arm9loaderhax.bin").is_file()
-    {
-        return "nintendo_3ds";
-    }
-    if root.join("_dstwo").is_dir() {
-        return "supercard_dstwo";
-    }
-    if root.join("_dsone").is_dir()
-        || root.join("SCFW.SC").is_file()
-        || root.join("scfw.sc").is_file()
-    {
-        return "supercard_dsone";
-    }
-    if root.join("R4iMenu").is_dir() {
-        return "dstti_demon";
-    }
-    if root.join("__aio").is_dir() {
-        return "acekard2i";
-    }
-    if root.join("sg_system").is_dir() {
-        return "stargate3ds";
-    }
-    if root.join("EDGE.DAT").is_file() || root.join("update.evo").is_file() {
-        return "cyclods_edge";
-    }
-    if root.join("ezds.dat").is_file() {
-        return "ezflash_parallel";
-    }
-    if root.join("SYSTEM/g6dsload.eng").is_file()
-        || root.join("TTMenu/m3dldi.dat").is_file()
-        || root.join("YSMenu.nds").is_file()
-    {
-        return "m3ds_real";
-    }
-    if root.join("TTMenu").is_dir()
-        && (root.join("R4.dat").is_file() || root.join("r4.dat").is_file())
-    {
-        return "dstti_demon";
-    }
-    if root.join("TTMenu").is_dir()
-        || root.join("TTMenu.dat").is_file()
-        || root.join("ttmenu.dat").is_file()
-    {
-        return "dstti_clone";
-    }
-    if (root.join("_picoboot.nds").is_file() && root.join("_ds_menu.dat").is_file())
-        || root.join("__rpg").is_dir()
-    {
-        return "ace3ds_r4ils";
-    }
-    if root.join("_picoboot.nds").is_file() || root.join("_pico/picoLoader9.bin").is_file() {
-        return "dspico_sd";
-    }
-    "unknown"
+    detect_card_target(root)
 }
 
 fn should_skip_mount(mount: &Path) -> bool {
@@ -95,6 +49,7 @@ fn should_skip_mount(mount: &Path) -> bool {
 
 /// Lists mounted removable / external volumes (read-only).
 pub fn list_volumes() -> Vec<VolumeInfo> {
+    let media = media::mounted_media();
     let disks = Disks::new_with_refreshed_list();
     let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
     let mut out = Vec::new();
@@ -122,20 +77,22 @@ pub fn list_volumes() -> Vec<VolumeInfo> {
             mount
                 .file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or("SD Card")
+                .unwrap_or("Volume")
                 .to_string()
         } else {
             name
         };
-        let detected_target = detect_volume_target(mount, &display_name);
+        let media_kind = media.get(mount).copied().unwrap_or_default();
+        let detected_target = detect_volume_target(mount, &display_name, media_kind);
         out.push(VolumeInfo {
             name: display_name,
             path: mount.display().to_string(),
             total_bytes: disk.total_space(),
             available_bytes: disk.available_space(),
+            media_kind,
             is_removable: disk.is_removable(),
-            has_3ds_markers: detected_target == "nintendo_3ds",
-            detected_target: detected_target.into(),
+            has_3ds_markers: detected_target == DeviceTarget::Nintendo3ds,
+            detected_target,
         });
     }
 
@@ -155,22 +112,24 @@ pub fn list_volumes() -> Vec<VolumeInfo> {
                 .and_then(|n| n.to_str())
                 .unwrap_or("Volume")
                 .to_string();
-            let detected_target = detect_volume_target(&p, &name);
+            let media_kind = media.get(&p).copied().unwrap_or_default();
+            let detected_target = detect_volume_target(&p, &name, media_kind);
             out.push(VolumeInfo {
                 name,
                 path: p.display().to_string(),
                 total_bytes: 0,
                 available_bytes: 0,
-                is_removable: true,
-                has_3ds_markers: detected_target == "nintendo_3ds",
-                detected_target: detected_target.into(),
+                media_kind,
+                is_removable: !media_kind.fixed_drive(),
+                has_3ds_markers: detected_target == DeviceTarget::Nintendo3ds,
+                detected_target,
             });
         }
     }
 
     out.sort_by(|a, b| {
-        let a_known = a.detected_target != "unknown";
-        let b_known = b.detected_target != "unknown";
+        let a_known = a.detected_target != DeviceTarget::Unknown;
+        let b_known = b.detected_target != DeviceTarget::Unknown;
         b_known.cmp(&a_known).then_with(|| {
             a.name
                 .to_ascii_lowercase()
@@ -238,5 +197,49 @@ pub fn reveal_in_finder(path: &str) -> Result<(), String> {
     #[cfg(not(target_os = "macos"))]
     {
         Err("Reveal in Finder is currently implemented for macOS.".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn backup_drives_are_not_cards_and_labels_do_not_prove_a_role() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(
+            detect_volume_target(root, "N3DS", MediaKind::Sd),
+            DeviceTarget::Unknown
+        );
+        fs::create_dir(root.join("Nintendo 3DS")).unwrap();
+        fs::write(root.join("_picoboot.nds"), b"").unwrap();
+        assert_eq!(
+            detect_volume_target(root, "OTHER", MediaKind::Sd),
+            DeviceTarget::Nintendo3ds
+        );
+        for kind in [
+            MediaKind::Nvme,
+            MediaKind::Ssd,
+            MediaKind::HardDrive,
+            MediaKind::ExternalDrive,
+        ] {
+            assert_eq!(
+                detect_volume_target(root, "BACKUP", kind),
+                DeviceTarget::Unknown
+            );
+            assert_eq!(
+                detect_volume_target(root, "RPI-RP2", kind),
+                DeviceTarget::Unknown
+            );
+        }
+        fs::write(root.join("INFO_UF2.TXT"), b"").unwrap();
+        assert_eq!(
+            detect_volume_target(root, "RPI-RP2", MediaKind::ExternalDrive),
+            DeviceTarget::DspicoUf2
+        );
+        assert_eq!(
+            detect_volume_target(root, "BACKUP", MediaKind::ExternalDrive),
+            DeviceTarget::Unknown
+        );
     }
 }

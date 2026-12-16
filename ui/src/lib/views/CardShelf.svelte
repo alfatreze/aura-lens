@@ -3,7 +3,12 @@
   import { isDsFlashcartTarget, type DeviceTarget } from '../types';
   import Icon from '../ui/Icon.svelte';
 
-  let { onConfirm }: { onConfirm: (target: DeviceTarget) => void } = $props();
+  let { onConfirm, onDismiss, onIdentify, inspected }: {
+    onConfirm: (target: DeviceTarget) => void;
+    onDismiss: () => void;
+    onIdentify: () => void;
+    inspected: boolean;
+  } = $props();
   let flashcart = $state(false);
   let choice = $state<HardwareSetupOption | undefined>();
   let filter = $state('');
@@ -45,20 +50,31 @@
   </section>
 {:else}
   <section class="shelf view-enter">
-    <h2>What would you like to set up?</h2>
-    <p>Choose where this empty card will go. Nothing will be written yet.</p>
+    <h2>What would you like to do?</h2>
+    <p>Lens didn’t recognize a setup here. Any files already on this volume are unchanged.</p>
     <div class="options">
-      <button onclick={() => choice = HARDWARE_SETUP_OPTIONS.find(o => o.target === 'nintendo_3ds')}>
-        <img src="/devices/console.svg" alt="" />
-        <strong>Nintendo 3DS</strong>SD card inside the console
-        <span>Prepare console SD <Icon name="chevron-right" /></span>
+      <button onclick={onDismiss}>
+        <div class="icon"><Icon name="shield-check" size={80} /></div>
+        <strong>Do nothing</strong>Leave everything as it is
+        <span>Dismiss <Icon name="chevron-right" /></span>
       </button>
       <button onclick={() => flashcart = true}>
         <img src="/devices/flashcart.svg" alt="" />
-        <strong>DS flashcart</strong>microSD inside a cartridge
-        <span>Choose a flashcart <Icon name="chevron-right" /></span>
+        <strong>Set up a new card</strong>For a DS flashcart or linker
+        <span>Choose a model <Icon name="chevron-right" /></span>
       </button>
     </div>
+    <details open={inspected}>
+      <summary>Advanced</summary>
+      {#if inspected}
+        <p role="status">No supported setup found after inspection.</p>
+      {:else}
+        <button onclick={onIdentify}><Icon name="search" /> Identify card</button>
+      {/if}
+      <button onclick={() => choice = HARDWARE_SETUP_OPTIONS.find(o => o.target === 'nintendo_3ds')}>
+        Set up a Nintendo 3DS console SD
+      </button>
+    </details>
   </section>
 {/if}
 
@@ -70,11 +86,16 @@
   button,input {font:inherit;color:inherit;border:none;border-radius:12px}
   button {cursor:pointer;background:transparent}
   .options,.models {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px;margin:32px auto}
-  .options button {display:flex;flex-direction:column;align-items:center;background:#eae8ff;color:#192321;padding:28px 16px;border-radius:20px;gap:6px}
+  .options button {display:flex;flex-direction:column;align-items:center;background:#e6eeea;color:#192321;padding:28px 16px;border-radius:20px;gap:6px}
   .options button+button {background:#ffe5d4}
-  .options img {width:clamp(135px,21vh,197px);margin-bottom:10px}
+  .options img,.icon {width:clamp(112px,17vh,166px);aspect-ratio:1;margin-bottom:10px}
+  .icon {display:grid;place-items:center;color:#476357}
+  details {color:var(--text-secondary);font-size:14px}
+  summary {cursor:pointer;width:fit-content;margin:auto}
+  details button {display:flex;align-items:center;gap:6px;margin:10px auto 0;padding:6px 12px}
+  details button:hover {text-decoration:underline}
   .options strong {font-size:22px;letter-spacing:-.03em}
-  span,.primary {display:flex;align-items:center;gap:14px;font-weight:600;margin-top:24px;color:#4337aa}
+  span,.primary {display:flex;align-items:center;gap:14px;font-weight:600;margin-top:24px;color:#345b46}
   .options button+button span {color:#963d14}
   .options button:hover,.models button:hover {box-shadow:inset 0 0 0 2px var(--accent)}
   .choice {max-width:580px}

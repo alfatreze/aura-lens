@@ -10,16 +10,23 @@ Run `npm ci` in `ui` if dependencies are missing, then `npm run preview:offline`
 | --- | --- |
 | N3DS | Inspect the summary, library, profiles, software and warnings. Try Back up card as a separate task. |
 | PICO | Switch to a flashcart. Check the startup menu and Lumen Switcher. |
-| UNTITLED | Choose console SD or flashcart. Confirm a model, choose a setup, then follow the guide. |
-| ARCHIVE | See a card with existing files and no known device markers. Review files before identifying hardware. |
+| UNTITLED | Choose Do nothing or Set up a new card. Match a flashcart or linker, confirm the model and follow the guide. |
+| ARCHIVE | Check the same choices with files present. Expand Advanced for Identify card or console SD setup. |
+| EXTERNAL | Expand Other drives. A fixed drive has no card actions. |
 | RPI-RP2 | See USB firmware without SD library, player or backup actions. |
 | Send via Wi-Fi | Choose a receiving console separately from the mounted card. |
 
 The browser simulates operations and does not persist card changes. The native app uses the existing device APIs and can write to real cards after confirmation.
 
+## Device selection
+
+On macOS, Lens matches each mount to its storage device by BSD identifier. An enclosure that hides its storage technology can appear as External drive. A generic USB reader can appear as USB storage. Volume labels and capacity do not establish device type.
+
+The drive list and inspection share target detection and serialization. Initial detection checks known paths on candidate cards. An unrecognized volume gets no library lookup or full inspection until the user asks for identification or confirms a setup. Dismissing a volume suppresses automatic selection until it disappears from a refresh or is explicitly selected again.
+
 ## Checks
 
-From `ui`, run `npm run check` and `npm test`. The latter renders Svelte views against in-memory fixtures. From the repository root, run `cargo test --locked -p aura-lens-core` with the sibling `aura-core` checkout available. Build the UI before compiling the native app.
+From `ui`, run `npm run check` and `npm test`. The latter renders Svelte views against in-memory fixtures. From the repository root, run `cargo test --locked -p aura-lens-core` with the sibling `aura-core` checkout available. Run the volume tests with `cargo test --locked -p aura-lens-ops --features tokio/rt-multi-thread --lib volumes::`. Build the UI before compiling the native app.
 
 See [Card shortcuts](CARD_SHORTCUTS.md) for the planned combined device inventory.
 

@@ -22,7 +22,7 @@
     stageAura3dsToSd,
     stageLocalUf2,
   } from './lib/api';
-  import { backupTask, device, illustrations, overview, type Task } from './lib/workbench';
+  import { backupTask, device, illustrations, isStorageVolume, preferredVolume, overview, type Task } from './lib/workbench';
   import SetupOptions from './lib/views/SetupOptions.svelte';
   import CardShelf from './lib/views/CardShelf.svelte';
   import Button from './lib/ui/Button.svelte';
@@ -111,11 +111,12 @@
   let mainEl: HTMLElement | undefined = $state();
 
   const selectedVolume = $derived(volumes.find((v) => v.path === selectedPath) ?? null);
+  const cards = $derived(volumes.filter(v => !isStorageVolume(v)));
+  const drives = $derived(volumes.filter(isStorageVolume));
+  let dismissed = $state<string[]>([]);
   const canUseSwitcher = $derived(isDsFlashcartTarget(report?.target));
-  const canUseProfiles = $derived(
-    Boolean(report && report.target !== 'dspico_uf2' && report.target !== 'unknown'),
-  );
-  const canUseBrowse = $derived(Boolean(report && report.target !== 'dspico_uf2'));
+  const canUseProfiles = $derived(report?.target === 'nintendo_3ds' || canUseSwitcher);
+  const canUseBrowse = $derived(canUseProfiles);
 
   function scrollMainToTop() {
     mainEl?.scrollTo({ top: 0, behavior: 'instant' });
@@ -140,8 +141,9 @@
     }
   });
 
-  const info = $derived(device(report?.target ?? 'unknown'));
-  const showShelf = $derived(report?.is_empty && report.target === 'unknown');
+  const info = $derived(device(report?.target ?? 'unknown', selectedVolume?.media_kind));
+  const showShelf = $derived(!selectedPlan && !choosingSetup && !inspectError && !!selectedPath &&
+    (report ? report.target === 'unknown' : !targetOverride && selectedVolume?.detected_target === 'unknown'));
   const targetName = $derived(selectedVolume?.name ?? selectedPath?.split('/').filter(Boolean).pop() ?? 'Folder');
   const busy = $derived(scanning || backupBusy || executing || fetchingUpstream || planning || ejecting || auraStageBusy);
   let request = 0;
@@ -149,11 +151,23 @@
   let confirmAura = $state(false);
   let ejected = $state(false);
 
+  function dismissVolume() {
+    if (!selectedPath || busy) return;
+    dismissed = [...dismissed, selectedPath];
+    selectedPath = null;
+    report = null;
+    targetOverride = null;
+    activeTab = 'summary';
+    inventory = null;
+    inventoryRequest++;
+    browsing = false;
+    ejectMessage = null;
+  }
+
   async function beginSetup(target: DeviceTarget) {
-    if (!selectedPath || !showShelf || busy) return;
+    if (!selectedPath || !showShelf || busy || !(isDsFlashcartTarget(target) || target === 'nintendo_3ds')) return;
     await selectCard(selectedPath, target);
-    if (report?.is_empty && report.target === target) choosingSetup = true;
-    else if (selectedPath) await selectCard(selectedPath, null, true);
+    if (report?.target === target && report.detected_target === 'unknown') choosingSetup = true;
   }
 
   function exitGuide() {
@@ -162,7 +176,7 @@
     inspectError = null;
     stepIndex = 0;
     activeTab = 'summary';
-    if (choosingSetup && selectedPath) {
+    if (!ejected && selectedPath && (choosingSetup || (targetOverride && report?.detected_target === 'unknown'))) {
       choosingSetup = false;
       void selectCard(selectedPath, null, true);
     } else if (ejected) {
@@ -179,7 +193,8 @@
       inspectError = null;
       const wasMounted = selectedVolume !== null;
       volumes = list;
-      if (wasMounted && !list.some(v => v.path === selectedPath) && !selectedPlan) {
+      dismissed = dismissed.filter(path => list.some(v => v.path === path));
+      if (wasMounted && !cards.some(v => v.path === selectedPath) && !selectedPlan) {
         selectedPath = null;
         report = null;
         inventory = null;
@@ -191,8 +206,7 @@
       if (autoSelect && selectedVolume) {
         await selectCard(selectedVolume.path, null, true);
       } else if (autoSelect && !selectedPath) {
-        const preferred =
-          list.find((v) => v.detected_target && v.detected_target !== 'unknown') ?? list[0];
+        const preferred = preferredVolume(list.filter(v => !dismissed.includes(v.path)));
         if (preferred) {
           await selectCard(preferred.path);
         }
@@ -204,7 +218,12 @@
     }
   }
 
-  async function selectCard(path: string, overrideArg?: DeviceTarget | null, reset = false) {
+  async function selectCard(path: string, overrideArg?: DeviceTarget | null, reset = false, identify = false) {
+    if (drives.some(v => v.path === path)) {
+      ejectMessage = 'Select a card or a folder inside the drive. This volume is an external drive.';
+      return;
+    }
+    dismissed = dismissed.filter(p => p !== path);
     const id = ++request;
     const switchingCard = path !== selectedPath;
     const nextOverride = overrideArg !== undefined ? overrideArg : switchingCard ? null : targetOverride;
@@ -239,8 +258,22 @@
       browseError = null;
     }
     try {
+      // Listing checks only known markers. Deeper inspection needs an explicit choice.
+      if (!nextOverride && !identify && selectedVolume?.detected_target === 'unknown' && !selectedPlan) {
+        report = null;
+        return;
+      }
       const result = await inspectCard(path, nextOverride);
       if (id !== request) return;
+      if (result.target !== 'unknown' && result.target !== 'nintendo_3ds' &&
+          result.target !== 'dspico_uf2' && !isDsFlashcartTarget(result.target)) {
+        throw new Error('Unsupported device type. Refresh drives to try again.');
+      }
+      if (nextOverride && result.detected_target !== 'unknown' && result.detected_target !== nextOverride &&
+          (selectedVolume?.detected_target === 'unknown' || result.is_3ds_card || nextOverride === 'nintendo_3ds')) {
+        targetOverride = null;
+        throw new Error('The detected setup differs from your selection. Refresh drives to check the card.');
+      }
       if (selectedVolume?.detected_target === 'dspico_uf2' && !result.is_uf2_bootloader) {
         throw new Error('USB firmware volume could not be verified. Reconnect it and refresh drives.');
       }
@@ -254,7 +287,7 @@
       if (ejected) ejectMessage = null;
       ejected = false;
       report = result;
-      if (activeTab === 'browse' && report.target !== 'dspico_uf2') {
+      if (activeTab === 'browse' && canUseBrowse) {
         void loadInventory(path);
       }
     } catch (e) {
@@ -282,6 +315,7 @@
   }
 
   function handleOpenBrowse() {
+    if (!canUseBrowse) return;
     selectedPlan = null;
     activeTab = 'browse';
     if (selectedPath && !inventory && !browsing) {
@@ -551,21 +585,34 @@
         </button>
       </div>
       <nav aria-label="Connected devices">
-        {#each volumes as vol (vol.path)}
+        {#each cards as vol (vol.path)}
           {@const active = vol.path === selectedPath && activeTab !== 'push3ds'}
-          {@const info = device(vol.path === selectedPath && report ? report.target : vol.detected_target)}
+          {@const info = device(vol.path === selectedPath && report ? report.target : vol.detected_target, vol.media_kind)}
           <button class="volume" class:active aria-current={active ? 'page' : undefined}
             title={vol.path} disabled={busy} onclick={() => selectCard(vol.path, null, true)}>
-            <img src={illustrations[info.art]} alt="" />
+            {#if info.art}<img src={illustrations[info.art]} alt="" />{:else}<Icon name="hard-drive" size={40} />{/if}
             <span><strong>{info.role}</strong>
               <small>{vol.name}{vol.total_bytes ? ' · ' + formatBytes(vol.total_bytes) : ''}</small>
             </span>
           </button>
         {:else}
-          <p class="muted">{scanning ? 'Checking drives…' : 'No drives connected'}</p>
+          <p class="muted">{scanning ? 'Checking drives…' : 'No cards connected'}</p>
         {/each}
         <button class="utility" disabled={busy} onclick={handleChooseFolder}><Icon name="folder"/> Open folder…</button>
       </nav>
+      {#if drives.length}
+        <details class="other-drives">
+          <summary>Other drives ({drives.length})</summary>
+          {#each drives as drive (drive.path)}
+            <div class="volume" title={drive.path}>
+              <Icon name="hard-drive" size={32} />
+              <span><strong>{device('unknown', drive.media_kind).role}</strong>
+                <small>{drive.name}{drive.total_bytes ? ' · ' + formatBytes(drive.total_bytes) : ''}</small>
+              </span>
+            </div>
+          {/each}
+        </details>
+      {/if}
       <div class="rail-head">Other connections</div>
       <button class="utility" class:active={activeTab === 'push3ds'} disabled={busy}
         onclick={() => activeTab = 'push3ds'}><Icon name="wifi"/> Send via Wi-Fi</button>
@@ -583,14 +630,24 @@
       </header>
     {:else if activeTab === 'push3ds'}
       <header><div><h1>Send via Wi-Fi</h1><p>Choose the receiving 3DS in Aura.</p></div></header>
+    {:else if showShelf}
+      <header>
+        <div>
+          <h1>{targetName}</h1>
+          <p>{selectedVolume ? info.role : 'Folder'}{selectedVolume?.total_bytes ? '　/　' + formatBytes(selectedVolume.total_bytes) : ''}</p>
+        </div>
+        {#if selectedVolume}
+          <div class="controls"><button aria-label="Eject volume" title="Eject volume" disabled={busy} onclick={handleEject}><Icon name="eject"/></button></div>
+        {/if}
+      </header>
     {:else if report}
       <header>
         <div>
-          <h1>{showShelf ? 'Empty card' : info.title}</h1>
+          <h1>{info.title}</h1>
           <p title={selectedPath ?? ''}>{info.role}　/　{targetName}{selectedVolume?.total_bytes ? '　/　' + formatBytes(selectedVolume.total_bytes) : ''}</p>
         </div>
         <div class="controls">
-          {#if !report.is_uf2_bootloader && report.target !== 'dspico_uf2' && !showShelf}
+          {#if !report.is_uf2_bootloader && report.target !== 'dspico_uf2'}
             <button class="black" disabled={busy} onclick={() => handleSelectPlan(backupTask)}>Back up card</button>
           {/if}
           <button aria-label="Rescan card" title="Rescan card" disabled={busy} onclick={() => selectCard(report!.card_path, null, true)}><Icon name="refresh"/></button>
@@ -599,20 +656,18 @@
           {/if}
         </div>
       </header>
-      {#if !showShelf}
         <nav class="tabs" aria-label="Card tools">
           <button class:chosen={activeTab === 'summary'} onclick={() => activeTab = 'summary'}>Summary</button>
           {#if canUseBrowse}<button class:chosen={activeTab === 'browse'} onclick={handleOpenBrowse}>Library</button>{/if}
           {#if canUseProfiles}<button class:chosen={activeTab === 'profiles'} onclick={() => activeTab = 'profiles'}>Profiles</button>{/if}
           {#if canUseSwitcher}<button class:chosen={activeTab === 'switcher'} onclick={() => activeTab = 'switcher'}>Lumen Switcher</button>{/if}
           <button class:chosen={activeTab === 'overview'} onclick={() => activeTab = 'overview'}>
-            {report.target === 'dspico_uf2' ? 'Firmware' : report.target === 'unknown' ? 'Identify' : 'Software'}
+            {report.target === 'dspico_uf2' ? 'Firmware' : 'Software'}
           </button>
-          {#if report.is_empty}
+          {#if report.detected_target === 'unknown'}
             <button onclick={() => selectCard(report!.card_path, null, true)}>Change setup</button>
           {/if}
         </nav>
-      {/if}
     {/if}
     {#if ejectMessage && !selectedPlan}<p role="status" class="notice info">{ejectMessage}</p>{/if}
     {#if !selectedPlan && activeTab === 'push3ds'}
@@ -627,7 +682,7 @@
           variant="secondary"
           size="xs"
           loading={scanning}
-          onclick={() => (selectedPath ? selectCard(selectedPath) : refreshVolumes(true))}
+          onclick={() => (selectedPath ? selectCard(selectedPath, null, true, true) : refreshVolumes(true))}
         >
           {#if !scanning}
             <Icon name="refresh" size={13} />
@@ -638,8 +693,13 @@
     {:else if scanning && !report}
       <div class="activity-banner">
         <Spinner size={16} />
-        <span>Scanning SD card…</span>
+        <span>Checking volume…</span>
       </div>
+    {:else if showShelf}
+      {#key selectedPath}
+        <CardShelf onConfirm={beginSetup} onDismiss={dismissVolume} inspected={!!report}
+          onIdentify={() => selectedPath && selectCard(selectedPath, null, true, true)} />
+      {/key}
     {:else if !report}
       <section class="card empty-state view-enter">
         <img src="/previews/step-empty-card.svg" alt="SD card and USB flashcart ready" width="280" height="122" />
@@ -662,15 +722,11 @@
       </section>
     {:else if choosingSetup}
       <SetupOptions {report} onPlan={handleSelectPlan} onMore={() => choosingSetup = false} />
-    {:else if !selectedPlan && showShelf}
-      {#key report.card_path}
-        <CardShelf onConfirm={beginSetup} />
-      {/key}
     {:else if !selectedPlan && activeTab === 'summary'}
       {@const status = overview(report)}
       <section class="summary view-enter" data-device={info.art}>
         <div class="hero">
-          <img src={illustrations[info.art]} alt="" />
+          {#if info.art}<img src={illustrations[info.art]} alt="" />{/if}
           <div>
             <h2>{status.title}</h2><p>{status.description}</p>
             <button class="primary" onclick={() => activeTab = 'overview'}>{status.action}</button>
@@ -851,7 +907,10 @@
   .volume strong {font-size:16px;letter-spacing:-.02em}
   .volume small {display:block;color:var(--note);font-weight:500;overflow-wrap:anywhere;font-size:12px}
   .utility {font-size:14px;padding:12px 14px}
-  .volume:hover,.utility:hover {background:var(--paper)}
+  .other-drives {margin:14px 11px 0;color:var(--note);font-size:14px}
+  .other-drives summary {cursor:pointer}
+  .other-drives .volume {padding:8px 0}
+  button.volume:hover,.utility:hover {background:var(--paper)}
   .volume.active,.utility.active,.black {background:#192321;color:white}
   .volume.active small {color:#b3f5c9}
   .spacer {flex:1;min-height:28px}

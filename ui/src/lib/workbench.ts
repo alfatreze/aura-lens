@@ -1,5 +1,5 @@
 import { hardwareOptionForTarget, type ProposedPlan } from './plans';
-import type { CardReport, DeviceTarget } from './types';
+import { isDsFlashcartTarget, type CardReport, type DeviceTarget, type MediaKind, type VolumeInfo } from './types';
 
 export type Task = Pick<ProposedPlan, 'id' | 'title' | 'steps'>;
 export const backupTask: Task = {
@@ -16,21 +16,29 @@ export const illustrations = {
   usb: '/devices/usb.svg',
 };
 
-export function device(t: DeviceTarget): { role: string; title: string; art: keyof typeof illustrations } {
-  switch (t) {
-    case 'nintendo_3ds': return { role: 'Console SD', title: 'Nintendo 3DS', art: 'console' };
-    case 'dspico_uf2': return { role: 'USB firmware', title: 'DSpico USB firmware', art: 'usb' };
-    case 'unknown': return { role: 'SD card', title: 'Unidentified card', art: 'card' };
-    default: return { role: 'DS flashcart', title: hardwareOptionForTarget(t)?.title ?? 'DS flashcart', art: 'flashcart' };
-  }
+const mediaNames: Record<MediaKind, string> = {
+  sd: 'SD card', nvme: 'NVMe SSD', ssd: 'SSD', hard_drive: 'Hard drive',
+  external_drive: 'External drive', usb_storage: 'USB storage', unknown: 'Volume',
+};
+
+export function isStorageVolume(v: VolumeInfo) {
+  return v.detected_target !== 'dspico_uf2' && ['nvme', 'ssd', 'hard_drive', 'external_drive'].includes(v.media_kind);
+}
+
+export function preferredVolume(volumes: VolumeInfo[]) {
+  const available = volumes.filter(v => !isStorageVolume(v));
+  return available.find(v => v.detected_target !== 'unknown') ?? available.find(v => v.media_kind === 'sd');
+}
+
+export function device(t: DeviceTarget, kind: MediaKind = 'unknown'): { role: string; title: string; art: keyof typeof illustrations | null } {
+  if (t === 'nintendo_3ds') return { role: 'Console SD', title: 'Nintendo 3DS', art: 'console' };
+  if (t === 'dspico_uf2') return { role: 'USB firmware', title: 'DSpico USB firmware', art: 'usb' };
+  if (isDsFlashcartTarget(t)) return { role: 'DS flashcart', title: hardwareOptionForTarget(t)?.title ?? 'DS flashcart', art: 'flashcart' };
+  const label = mediaNames[kind] ?? 'Volume';
+  return { role: label, title: label, art: kind === 'sd' ? 'card' : null };
 }
 
 export function overview(r: CardReport) {
-  if (r.target === 'unknown') return {
-    title: 'Which device uses this card?',
-    description: 'Lens found no recognizable hardware markers. Review the files or back up this card before choosing a model.',
-    action: 'Identify hardware',
-  };
   if (r.target === 'dspico_uf2') return {
     title: 'USB bootloader', description: r.uf2_board_info || 'Check the board before choosing firmware.',
     action: 'Review firmware',

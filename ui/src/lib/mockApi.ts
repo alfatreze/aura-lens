@@ -22,7 +22,7 @@ import type {
 
 export const MOCK_VOLUMES: VolumeInfo[] = [
   {
-    name: 'N3DS',
+    name: 'N3DS', media_kind: 'sd',
     path: '/Volumes/N3DS-MOCK',
     total_bytes: 62277025792,
     available_bytes: 31138512896,
@@ -31,14 +31,15 @@ export const MOCK_VOLUMES: VolumeInfo[] = [
     detected_target: 'nintendo_3ds',
   },
   ...([
-    ['PICO', 'dspico_sd', 32, 18],
-    ['UNTITLED', 'unknown', 32, 32],
-    ['RPI-RP2', 'dspico_uf2', 0, 0],
-    ['ARCHIVE', 'unknown', 16, 7],
-  ] as const).map(([name, detected_target, total, free]) => ({
-    name, path: `/Volumes/${name}-MOCK`, detected_target,
+    ['PICO', 'dspico_sd', 32, 18, 'sd'],
+    ['UNTITLED', 'unknown', 32, 32, 'sd'],
+    ['RPI-RP2', 'dspico_uf2', 0, 0, 'usb_storage'],
+    ['ARCHIVE', 'unknown', 16, 7, 'usb_storage'],
+    ['EXTERNAL', 'unknown', 3726, 950, 'external_drive'],
+  ] as const).map(([name, detected_target, total, free, media_kind]) => ({
+    name, media_kind, path: `/Volumes/${name}-MOCK`, detected_target,
     total_bytes: total * 2 ** 30, available_bytes: free * 2 ** 30,
-    is_removable: true, has_3ds_markers: false,
+    is_removable: media_kind !== 'external_drive', has_3ds_markers: false,
   })),
 ];
 
