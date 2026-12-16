@@ -181,6 +181,16 @@ pub struct CardReport {
     pub legacy_m3_dot0_saves: Vec<String>,
     pub cfw: CfwKind,
     pub luma_version: Option<String>,
+    #[serde(default)]
+    pub godmode9_version: Option<String>,
+    #[serde(default)]
+    pub has_aura_3dsx: bool,
+    #[serde(default)]
+    pub has_aura_cia_staged: bool,
+    #[serde(default)]
+    pub has_aura_cia_installed: bool,
+    #[serde(default)]
+    pub has_aura_twl_bridge: bool,
     pub has_boot_firm: bool,
     pub has_boot_3dsx: bool,
     pub has_luma_config: bool,
@@ -270,6 +280,37 @@ fn read_luma_version(boot_firm: &Path) -> Option<String> {
     parse_luma_version_from_bytes(&bytes)
 }
 
+/// Scans `GodMode9.firm` bytes for an ASCII `"GodMode9 v<version>"` string.
+pub fn parse_godmode9_version_from_bytes(bytes: &[u8]) -> Option<String> {
+    const PREFIX: &[u8] = b"GodMode9 v";
+    let mut offset = 0usize;
+    while let Some(pos) = bytes[offset..]
+        .windows(PREFIX.len())
+        .position(|w| w == PREFIX)
+    {
+        let start = offset + pos + PREFIX.len();
+        let rest = &bytes[start..];
+        let mut ver = String::new();
+        for &b in rest.iter().take(24) {
+            if b.is_ascii_alphanumeric() || b == b'.' || b == b'-' {
+                ver.push(b as char);
+            } else {
+                break;
+            }
+        }
+        if ver.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            return Some(ver);
+        }
+        offset = offset + pos + 1;
+    }
+    None
+}
+
+fn read_godmode9_version(gm9_firm: &Path) -> Option<String> {
+    let bytes = fs::read(gm9_firm).ok()?;
+    parse_godmode9_version_from_bytes(&bytes)
+}
+
 fn parse_menuhax_ropbin(filename: &str) -> (Option<Region>, Option<ConsoleModel>) {
     let lower = filename.to_ascii_lowercase();
     if !lower.starts_with("ropbinpayload_menuhax_") || !lower.ends_with(".bin") {
@@ -305,6 +346,7 @@ fn parse_menuhax_ropbin(filename: &str) -> (Option<Region>, Option<ConsoleModel>
 fn classify_homebrew_app(name: &str) -> (AppCategory, &'static str) {
     let lower = name.trim_end_matches(".3dsx").to_ascii_lowercase();
     match lower.as_str() {
+        "aura" => (AppCategory::Modern, "Aura 3DS Glass Prism Launcher"),
         "universal-updater" => (AppCategory::Modern, "On-console homebrew & CFW updater"),
         "checkpoint" => (AppCategory::Modern, "Modern 3DS/DS save manager"),
         "anemone3ds" => (AppCategory::Modern, "Modern theme & splash manager"),
@@ -487,6 +529,7 @@ fn scan_installed_modern_titles(root: &Path, id0_folders: &[Id0Entry]) -> Vec<St
                     continue;
                 }
                 let title_name = match low_id.as_str() {
+                    "000a0a00" => Some("Aura"),
                     "04391700" => Some("Universal-Updater"),
                     "0bcfff00" => Some("Checkpoint"),
                     "0bafe000" | "000afe00" => Some("Anemone3DS"),
@@ -880,7 +923,12 @@ pub fn inspect_card_for_target(
         root.join("luma/config.ini").is_file() || root.join("luma/config.bin").is_file();
     let luma_autoboot_emunand = detect_luma_autoboot_emunand(root);
     let has_boot9strap_files = root.join("boot9strap/boot9strap.firm").is_file();
-    let has_godmode9 = root.join("luma/payloads/GodMode9.firm").is_file();
+    let gm9_firm_path = root.join("luma/payloads/GodMode9.firm");
+    let has_godmode9 = gm9_firm_path.is_file();
+    let has_aura_3dsx =
+        root.join("3ds/Aura/Aura.3dsx").is_file() || root.join("3ds/Aura.3dsx").is_file();
+    let has_aura_cia_staged = root.join("cias/Aura.cia").is_file();
+    let has_aura_twl_bridge = root.join("_aura/AURA_TWL_BRIDGE.nds").is_file();
     let has_finalize_staged = root.join("finalize.romfs").is_file()
         && root.join("luma/payloads/x_finalize_helper.firm").is_file();
     let has_finalize_script = root.join("gm9/scripts/finalize.gm9").is_file();
@@ -916,6 +964,11 @@ pub fn inspect_card_for_target(
     } else {
         None
     };
+    let godmode9_version = if has_godmode9 {
+        read_godmode9_version(&gm9_firm_path)
+    } else {
+        None
+    };
 
     let (id0_folders, extdata_region) = scan_id0_folders(root);
     let region = menuhax_region.or(extdata_region).unwrap_or(Region::Unknown);
@@ -930,6 +983,7 @@ pub fn inspect_card_for_target(
 
     let homebrew_apps = scan_homebrew_apps(root);
     let installed_modern_titles = scan_installed_modern_titles(root, &id0_folders);
+    let has_aura_cia_installed = installed_modern_titles.iter().any(|t| t == "Aura");
     let legacy_clutter = scan_legacy_clutter(root, has_boot_firm && has_luma_config);
 
     // M3DS Real & DSpico / UF2 markers
@@ -1116,8 +1170,21 @@ pub fn inspect_card_for_target(
             }
         }
         RecommendedTrack::LumaUpdate => {
-            let ver = luma_version.as_deref().unwrap_or("unknown version");
-            format!("Modern Luma3DS ({ver}) setup detected. Ready for Luma3DS / GodMode9 updates.")
+            let luma_ver = luma_version
+                .as_deref()
+                .map(|v| format!("v{v}"))
+                .unwrap_or_else(|| "installed".into());
+            let gm9_note = match godmode9_version.as_deref() {
+                Some(v) => format!(" + GodMode9 v{v}"),
+                None if has_godmode9 => " + GodMode9".into(),
+                None => String::new(),
+            };
+            let aura_note = if has_aura_3dsx || has_aura_cia_installed {
+                " Aura is on this card."
+            } else {
+                ""
+            };
+            format!("Modern Luma3DS ({luma_ver}){gm9_note} setup detected.{aura_note}")
         }
     };
 
@@ -1257,6 +1324,11 @@ pub fn inspect_card_for_target(
         legacy_m3_dot0_saves,
         cfw,
         luma_version,
+        godmode9_version,
+        has_aura_3dsx,
+        has_aura_cia_staged,
+        has_aura_cia_installed,
+        has_aura_twl_bridge,
         has_boot_firm,
         has_boot_3dsx,
         has_luma_config,
@@ -1668,5 +1740,55 @@ mod tests {
         fs::write(m3_saves.path().join("Games/Mario.0"), b"save0").unwrap();
         let m3_save_rep = inspect_card(m3_saves.path()).unwrap();
         assert_eq!(m3_save_rep.legacy_m3_dot0_saves, vec!["Games/Mario.0"]);
+    }
+
+    #[test]
+    fn detects_godmode9_version_and_aura_3ds_artifacts() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("boot.firm"), b"Luma3DS v13.3.3 payload").unwrap();
+        fs::create_dir_all(dir.path().join("luma/payloads")).unwrap();
+        fs::write(
+            dir.path().join("luma/payloads/GodMode9.firm"),
+            b"bin GodMode9 v%s placeholder then GodMode9 v2.1.1\0",
+        )
+        .unwrap();
+        fs::create_dir_all(dir.path().join("luma")).unwrap();
+        fs::write(dir.path().join("luma/config.ini"), b"autoboot_emunand = 0\n").unwrap();
+        fs::create_dir_all(dir.path().join("3ds/Aura")).unwrap();
+        fs::write(dir.path().join("3ds/Aura/Aura.3dsx"), b"3DSX").unwrap();
+        fs::create_dir_all(dir.path().join("cias")).unwrap();
+        fs::write(dir.path().join("cias/Aura.cia"), b"CIA").unwrap();
+        fs::create_dir_all(dir.path().join("_aura")).unwrap();
+        fs::write(dir.path().join("_aura/AURA_TWL_BRIDGE.nds"), b"BRIDGE").unwrap();
+        let id0 = "0123456789abcdef0123456789abcdef";
+        let id1 = "fedcba9876543210fedcba9876543210";
+        fs::create_dir_all(
+            dir.path()
+                .join("Nintendo 3DS")
+                .join(id0)
+                .join(id1)
+                .join("title/00040000/000a0a00"),
+        )
+        .unwrap();
+        fs::create_dir_all(
+            dir.path()
+                .join("Nintendo 3DS")
+                .join(id0)
+                .join(id1)
+                .join("title/00040000/04391700"),
+        )
+        .unwrap();
+
+        let report = inspect_card(dir.path()).unwrap();
+        assert_eq!(report.luma_version.as_deref(), Some("13.3.3"));
+        assert_eq!(report.godmode9_version.as_deref(), Some("2.1.1"));
+        assert!(report.has_aura_3dsx);
+        assert!(report.has_aura_cia_staged);
+        assert!(report.has_aura_cia_installed);
+        assert!(report.has_aura_twl_bridge);
+        assert!(report.installed_modern_titles.contains(&"Aura".to_string()));
+        assert_eq!(report.recommended_track, RecommendedTrack::LumaUpdate);
+        assert!(report.summary.contains("GodMode9 v2.1.1"));
+        assert!(report.summary.contains("Aura is on this card"));
     }
 }

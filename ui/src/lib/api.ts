@@ -59,6 +59,7 @@ import type {
   SwitcherConfig,
   SwitcherStatus,
   SyncBoxArtReport,
+  ThreeDsSoftwareStatus,
   UpstreamCheckResult,
   UserProfile,
   VolumeInfo,
@@ -126,6 +127,27 @@ export async function inspectCard(
     cardPath,
     targetOverride: targetOverride && targetOverride !== 'unknown' ? targetOverride : null,
   });
+}
+
+export async function check3dsSoftwareStatus(cardPath: string): Promise<ThreeDsSoftwareStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      aura_state: 'not_installed',
+      aura_detail: 'Aura is not installed on this mock 3DS SD card yet.',
+      aura_outdated_files: [],
+      aura_3dsx_matches: false,
+      aura_cia_matches: false,
+      aura_twl_bridge_matches: false,
+      aura_home_menu_installed: false,
+      luma_installed_version: null,
+      luma_latest_version: null,
+      godmode9_installed_version: null,
+      godmode9_latest_version: null,
+      cfw_state: 'not_installed',
+      cfw_detail: 'Mock legacy CFW card.',
+    };
+  }
+  return invoke<ThreeDsSoftwareStatus>('check_3ds_software_status', { cardPath });
 }
 
 export async function checkUpstreamReleases(

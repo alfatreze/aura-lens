@@ -1,4 +1,11 @@
-import { formatBytes, type CardReport, type DeviceTarget, type MigrationPhaseId } from './types';
+import {
+  formatBytes,
+  type AuraUpdateState,
+  type CardReport,
+  type DeviceTarget,
+  type MigrationPhaseId,
+  type ThreeDsSoftwareStatus,
+} from './types';
 
 export type StepKind = 'backup' | 'console_check' | 'stage_phase' | 'console_action';
 
@@ -50,6 +57,10 @@ export interface ProposedPlan {
   title: string;
   subtitle: string;
   recommended: boolean;
+  isUpToDate?: boolean;
+  updateAvailable?: boolean;
+  statusBadge?: string;
+  ctaLabel?: string;
   isAuraSignature?: boolean;
   signatureBadge?: string;
   auraAction?: 'stage_aura_3ds' | 'open_switcher_aura_lite' | 'open_push_3ds';
@@ -954,15 +965,63 @@ function makeAuraLiteSignaturePlan(sdSupport: string): ProposedPlan {
   };
 }
 
-function makeAura3dsSignaturePlan(): ProposedPlan {
+function makeAura3dsSignaturePlan(
+  report: CardReport,
+  softwareStatus?: ThreeDsSoftwareStatus | null,
+): ProposedPlan {
+  const anyAuraOnSd =
+    report.has_aura_3dsx ||
+    report.has_aura_cia_installed ||
+    report.has_aura_cia_staged ||
+    report.has_aura_twl_bridge;
+  const effectiveState: AuraUpdateState =
+    softwareStatus?.aura_state ?? (anyAuraOnSd ? 'installed_unknown_local' : 'not_installed');
+
+  const isUpToDate = effectiveState === 'up_to_date';
+  const updateAvailable = effectiveState === 'update_available';
+  const isInstalled = effectiveState !== 'not_installed';
+
+  let signatureBadge = 'Aura Preferred · 3DS';
+  let ctaLabel = 'Install Aura';
+  let subtitle =
+    'Native stereoscopic 3D launcher, cover-tinted Glass Prism Hero, worker-thread CIA installer & paired Push v2.';
+  let keyStrength =
+    'Bypass 300-title limit + hardware SMDH icons + Push v2 & pinned QR installer';
+
+  if (effectiveState === 'up_to_date') {
+    signatureBadge = 'Aura · Up to Date';
+    ctaLabel = 'Re-stage Aura';
+    subtitle =
+      softwareStatus?.aura_detail ??
+      'Latest Aura build is already staged on this 3DS SD card (SHA-256 verified).';
+  } else if (effectiveState === 'update_available') {
+    signatureBadge = 'Aura · Update Ready';
+    ctaLabel = 'Update Aura';
+    subtitle =
+      softwareStatus?.aura_detail ?? 'A newer Aura build is ready on your Mac.';
+    if (softwareStatus?.aura_outdated_files.length) {
+      keyStrength = `Updates ${softwareStatus.aura_outdated_files.join(', ')} directly with SHA-256 verification`;
+    }
+  } else if (effectiveState === 'installed_unknown_local') {
+    signatureBadge = 'Aura Installed';
+    ctaLabel = 'Re-stage Aura';
+    subtitle =
+      softwareStatus?.aura_detail ??
+      'Aura is detected on this 3DS SD card (re-stage anytime with SHA-256 verification).';
+  }
+
   return {
     id: 'aura-3ds-signature',
     title: 'Aura Launcher for Nintendo 3DS',
-    subtitle:
-      'Native stereoscopic 3D launcher, cover-tinted Glass Prism Hero, worker-thread CIA installer & paired Push v2.',
-    recommended: true,
+    subtitle,
+    recommended: !isInstalled || updateAvailable,
+    isInstalled,
+    isUpToDate,
+    updateAvailable,
+    statusBadge: signatureBadge,
+    ctaLabel,
     isAuraSignature: true,
-    signatureBadge: 'Aura Preferred · 3DS',
+    signatureBadge,
     auraAction: 'stage_aura_3ds',
     estimatedTime: '~30 sec',
     sdSwaps: '1 SD copy (or Wi-Fi)',
@@ -971,7 +1030,7 @@ function makeAura3dsSignaturePlan(): ProposedPlan {
     bestFor: 'Your primary daily 3DS HOME replacement (>300 titles) + Mac wireless Push v2',
     uiStyle: 'Aura 3D Glass Prism',
     sdSupport: 'All FAT32 SD sizes',
-    keyStrength: 'Bypass 300-title limit + hardware SMDH icons + Push v2 & pinned QR installer',
+    keyStrength,
     tradeoffSummary: 'Stages /3ds/Aura/Aura.3dsx and /cias/Aura.cia directly with SHA-256 verification',
     capabilities: [
       { label: 'Glass Prism 3D UI', status: 'yes' },
@@ -999,7 +1058,10 @@ function makeAura3dsSignaturePlan(): ProposedPlan {
   };
 }
 
-export function proposePlansForCard(report: CardReport): ProposedPlan[] {
+export function proposePlansForCard(
+  report: CardReport,
+  softwareStatus?: ThreeDsSoftwareStatus | null,
+): ProposedPlan[] {
   if (report.target === 'm3ds_real') {
     const m3Plans = enrichPlanMigrationState(report, [
       {
@@ -2117,7 +2179,7 @@ export function proposePlansForCard(report: CardReport): ProposedPlan[] {
 
   if (report.target === 'nintendo_3ds' && !report.is_3ds_card) {
     return [
-      makeAura3dsSignaturePlan(),
+      makeAura3dsSignaturePlan(report, softwareStatus),
       {
         id: 'n3ds-prepare-fresh-sd',
         title: 'Prepare Fresh Luma3DS + GodMode9 SD Card',
@@ -2406,8 +2468,48 @@ export function proposePlansForCard(report: CardReport): ProposedPlan[] {
 
   const finalizeRecommended = report.recommended_track === 'finalize_pending';
   const cleanupCount = report.legacy_clutter.length;
+  const bothCfwPresent = report.has_boot_firm && report.has_godmode9;
+  const cfwState = softwareStatus?.cfw_state;
+  const cfwUpToDate = cfwState === 'up_to_date';
+  const cfwUpdateAvail = cfwState === 'update_available';
+
+  let lumaPlanTitle = 'Update Luma3DS & GodMode9';
+  let lumaPlanSubtitle =
+    'Fetch and verify the latest Luma3DS boot.firm, boot.3dsx, and GodMode9 payload.';
+  let lumaPlanBadge: string | undefined;
+  let lumaPlanCta: string | undefined;
+  let lumaPlanRecommended = !finalizeRecommended;
+
+  if (bothCfwPresent && !finalizeRecommended) {
+    if (cfwUpToDate) {
+      lumaPlanTitle = 'Luma3DS & GodMode9';
+      lumaPlanSubtitle =
+        softwareStatus?.cfw_detail ??
+        'Installed Luma3DS and GodMode9 match the latest releases.';
+      lumaPlanBadge = 'Up to Date';
+      lumaPlanCta = 'Re-verify';
+      lumaPlanRecommended = false;
+    } else if (cfwUpdateAvail) {
+      lumaPlanTitle = 'Update Luma3DS & GodMode9';
+      lumaPlanSubtitle =
+        softwareStatus?.cfw_detail ?? 'A newer Luma3DS or GodMode9 release is available.';
+      lumaPlanBadge = 'Update Available';
+      lumaPlanCta = 'Update';
+      lumaPlanRecommended = true;
+    } else {
+      const lTxt = report.luma_version ? `Luma3DS v${report.luma_version}` : 'Luma3DS';
+      const gTxt = report.godmode9_version ? `GodMode9 v${report.godmode9_version}` : 'GodMode9';
+      lumaPlanTitle = 'Luma3DS & GodMode9';
+      lumaPlanSubtitle =
+        softwareStatus?.cfw_detail ?? `${lTxt} & ${gTxt} are already installed on this card.`;
+      lumaPlanBadge = 'Installed';
+      lumaPlanCta = 'Check / Update';
+      lumaPlanRecommended = false;
+    }
+  }
+
   const plans: ProposedPlan[] = [
-    makeAura3dsSignaturePlan(),
+    makeAura3dsSignaturePlan(report, softwareStatus),
     {
       id: 'finalize-refresh',
       title: cleanupCount > 0 ? 'Run Finalizing Setup & Clean Up' : 'Run Finalizing Setup',
@@ -2456,9 +2558,14 @@ export function proposePlansForCard(report: CardReport): ProposedPlan[] {
     },
     {
       id: 'luma-quick-update',
-      title: 'Update Luma3DS & GodMode9',
-      subtitle: 'Fetch and verify the latest Luma3DS boot.firm, boot.3dsx, and GodMode9 payload.',
-      recommended: !finalizeRecommended,
+      title: lumaPlanTitle,
+      subtitle: lumaPlanSubtitle,
+      recommended: lumaPlanRecommended,
+      isInstalled: bothCfwPresent,
+      isUpToDate: cfwUpToDate,
+      updateAvailable: cfwUpdateAvail,
+      statusBadge: lumaPlanBadge,
+      ctaLabel: lumaPlanCta,
       estimatedTime: '~2 min',
       sdSwaps: '1 SD swap',
       previewImage: '/previews/luma-3ds.svg',

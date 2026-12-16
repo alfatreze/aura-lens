@@ -118,6 +118,11 @@ export interface CardReport {
   legacy_m3_dot0_saves: string[];
   cfw: CfwKind;
   luma_version: string | null;
+  godmode9_version: string | null;
+  has_aura_3dsx: boolean;
+  has_aura_cia_staged: boolean;
+  has_aura_cia_installed: boolean;
+  has_aura_twl_bridge: boolean;
   has_boot_firm: boolean;
   has_boot_3dsx: boolean;
   has_luma_config: boolean;
@@ -772,6 +777,34 @@ export interface ProfilesInventory {
   pendingSwapJournal: PendingSwapJournal | null;
   quarantinedSaves: QuarantinedSaveEntry[];
   pendingQuarantineReconcile?: PendingQuarantineReconcileEntry[];
+}
+
+export type AuraUpdateState =
+  | 'not_installed'
+  | 'up_to_date'
+  | 'update_available'
+  | 'installed_unknown_local';
+
+export type CfwUpdateState =
+  | 'not_installed'
+  | 'up_to_date'
+  | 'update_available'
+  | 'installed_offline';
+
+export interface ThreeDsSoftwareStatus {
+  aura_state: AuraUpdateState;
+  aura_detail: string;
+  aura_outdated_files: string[];
+  aura_3dsx_matches: boolean | null;
+  aura_cia_matches: boolean | null;
+  aura_twl_bridge_matches: boolean | null;
+  aura_home_menu_installed: boolean;
+  luma_installed_version: string | null;
+  luma_latest_version: string | null;
+  godmode9_installed_version: string | null;
+  godmode9_latest_version: string | null;
+  cfw_state: CfwUpdateState;
+  cfw_detail: string;
 }
 
 export interface SaveTransferReport {

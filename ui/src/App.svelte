@@ -62,6 +62,7 @@
   let auraStageBusy = $state(false);
   let auraStageNotice = $state<string | null>(null);
   let auraStageError = $state<string | null>(null);
+  let softwareStatusRefreshKey = $state(0);
   let inventory = $state<CardInventory | null>(null);
   let browsing = $state(false);
   let browseError = $state<string | null>(null);
@@ -750,6 +751,7 @@
         {report}
         {targetOverride}
         {scanning}
+        {softwareStatusRefreshKey}
         auraBusy={auraStageBusy}
         auraResultMessage={auraStageNotice}
         auraResultError={auraStageError}
@@ -771,6 +773,7 @@
               const parts = [res.staged_3dsx_rel, res.staged_cia_rel, res.staged_twl_bridge_rel].filter(Boolean);
               auraStageNotice = `Staged ${parts.join(', ')} (SHA-256 verified) — launch via Homebrew Launcher or install CIA on 3DS.`;
               await selectCard(selectedPath, targetOverride);
+              softwareStatusRefreshKey += 1;
             } catch (err) {
               auraStageError = err instanceof Error ? err.message : String(err);
             } finally {

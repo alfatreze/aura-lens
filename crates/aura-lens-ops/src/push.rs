@@ -1047,6 +1047,245 @@ pub fn stage_aura_3ds_to_sd(card_path: &Path) -> Result<AuraStageReport, String>
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuraUpdateState {
+    NotInstalled,
+    UpToDate,
+    UpdateAvailable,
+    InstalledUnknownLocal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CfwUpdateState {
+    NotInstalled,
+    UpToDate,
+    UpdateAvailable,
+    InstalledOffline,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreeDsSoftwareStatus {
+    pub aura_state: AuraUpdateState,
+    pub aura_detail: String,
+    pub aura_outdated_files: Vec<String>,
+    pub aura_3dsx_matches: Option<bool>,
+    pub aura_cia_matches: Option<bool>,
+    pub aura_twl_bridge_matches: Option<bool>,
+    pub aura_home_menu_installed: bool,
+    pub luma_installed_version: Option<String>,
+    pub luma_latest_version: Option<String>,
+    pub godmode9_installed_version: Option<String>,
+    pub godmode9_latest_version: Option<String>,
+    pub cfw_state: CfwUpdateState,
+    pub cfw_detail: String,
+}
+
+pub fn evaluate_aura_sd_status_from_paths(
+    card_path: &Path,
+    local_dsx: Option<&Path>,
+    local_cia: Option<&Path>,
+    local_bridge: Option<&Path>,
+    home_menu_installed: bool,
+) -> (
+    AuraUpdateState,
+    String,
+    Vec<String>,
+    Option<bool>,
+    Option<bool>,
+    Option<bool>,
+) {
+    let sd_dsx = if card_path.join("3ds/Aura/Aura.3dsx").is_file() {
+        Some(card_path.join("3ds/Aura/Aura.3dsx"))
+    } else if card_path.join("3ds/Aura.3dsx").is_file() {
+        Some(card_path.join("3ds/Aura.3dsx"))
+    } else {
+        None
+    };
+    let sd_cia = card_path.join("cias/Aura.cia");
+    let sd_bridge = card_path.join("_aura/AURA_TWL_BRIDGE.nds");
+
+    let any_on_sd =
+        sd_dsx.is_some() || sd_cia.is_file() || sd_bridge.is_file() || home_menu_installed;
+
+    let compare_pair = |sd_opt: Option<&Path>, local_opt: Option<&Path>| -> Option<bool> {
+        let local_p = local_opt?;
+        let (local_sha, _) = sha256_file(local_p).ok()?;
+        let Some(sd_p) = sd_opt else {
+            return Some(false);
+        };
+        let Ok((sd_sha, _)) = sha256_file(sd_p) else {
+            return Some(false);
+        };
+        Some(sd_sha == local_sha)
+    };
+
+    if !any_on_sd {
+        return (
+            AuraUpdateState::NotInstalled,
+            "Aura is not installed on this 3DS SD card yet.".into(),
+            Vec::new(),
+            None,
+            None,
+            None,
+        );
+    }
+
+    let dsx_match = compare_pair(sd_dsx.as_deref(), local_dsx);
+    let cia_match = compare_pair(sd_cia.is_file().then_some(sd_cia.as_path()), local_cia);
+    let bridge_match = compare_pair(
+        sd_bridge.is_file().then_some(sd_bridge.as_path()),
+        local_bridge,
+    );
+
+    if dsx_match.is_none() && cia_match.is_none() && bridge_match.is_none() {
+        return (
+            AuraUpdateState::InstalledUnknownLocal,
+            "Aura is installed on this card (no local build found on Mac to compare).".into(),
+            Vec::new(),
+            None,
+            None,
+            None,
+        );
+    }
+
+    let mut outdated = Vec::new();
+    if dsx_match == Some(false) {
+        outdated.push("Aura.3dsx".to_string());
+    }
+    if cia_match == Some(false) {
+        outdated.push("Aura.cia".to_string());
+    }
+    if bridge_match == Some(false) {
+        outdated.push("AURA_TWL_BRIDGE.nds".to_string());
+    }
+
+    if outdated.is_empty() {
+        (
+            AuraUpdateState::UpToDate,
+            "Latest Aura build on your Mac is already staged on this card (SHA-256 verified)."
+                .into(),
+            outdated,
+            dsx_match,
+            cia_match,
+            bridge_match,
+        )
+    } else {
+        (
+            AuraUpdateState::UpdateAvailable,
+            format!("Newer local Aura build ready: {}.", outdated.join(", ")),
+            outdated,
+            dsx_match,
+            cia_match,
+            bridge_match,
+        )
+    }
+}
+
+/// Checks local Aura artifact SHA-256 parity plus Luma3DS / GodMode9 versions on the 3DS SD card.
+pub async fn check_3ds_software_status(card_path: &Path) -> Result<ThreeDsSoftwareStatus, String> {
+    let card_owned = card_path.to_path_buf();
+    let (report, aura_state, aura_detail, aura_outdated_files, dsx_m, cia_m, bridge_m) =
+        tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let report = aura_lens_core::inspect_card_for_target(
+                &card_owned,
+                Some(aura_lens_core::DeviceTarget::Nintendo3ds),
+            )
+            .map_err(|e| e.message)?;
+            let (dsx_opt, cia_opt) = detect_local_aura_3ds_build().unwrap_or((None, None));
+            let bridge_opt = detect_local_aura_twl_bridge_build();
+            let (a_state, a_detail, a_outdated, dm, cm, bm) = evaluate_aura_sd_status_from_paths(
+                &card_owned,
+                dsx_opt.as_deref().map(Path::new),
+                cia_opt.as_deref().map(Path::new),
+                bridge_opt.as_deref().map(Path::new),
+                report.has_aura_cia_installed,
+            );
+            Ok((report, a_state, a_detail, a_outdated, dm, cm, bm))
+        })
+        .await
+        .map_err(|e| format!("3DS status check panicked: {e}"))??;
+
+    let (luma_latest, godmode9_latest) = crate::github::fetch_latest_3ds_cfw_tags().await;
+    let luma_inst = report.luma_version.clone();
+    let gm9_inst = report.godmode9_version.clone();
+
+    let (cfw_state, cfw_detail) = if !report.has_boot_firm || !report.has_godmode9 {
+        let mut missing = Vec::new();
+        if !report.has_boot_firm {
+            missing.push("Luma3DS");
+        }
+        if !report.has_godmode9 {
+            missing.push("GodMode9");
+        }
+        (
+            CfwUpdateState::NotInstalled,
+            format!("Missing {} on SD card.", missing.join(" & ")),
+        )
+    } else if luma_latest.is_some() || godmode9_latest.is_some() {
+        let mut updates = Vec::new();
+        if let (Some(inst), Some(lat)) = (&luma_inst, &luma_latest)
+            && !crate::github::is_version_at_least(inst, lat)
+        {
+            updates.push(format!("Luma3DS v{inst} -> {lat}"));
+        }
+        if let (Some(inst), Some(lat)) = (&gm9_inst, &godmode9_latest)
+            && !crate::github::is_version_at_least(inst, lat)
+        {
+            updates.push(format!("GodMode9 v{inst} -> {lat}"));
+        }
+        if !updates.is_empty() {
+            (
+                CfwUpdateState::UpdateAvailable,
+                format!("Update available: {}.", updates.join(", ")),
+            )
+        } else {
+            let l_txt = luma_inst
+                .as_deref()
+                .map(|v| format!("Luma3DS v{v}"))
+                .unwrap_or_else(|| "Luma3DS".into());
+            let g_txt = gm9_inst
+                .as_deref()
+                .map(|v| format!("GodMode9 v{v}"))
+                .unwrap_or_else(|| "GodMode9".into());
+            (
+                CfwUpdateState::UpToDate,
+                format!("{l_txt} & {g_txt} are up to date."),
+            )
+        }
+    } else {
+        let l_txt = luma_inst
+            .as_deref()
+            .map(|v| format!("Luma3DS v{v}"))
+            .unwrap_or_else(|| "Luma3DS".into());
+        let g_txt = gm9_inst
+            .as_deref()
+            .map(|v| format!("GodMode9 v{v}"))
+            .unwrap_or_else(|| "GodMode9".into());
+        (
+            CfwUpdateState::InstalledOffline,
+            format!("{l_txt} & {g_txt} installed (offline — could not check newer GitHub tags)."),
+        )
+    };
+
+    Ok(ThreeDsSoftwareStatus {
+        aura_state,
+        aura_detail,
+        aura_outdated_files,
+        aura_3dsx_matches: dsx_m,
+        aura_cia_matches: cia_m,
+        aura_twl_bridge_matches: bridge_m,
+        aura_home_menu_installed: report.has_aura_cia_installed,
+        luma_installed_version: luma_inst,
+        luma_latest_version: luma_latest,
+        godmode9_installed_version: gm9_inst,
+        godmode9_latest_version: godmode9_latest,
+        cfw_state,
+        cfw_detail,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1700,5 +1939,59 @@ mod tests {
                 full.display()
             );
         }
+    }
+
+    #[test]
+    fn evaluates_aura_sd_sha256_update_states() {
+        let sd = TempDir::new().unwrap();
+        let src = TempDir::new().unwrap();
+        let dsx = src.path().join("Aura.3dsx");
+        let cia = src.path().join("Aura.cia");
+        let bridge = src.path().join("AURA_TWL_BRIDGE.nds");
+        fs::write(&dsx, b"DSX_V1").unwrap();
+        fs::write(&cia, b"CIA_V1").unwrap();
+        fs::write(&bridge, b"BRIDGE_V1").unwrap();
+
+        // 1. Not installed on empty SD
+        let (st, _, _, _, _, _) = evaluate_aura_sd_status_from_paths(
+            sd.path(),
+            Some(&dsx),
+            Some(&cia),
+            Some(&bridge),
+            false,
+        );
+        assert_eq!(st, AuraUpdateState::NotInstalled);
+
+        // 2. Installed via HOME Menu only with no local files on Mac -> InstalledUnknownLocal
+        let (st_unknown, _, _, _, _, _) =
+            evaluate_aura_sd_status_from_paths(sd.path(), None, None, None, true);
+        assert_eq!(st_unknown, AuraUpdateState::InstalledUnknownLocal);
+
+        // 3. Staged matching files -> UpToDate
+        stage_aura_3ds_bundle_from_paths(sd.path(), Some(&dsx), Some(&cia), Some(&bridge))
+            .unwrap();
+        let (st_ok, _, outdated, dm, cm, bm) = evaluate_aura_sd_status_from_paths(
+            sd.path(),
+            Some(&dsx),
+            Some(&cia),
+            Some(&bridge),
+            false,
+        );
+        assert_eq!(st_ok, AuraUpdateState::UpToDate);
+        assert!(outdated.is_empty());
+        assert_eq!((dm, cm, bm), (Some(true), Some(true), Some(true)));
+
+        // 4. Local Aura.3dsx rebuilt -> UpdateAvailable listing Aura.3dsx only
+        fs::write(&dsx, b"DSX_V2_NEW").unwrap();
+        let (st_upd, _, outdated_upd, dm2, cm2, bm2) = evaluate_aura_sd_status_from_paths(
+            sd.path(),
+            Some(&dsx),
+            Some(&cia),
+            Some(&bridge),
+            true,
+        );
+        assert_eq!(st_upd, AuraUpdateState::UpdateAvailable);
+        assert_eq!(outdated_upd, vec!["Aura.3dsx".to_string()]);
+        assert_eq!((dm2, cm2, bm2), (Some(false), Some(true), Some(true)));
     }
 }

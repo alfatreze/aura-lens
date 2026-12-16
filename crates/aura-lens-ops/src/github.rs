@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 const ALLOWED_GITHUB_HOSTS: &[&str] = &[
     "api.github.com",
@@ -86,6 +88,79 @@ pub(crate) fn build_client() -> Result<Client, String> {
         }))
         .build()
         .map_err(|e| format!("Could not initialize HTTP client: {e}"))
+}
+
+fn parse_semver_parts(ver: &str) -> Vec<u32> {
+    let trimmed = ver.trim().trim_start_matches(|c: char| c == 'v' || c == 'V');
+    let core = trimmed.split(['-', '+']).next().unwrap_or(trimmed);
+    core.split('.')
+        .filter_map(|seg| seg.trim().parse::<u32>().ok())
+        .collect()
+}
+
+/// Returns true when `installed` semantic version is `>=` `latest` (e.g. `"13.3.3-abcd"` >= `"v13.3.3"`).
+pub fn is_version_at_least(installed: &str, latest: &str) -> bool {
+    let inst = parse_semver_parts(installed);
+    let lat = parse_semver_parts(latest);
+    if inst.is_empty() || lat.is_empty() {
+        return false;
+    }
+    let len = inst.len().max(lat.len());
+    for i in 0..len {
+        let a = *inst.get(i).unwrap_or(&0);
+        let b = *lat.get(i).unwrap_or(&0);
+        if a > b {
+            return true;
+        }
+        if a < b {
+            return false;
+        }
+    }
+    true
+}
+
+static CFW_TAG_CACHE: OnceLock<Mutex<Option<(Instant, Option<String>, Option<String>)>>> =
+    OnceLock::new();
+
+/// Queries GitHub for latest `LumaTeam/Luma3DS` and `d0k3/GodMode9` tags with a 15-minute
+/// in-memory cache and a 4-second timeout so offline sessions fail fast without blocking UI.
+pub async fn fetch_latest_3ds_cfw_tags() -> (Option<String>, Option<String>) {
+    let cache = CFW_TAG_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((ts, luma, gm9)) = &*guard
+        && ts.elapsed() < Duration::from_secs(900)
+    {
+        return (luma.clone(), gm9.clone());
+    }
+
+    let Ok(client) = Client::builder()
+        .user_agent("aura-lens/0.1 (Tau-Omega-compatible)")
+        .timeout(Duration::from_secs(4))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() > 5 {
+                return attempt.error("Too many redirects");
+            }
+            if let Err(err) = validate_github_url(attempt.url().as_str()) {
+                return attempt.error(err);
+            }
+            attempt.follow()
+        }))
+        .build()
+    else {
+        return (None, None);
+    };
+
+    let luma_res = fetch_latest_release(&client, "LumaTeam/Luma3DS").await;
+    let gm9_res = fetch_latest_release(&client, "d0k3/GodMode9").await;
+    let luma_tag = luma_res.ok().map(|r| r.tag_name);
+    let gm9_tag = gm9_res.ok().map(|r| r.tag_name);
+
+    if (luma_tag.is_some() || gm9_tag.is_some())
+        && let Ok(mut guard) = cache.lock()
+    {
+        *guard = Some((Instant::now(), luma_tag.clone(), gm9_tag.clone()));
+    }
+    (luma_tag, gm9_tag)
 }
 
 pub(crate) async fn fetch_latest_release(client: &Client, repo: &str) -> Result<GithubRelease, String> {
@@ -1466,5 +1541,16 @@ mod tests {
         )
         .unwrap_err();
         assert!(unpinned_err.contains("sidecar") || unpinned_err.contains("SHA-256"));
+    }
+
+    #[test]
+    fn compares_cfw_semver_tags_accurately() {
+        assert!(is_version_at_least("13.3.3", "v13.3.3"));
+        assert!(is_version_at_least("13.3.3-8f3c", "v13.3.3"));
+        assert!(is_version_at_least("14.0", "v13.3.3"));
+        assert!(!is_version_at_least("13.3.2", "v13.3.3"));
+        assert!(!is_version_at_least("13.1", "v13.3.3"));
+        assert!(is_version_at_least("2.1.1", "v2.1.1"));
+        assert!(!is_version_at_least("2.1.0", "v2.1.1"));
     }
 }

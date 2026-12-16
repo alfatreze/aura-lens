@@ -42,7 +42,9 @@ use aura_lens_ops::profiles::{
     transfer_ds_save_between_profiles as ops_transfer_ds_save_between_profiles,
     update_profile as ops_update_profile,
 };
-use aura_lens_ops::push::{self, AuraStageReport, Discovered3ds, PushReport};
+use aura_lens_ops::push::{
+    self, AuraStageReport, Discovered3ds, PushReport, ThreeDsSoftwareStatus,
+};
 use aura_lens_ops::switcher;
 use aura_lens_ops::volumes::{
     VolumeInfo, eject_volume as os_eject_volume, list_volumes as os_list_volumes,
@@ -283,6 +285,11 @@ async fn inspect_card(
             "Timed out scanning '{path_for_err}' — the SD card reader may be stalled or unresponsive. Try unplugging and re-inserting the SD card, then click Re-scan."
         )),
     }
+}
+
+#[tauri::command]
+async fn check_3ds_software_status(card_path: String) -> Result<ThreeDsSoftwareStatus, String> {
+    push::check_3ds_software_status(Path::new(&card_path)).await
 }
 
 #[tauri::command]
@@ -1049,6 +1056,7 @@ pub fn run() {
             get_builtin_packs,
             list_volumes,
             inspect_card,
+            check_3ds_software_status,
             check_upstream_releases,
             stage_local_uf2,
             build_migration_plan,

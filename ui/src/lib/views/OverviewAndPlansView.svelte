@@ -11,6 +11,7 @@
     type ProposedPlan,
   } from '../plans';
   import {
+    check3dsSoftwareStatus,
     exportLibraryPlayCard,
     inspectCardHealth,
     pickFolder,
@@ -27,12 +28,14 @@
     type CardReport,
     type DeviceTarget,
     type PlayCardExportReport,
+    type ThreeDsSoftwareStatus,
   } from '../types';
 
   interface Props {
     report: CardReport;
     targetOverride: DeviceTarget | null;
     scanning?: boolean;
+    softwareStatusRefreshKey?: number;
     auraBusy?: boolean;
     auraResultMessage?: string | null;
     auraResultError?: string | null;
@@ -46,6 +49,7 @@
     report,
     targetOverride,
     scanning = false,
+    softwareStatusRefreshKey = 0,
     auraBusy = false,
     auraResultMessage = null,
     auraResultError = null,
@@ -68,10 +72,11 @@
   let playCardBusy = $state(false);
   let playCardReport = $state<PlayCardExportReport | null>(null);
   let playCardError = $state<string | null>(null);
+  let softwareStatus = $state<ThreeDsSoftwareStatus | null>(null);
 
   const issues = $derived(summarizeCardIssues(report));
   const flaggedIssues = $derived(issues.filter((i) => i.severity !== 'info'));
-  const plans = $derived(proposePlansForCard(report));
+  const plans = $derived(proposePlansForCard(report, softwareStatus));
   const manualAlternatives = $derived(manualAlternativesForTarget(report.target));
   const safetyNotice = $derived(safetyNoticeForTarget(report.target));
   const currentHardware = $derived(hardwareOptionForTarget(report.target));
@@ -103,6 +108,29 @@
           if (lastCardPath === path) healthError = e instanceof Error ? e.message : String(e);
         });
     }
+  });
+
+  $effect(() => {
+    const path = report.card_path;
+    const is3dsTarget = report.target === 'nintendo_3ds' && report.is_3ds_card;
+    const _refreshTick = softwareStatusRefreshKey;
+    softwareStatus = null;
+    if (!is3dsTarget) return;
+    let cancelled = false;
+    check3dsSoftwareStatus(path)
+      .then((res) => {
+        if (!cancelled && lastCardPath === path && _refreshTick === softwareStatusRefreshKey) {
+          softwareStatus = res;
+        }
+      })
+      .catch(() => {
+        if (!cancelled && lastCardPath === path) {
+          softwareStatus = null;
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
   });
 
   async function handlePreviewSweep() {
@@ -485,8 +513,24 @@
                   <Badge>UF2 Bootloader</Badge>
                 {:else if report.target === 'nintendo_3ds' && report.is_3ds_card}
                   <Badge tone={report.cfw === 'luma3ds' ? 'accent' : 'warn'}>
-                    {report.cfw === 'luma3ds' ? 'Modern CFW' : 'Needs Update'}
+                    {report.cfw === 'luma3ds'
+                      ? report.luma_version
+                        ? `Luma3DS v${report.luma_version}`
+                        : 'Modern CFW'
+                      : 'Needs Update'}
                   </Badge>
+                  {#if report.has_godmode9}
+                    <Badge tone={softwareStatus?.cfw_state === 'update_available' ? 'warn' : 'accent'}>
+                      {report.godmode9_version ? `GodMode9 v${report.godmode9_version}` : 'GodMode9'}
+                    </Badge>
+                  {/if}
+                  {#if softwareStatus?.aura_state === 'up_to_date'}
+                    <Badge tone="accent">Aura · Up to Date</Badge>
+                  {:else if softwareStatus?.aura_state === 'update_available'}
+                    <Badge tone="warn">Aura · Update Ready</Badge>
+                  {:else if report.has_aura_3dsx || report.has_aura_cia_installed || report.has_aura_cia_staged}
+                    <Badge tone="accent">Aura Installed</Badge>
+                  {/if}
                   {#if report.has_emunand_split}
                     <Badge tone={report.likely_emunand_migrated ? 'neutral' : 'info'}>
                       {report.likely_emunand_migrated ? '2 ID0 Folders' : 'EmuNAND Split'}
@@ -772,12 +816,22 @@
                     <div class="plan-badges">
                       <div class="pill-row">
                         {#if plan.isAuraSignature}
-                          <span class="aura-preferred-pill">
-                            <Icon name="sparkles" size={11} />
-                            <span>{plan.signatureBadge ?? 'Aura Preferred'}</span>
-                          </span>
+                          {#if plan.isUpToDate}
+                            <Badge tone="accent">{plan.signatureBadge ?? 'Aura · Up to Date'}</Badge>
+                          {:else if plan.updateAvailable}
+                            <Badge tone="warn">{plan.signatureBadge ?? 'Aura · Update Ready'}</Badge>
+                          {:else}
+                            <span class="aura-preferred-pill">
+                              <Icon name="sparkles" size={11} />
+                              <span>{plan.signatureBadge ?? 'Aura Preferred'}</span>
+                            </span>
+                          {/if}
+                        {:else if plan.isUpToDate}
+                          <Badge tone="accent">{plan.statusBadge ?? 'Up to Date'}</Badge>
+                        {:else if plan.updateAvailable}
+                          <Badge tone="warn">{plan.statusBadge ?? 'Update Available'}</Badge>
                         {:else if plan.isInstalled}
-                          <Badge tone="accent">Installed · Update</Badge>
+                          <Badge tone="accent">{plan.statusBadge ?? 'Installed · Update'}</Badge>
                         {:else if plan.isSwitch}
                           <Badge tone="info">Switch Kernel</Badge>
                         {:else if plan.recommended}
@@ -785,7 +839,7 @@
                         {:else}
                           <Badge>Alternative</Badge>
                         {/if}
-                        {#if plan.recommended && (plan.isInstalled || plan.isSwitch) && !plan.isAuraSignature}
+                        {#if plan.recommended && (plan.isInstalled || plan.isSwitch) && !plan.isAuraSignature && !plan.updateAvailable}
                           <Badge tone="neutral">Default</Badge>
                         {/if}
                       </div>
@@ -869,33 +923,47 @@
 
                   <div class="plan-footer">
                     {#if plan.isAuraSignature && plan.auraAction && onAuraAction}
-                      <button
-                        type="button"
-                        class="aura-cta-btn"
-                        disabled={auraBusy}
-                        onclick={() => onAuraAction(plan.auraAction!, plan)}
-                      >
-                        <Icon name="sparkles" size={15} />
-                        <span>
-                          {auraBusy
-                            ? 'Staging Aura…'
-                            : plan.auraAction === 'stage_aura_3ds'
-                              ? 'Install Aura on 3DS SD'
-                              : plan.auraAction === 'open_switcher_aura_lite'
-                                ? 'Open Aura Lite in Lumen'
-                                : 'Open Push to 3DS'}
-                        </span>
-                        <Icon name="arrow-right" size={15} />
-                      </button>
+                      {#if plan.isUpToDate}
+                        <Button
+                          variant="secondary"
+                          size="md"
+                          disabled={auraBusy}
+                          onclick={() => onAuraAction(plan.auraAction!, plan)}
+                        >
+                          <Icon name="check-circle" size={15} />
+                          <span>{auraBusy ? 'Staging Aura…' : (plan.ctaLabel ?? 'Re-stage Aura')}</span>
+                        </Button>
+                      {:else}
+                        <button
+                          type="button"
+                          class="aura-cta-btn"
+                          disabled={auraBusy}
+                          onclick={() => onAuraAction(plan.auraAction!, plan)}
+                        >
+                          <Icon name="sparkles" size={15} />
+                          <span>
+                            {auraBusy
+                              ? 'Staging Aura…'
+                              : plan.auraAction === 'stage_aura_3ds'
+                                ? (plan.ctaLabel ?? 'Install Aura on 3DS SD')
+                                : plan.auraAction === 'open_switcher_aura_lite'
+                                  ? 'Open Aura Lite in Lumen'
+                                  : 'Open Push to 3DS'}
+                          </span>
+                          <Icon name="arrow-right" size={15} />
+                        </button>
+                      {/if}
                     {:else}
                       <Button variant={plan.recommended ? 'primary' : 'secondary'} size="md" onclick={() => onSelectPlan(plan)}>
-                        {plan.isInstalled
-                          ? 'Update Current Kernel'
-                          : plan.isSwitch
-                            ? 'Migrate to This Kernel'
-                            : plan.recommended
-                              ? 'Start Recommended Option'
-                              : 'Choose This Option'}
+                        {plan.ctaLabel
+                          ? plan.ctaLabel
+                          : plan.isInstalled
+                            ? 'Update Current Kernel'
+                            : plan.isSwitch
+                              ? 'Migrate to This Kernel'
+                              : plan.recommended
+                                ? 'Start Recommended Option'
+                                : 'Choose This Option'}
                         <Icon name="arrow-right" size={15} />
                       </Button>
                     {/if}
@@ -923,12 +991,22 @@
                         <td>
                           <div class="table-title">{plan.title}</div>
                           {#if plan.isAuraSignature}
-                            <span class="aura-preferred-pill">
-                              <Icon name="sparkles" size={10} />
-                              <span>Aura Preferred</span>
-                            </span>
+                            {#if plan.isUpToDate}
+                              <Badge tone="accent">{plan.signatureBadge ?? 'Aura · Up to Date'}</Badge>
+                            {:else if plan.updateAvailable}
+                              <Badge tone="warn">{plan.signatureBadge ?? 'Aura · Update Ready'}</Badge>
+                            {:else}
+                              <span class="aura-preferred-pill">
+                                <Icon name="sparkles" size={10} />
+                                <span>{plan.signatureBadge ?? 'Aura Preferred'}</span>
+                              </span>
+                            {/if}
+                          {:else if plan.isUpToDate}
+                            <Badge tone="accent">{plan.statusBadge ?? 'Up to Date'}</Badge>
+                          {:else if plan.updateAvailable}
+                            <Badge tone="warn">{plan.statusBadge ?? 'Update Available'}</Badge>
                           {:else if plan.isInstalled}
-                            <Badge tone="accent">Installed</Badge>
+                            <Badge tone="accent">{plan.statusBadge ?? 'Installed'}</Badge>
                           {:else if plan.isSwitch}
                             <Badge tone="info">Switch</Badge>
                           {:else if plan.recommended}
@@ -941,17 +1019,28 @@
                         <td class="muted">{plan.tradeoffSummary}</td>
                         <td class="table-cta">
                           {#if plan.isAuraSignature && plan.auraAction && onAuraAction}
-                            <button
-                              type="button"
-                              class="aura-cta-btn aura-cta-sm"
-                              disabled={auraBusy}
-                              onclick={() => onAuraAction(plan.auraAction!, plan)}
-                            >
-                              {auraBusy ? 'Staging…' : 'Install Aura'}
-                            </button>
+                            {#if plan.isUpToDate}
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                disabled={auraBusy}
+                                onclick={() => onAuraAction(plan.auraAction!, plan)}
+                              >
+                                {auraBusy ? 'Staging…' : (plan.ctaLabel ?? 'Re-stage Aura')}
+                              </Button>
+                            {:else}
+                              <button
+                                type="button"
+                                class="aura-cta-btn aura-cta-sm"
+                                disabled={auraBusy}
+                                onclick={() => onAuraAction(plan.auraAction!, plan)}
+                              >
+                                {auraBusy ? 'Staging…' : (plan.ctaLabel ?? 'Install Aura')}
+                              </button>
+                            {/if}
                           {:else}
                             <Button variant={plan.recommended ? 'primary' : 'secondary'} size="sm" onclick={() => onSelectPlan(plan)}>
-                              {plan.isSwitch ? 'Migrate' : plan.isInstalled ? 'Update' : 'Select'}
+                              {plan.ctaLabel ? plan.ctaLabel : plan.isSwitch ? 'Migrate' : plan.isInstalled ? 'Update' : 'Select'}
                             </Button>
                           {/if}
                         </td>
