@@ -17,6 +17,7 @@
   } from '../api';
   import {
     formatBytes,
+    isDsFlashcartTarget,
     type AutobootMode,
     type BootHotkey,
     type CatalogShellSpec,
@@ -53,9 +54,11 @@
   ];
 
   const MENU_TRIGGERS: Array<{ value: BootHotkey; label: string }> = [
+    { value: 'X', label: 'X Button (Default)' },
     { value: 'SELECT', label: 'SELECT' },
     { value: 'START', label: 'START' },
     { value: 'L+R', label: 'L + R' },
+    { value: 'A', label: 'A Button' },
     { value: 'B', label: 'B Button' },
     { value: 'Y', label: 'Y Button' },
     { value: 'L', label: 'L Shoulder' },
@@ -103,11 +106,19 @@
   let editingShell = $state<ShellEntry | null>(null);
   let confirmRemoveId = $state<string | null>(null);
 
+  const switcherSupported = $derived(isDsFlashcartTarget(target));
+
   let lastKey = '';
   $effect(() => {
     const key = `${cardPath}::${target}`;
     if (key !== lastKey) {
       lastKey = key;
+      if (!isDsFlashcartTarget(target)) {
+        status = null;
+        catalog = [];
+        errorMsg = null;
+        return;
+      }
       void reloadAll();
     }
   });
@@ -319,6 +330,18 @@
 </script>
 
 <div class="switcher-wrap view-enter">
+  {#if !switcherSupported}
+    <section class="card">
+      <div class="notice info">
+        <div class="notice-row">
+          <span class="notice-icon"><Icon name="info" size={16} /></span>
+          <span>
+            Lumen Switcher is only available for DS flashcart microSD cards (internal Nintendo 3DS SD cards and RP2040 USB bootloaders are excluded).
+          </span>
+        </div>
+      </div>
+    </section>
+  {:else}
   {#if loading && !status}
     <div class="activity-banner">
       <Spinner size={16} />
@@ -749,6 +772,7 @@
         </div>
       </div>
     </section>
+  {/if}
   {/if}
 </div>
 

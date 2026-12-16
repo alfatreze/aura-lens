@@ -78,7 +78,7 @@ pub use switcher::{
     AutobootMode, BootHotkey, CatalogShellSpec, InstalledShellStatus, ShellEntry, ShellFamily,
     SwitcherConfig, SwitcherStatus, boot_entry_rel_path, builtin_shell_catalog,
     contains_switcher_marker, inspect_switcher, is_ysmenu_brick_risk, normalize_nds_sd_path,
-    sanitize_shell_id, validate_switcher_config,
+    sanitize_shell_id, target_supports_lumen_switcher, validate_switcher_config,
 };
 pub use verify::{
     sha256_hex, validate_plan_id, validate_rel_path, validate_safe_delete_descendant_rel,

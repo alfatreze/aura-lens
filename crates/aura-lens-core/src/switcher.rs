@@ -215,6 +215,13 @@ pub struct CatalogShellSpec {
     pub is_brick_risk: bool,
 }
 
+pub fn target_supports_lumen_switcher(target: DeviceTarget) -> bool {
+    !matches!(
+        target,
+        DeviceTarget::Nintendo3ds | DeviceTarget::DspicoUf2 | DeviceTarget::Unknown
+    )
+}
+
 pub fn boot_entry_rel_path(target: DeviceTarget) -> &'static str {
     match target {
         DeviceTarget::DspicoSd | DeviceTarget::M3dsReal | DeviceTarget::M3iZeroG003 => {
@@ -707,5 +714,17 @@ mod tests {
         assert_eq!(fam, ShellFamily::AuraLite);
         let fam_new: ShellFamily = serde_json::from_str("\"aura_lite\"").unwrap();
         assert_eq!(fam_new, ShellFamily::AuraLite);
+    }
+
+    #[test]
+    fn target_supports_lumen_switcher_blocks_3ds_uf2_and_unknown() {
+        assert!(!target_supports_lumen_switcher(DeviceTarget::Nintendo3ds));
+        assert!(!target_supports_lumen_switcher(DeviceTarget::DspicoUf2));
+        assert!(!target_supports_lumen_switcher(DeviceTarget::Unknown));
+
+        assert!(target_supports_lumen_switcher(DeviceTarget::DspicoSd));
+        assert!(target_supports_lumen_switcher(DeviceTarget::M3dsReal));
+        assert!(target_supports_lumen_switcher(DeviceTarget::Ace3dsR4ils));
+        assert!(target_supports_lumen_switcher(DeviceTarget::R4idsCn));
     }
 }

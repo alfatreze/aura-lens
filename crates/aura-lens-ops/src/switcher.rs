@@ -8,7 +8,8 @@ use aura_lens_core::{
     BootHotkey, CatalogShellSpec, DeviceTarget, ShellEntry, ShellFamily, SwitcherConfig,
     SwitcherStatus, boot_entry_rel_path, builtin_shell_catalog, contains_switcher_marker,
     inspect_switcher as core_inspect_switcher, is_ysmenu_brick_risk, parse_pico_loader_images,
-    sanitize_shell_id, sha256_hex, validate_rel_path, validate_switcher_config,
+    sanitize_shell_id, sha256_hex, target_supports_lumen_switcher, validate_rel_path,
+    validate_switcher_config,
 };
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -576,6 +577,26 @@ pub fn detect_local_sakura_build() -> Option<String> {
     detect_local_aura_lite_build()
 }
 
+fn ensure_switcher_supported(target: DeviceTarget) -> Result<(), String> {
+    if target_supports_lumen_switcher(target) {
+        return Ok(());
+    }
+    match target {
+        DeviceTarget::Nintendo3ds => Err(
+            "Lumen Switcher is only for DS flashcart microSD cards — internal Nintendo 3DS SD cards boot Luma3DS and Aura instead."
+                .into(),
+        ),
+        DeviceTarget::DspicoUf2 => Err(
+            "Lumen Switcher cannot be installed to an RP2040 USB bootloader volume (RPI-RP2)."
+                .into(),
+        ),
+        DeviceTarget::Unknown => Err(
+            "Select a supported DS flashcart target before configuring Lumen Switcher.".into(),
+        ),
+        _ => unreachable!(),
+    }
+}
+
 pub fn inspect_switcher(card_path: &Path, target: DeviceTarget) -> Result<SwitcherStatus, String> {
     core_inspect_switcher(card_path, target).map_err(|e| e.message)
 }
@@ -586,6 +607,7 @@ pub async fn install_switcher_bootloader(
     target: DeviceTarget,
     ensure_pico_loader: bool,
 ) -> Result<SwitcherStatus, String> {
+    ensure_switcher_supported(target)?;
     if !card_path.is_dir() {
         return Err(format!("SD card folder not found: {}", card_path.display()));
     }
@@ -651,6 +673,7 @@ pub fn add_local_shell(
     hotkey: BootHotkey,
     set_default: bool,
 ) -> Result<SwitcherStatus, String> {
+    ensure_switcher_supported(target)?;
     if !card_path.is_dir() {
         return Err(format!("SD card folder not found: {}", card_path.display()));
     }
@@ -729,6 +752,7 @@ pub async fn add_community_shell(
     hotkey: BootHotkey,
     set_default: bool,
 ) -> Result<SwitcherStatus, String> {
+    ensure_switcher_supported(target)?;
     if !card_path.is_dir() {
         return Err(format!("SD card folder not found: {}", card_path.display()));
     }
@@ -1052,6 +1076,7 @@ pub fn save_switcher_config(
     target: DeviceTarget,
     mut config: SwitcherConfig,
 ) -> Result<SwitcherStatus, String> {
+    ensure_switcher_supported(target)?;
     if !card_path.is_dir() {
         return Err(format!("SD card folder not found: {}", card_path.display()));
     }
@@ -1065,6 +1090,7 @@ pub fn remove_shell(
     target: DeviceTarget,
     shell_id: &str,
 ) -> Result<SwitcherStatus, String> {
+    ensure_switcher_supported(target)?;
     if !card_path.is_dir() {
         return Err(format!("SD card folder not found: {}", card_path.display()));
     }
@@ -1472,5 +1498,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn switcher_write_ops_reject_nintendo_3ds_uf2_and_unknown_without_touching_card() {
+        let dir = tempdir().unwrap();
+        let card = dir.path().join("n3ds_sd");
+        let cache = dir.path().join("cache");
+        fs::create_dir_all(card.join("Nintendo 3DS")).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+
+        let fake_nds = dir.path().join("custom.nds");
+        fs::write(&fake_nds, vec![0xAAu8; 1024]).unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for blocked in [
+            DeviceTarget::Nintendo3ds,
+            DeviceTarget::DspicoUf2,
+            DeviceTarget::Unknown,
+        ] {
+            let install_err = rt
+                .block_on(install_switcher_bootloader(&cache, &card, blocked, false))
+                .expect_err("install_switcher_bootloader must reject non-flashcart target");
+            assert!(!install_err.is_empty());
+
+            let save_err = save_switcher_config(&card, blocked, SwitcherConfig::default())
+                .expect_err("save_switcher_config must reject non-flashcart target");
+            assert!(!save_err.is_empty());
+
+            let add_err = add_local_shell(
+                &card,
+                blocked,
+                &fake_nds,
+                "Test".into(),
+                "1.0".into(),
+                ShellFamily::Custom,
+                "/_pico".into(),
+                BootHotkey::None,
+                false,
+            )
+            .expect_err("add_local_shell must reject non-flashcart target");
+            assert!(!add_err.is_empty());
+        }
+
+        assert!(!card.join("boot.nds").exists());
+        assert!(!card.join("_picoboot.nds").exists());
+        assert!(!card.join("_switcher").exists());
     }
 }

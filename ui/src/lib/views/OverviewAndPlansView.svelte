@@ -84,10 +84,13 @@
     pendingConfirmTarget ? hardwareOptionForTarget(pendingConfirmTarget) : null,
   );
 
-  // Reset directory / confirmation state cleanly when inspecting a different SD card path
+  // Reset directory / confirmation state cleanly when inspecting a different SD card path or target
+  let lastCardKey = $state<string | null>(null);
   let lastCardPath = $state<string | null>(null);
   $effect(() => {
     const path = report.card_path;
+    const target = report.target;
+    const cardKey = `${path}::${target}`;
     if (path !== lastCardPath) {
       lastCardPath = path;
       showDirectory = false;
@@ -95,18 +98,25 @@
       searchQuery = '';
       categoryFilter = 'all';
       viewMode = 'cards';
+    }
+    if (cardKey !== lastCardKey) {
+      lastCardKey = cardKey;
       sweepPreview = null;
       sweepResult = null;
       healthError = null;
       playCardReport = null;
       playCardError = null;
-      inspectCardHealth(path)
-        .then((res) => {
-          if (lastCardPath === path) healthReport = res;
-        })
-        .catch((e) => {
-          if (lastCardPath === path) healthError = e instanceof Error ? e.message : String(e);
-        });
+      if (target === 'dspico_uf2') {
+        healthReport = null;
+      } else {
+        inspectCardHealth(path)
+          .then((res) => {
+            if (lastCardKey === cardKey) healthReport = res;
+          })
+          .catch((e) => {
+            if (lastCardKey === cardKey) healthError = e instanceof Error ? e.message : String(e);
+          });
+      }
     }
   });
 
@@ -676,7 +686,7 @@
           </div>
         </details>
 
-        {#if healthReport || healthError}
+        {#if report.target !== 'dspico_uf2' && (healthReport || healthError)}
           <div style="margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border-subtle); display: flex; flex-direction: column; gap: 8px;">
             <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;">
               <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">

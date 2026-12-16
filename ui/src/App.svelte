@@ -36,6 +36,7 @@
   import SwitcherView from './lib/views/SwitcherView.svelte';
   import {
     formatBytes,
+    isDsFlashcartTarget,
     type BackupMode,
     type BackupReport,
     type CardInventory,
@@ -107,6 +108,11 @@
   let mainEl: HTMLElement | undefined = $state();
 
   const selectedVolume = $derived(volumes.find((v) => v.path === selectedPath) ?? null);
+  const canUseSwitcher = $derived(isDsFlashcartTarget(report?.target));
+  const canUseProfiles = $derived(
+    Boolean(report && report.target !== 'dspico_uf2' && report.target !== 'unknown'),
+  );
+  const canUseBrowse = $derived(Boolean(report && report.target !== 'dspico_uf2'));
 
   function scrollMainToTop() {
     mainEl?.scrollTo({ top: 0, behavior: 'instant' });
@@ -118,6 +124,16 @@
     selectedPlan?.id;
     stepIndex;
     scrollMainToTop();
+  });
+
+  $effect(() => {
+    if (activeTab === 'switcher' && !canUseSwitcher) {
+      activeTab = 'overview';
+    } else if (activeTab === 'profiles' && !canUseProfiles) {
+      activeTab = 'overview';
+    } else if (activeTab === 'browse' && !canUseBrowse) {
+      activeTab = 'overview';
+    }
   });
 
   function targetBadgeInfo(target: DeviceTarget): { label: string; tone: 'accent' | 'info' } | null {
@@ -207,7 +223,7 @@
     }
     try {
       report = await inspectCard(path, nextOverride);
-      if (activeTab === 'browse') {
+      if (activeTab === 'browse' && report.target !== 'dspico_uf2') {
         void loadInventory(path);
       }
     } catch (e) {
@@ -541,33 +557,39 @@
           <Icon name="grid" size={15} />
           <span>Overview &amp; Plans</span>
         </button>
-        <button
-          type="button"
-          class={`nav-item ${activeTab === 'switcher' ? 'active' : ''}`}
-          aria-current={activeTab === 'switcher' ? 'page' : undefined}
-          onclick={() => (activeTab = 'switcher')}
-        >
-          <Icon name="swap" size={15} />
-          <span>Lumen Switcher</span>
-        </button>
-        <button
-          type="button"
-          class={`nav-item ${activeTab === 'profiles' ? 'active' : ''}`}
-          aria-current={activeTab === 'profiles' ? 'page' : undefined}
-          onclick={() => (activeTab = 'profiles')}
-        >
-          <Icon name="users" size={15} />
-          <span>Profiles</span>
-        </button>
-        <button
-          type="button"
-          class={`nav-item ${activeTab === 'browse' ? 'active' : ''}`}
-          aria-current={activeTab === 'browse' ? 'page' : undefined}
-          onclick={handleOpenBrowse}
-        >
-          <Icon name="sliders" size={15} />
-          <span>Browse &amp; Configure</span>
-        </button>
+        {#if canUseSwitcher}
+          <button
+            type="button"
+            class={`nav-item ${activeTab === 'switcher' ? 'active' : ''}`}
+            aria-current={activeTab === 'switcher' ? 'page' : undefined}
+            onclick={() => (activeTab = 'switcher')}
+          >
+            <Icon name="swap" size={15} />
+            <span>Lumen Switcher</span>
+          </button>
+        {/if}
+        {#if canUseProfiles}
+          <button
+            type="button"
+            class={`nav-item ${activeTab === 'profiles' ? 'active' : ''}`}
+            aria-current={activeTab === 'profiles' ? 'page' : undefined}
+            onclick={() => (activeTab = 'profiles')}
+          >
+            <Icon name="users" size={15} />
+            <span>Profiles</span>
+          </button>
+        {/if}
+        {#if canUseBrowse}
+          <button
+            type="button"
+            class={`nav-item ${activeTab === 'browse' ? 'active' : ''}`}
+            aria-current={activeTab === 'browse' ? 'page' : undefined}
+            onclick={handleOpenBrowse}
+          >
+            <Icon name="sliders" size={15} />
+            <span>Browse &amp; Configure</span>
+          </button>
+        {/if}
         <button
           type="button"
           class={`nav-item ${activeTab === 'push3ds' ? 'active' : ''}`}
@@ -724,18 +746,18 @@
           </Button>
         </div>
       </section>
-    {:else if !selectedPlan && activeTab === 'switcher'}
+    {:else if !selectedPlan && activeTab === 'switcher' && canUseSwitcher}
       <SwitcherView
         cardPath={selectedPath!}
         target={report.target}
         onChanged={() => selectedPath && selectCard(selectedPath, targetOverride)}
       />
-    {:else if !selectedPlan && activeTab === 'profiles'}
+    {:else if !selectedPlan && activeTab === 'profiles' && canUseProfiles}
       <ProfilesView
         cardPath={selectedPath!}
         onChanged={() => selectedPath && selectCard(selectedPath, targetOverride)}
       />
-    {:else if !selectedPlan && activeTab === 'browse'}
+    {:else if !selectedPlan && activeTab === 'browse' && canUseBrowse}
       <BrowseCardView
         cardPath={selectedPath!}
         {inventory}
@@ -758,7 +780,7 @@
         onChangeTarget={(t) => selectedPath && selectCard(selectedPath, t)}
         onSelectPlan={handleSelectPlan}
         onAuraAction={async (action) => {
-          if (action === 'open_switcher_aura_lite') {
+          if (action === 'open_switcher_aura_lite' && canUseSwitcher) {
             activeTab = 'switcher';
             scrollMainToTop();
           } else if (action === 'open_push_3ds') {

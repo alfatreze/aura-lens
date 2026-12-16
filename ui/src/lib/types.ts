@@ -818,6 +818,12 @@ export interface SaveTransferReport {
   previous_dest_archived: string | null;
 }
 
+export function isDsFlashcartTarget(target: DeviceTarget | null | undefined): boolean {
+  return Boolean(
+    target && target !== 'nintendo_3ds' && target !== 'dspico_uf2' && target !== 'unknown',
+  );
+}
+
 export function formatBytes(bytes: number): string {
   if (!bytes || bytes <= 0) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
