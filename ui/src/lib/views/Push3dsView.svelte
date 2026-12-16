@@ -476,7 +476,7 @@
         <div class="eyebrow">Library Artwork · One-Click Sync</div>
         <h3 style="margin: 4px 0 4px;">Sync Library Covers (GameTDB)</h3>
         <p class="muted" style="margin: 0; font-size: 13px;">
-          Reads your scanned <span class="mono">_aura/library_index.bin</span> and SD <span class="mono">.nds</span> ROM headers, fetches missing box art from <span class="mono">art.gametdb.com</span>, and writes <span class="mono">.t3x</span> &amp; <span class="mono">.bmp</span> covers automatically.
+          Reads <span class="mono">_aura/library_index.bin</span> and SD <span class="mono">.nds</span> headers, fetches <span class="mono">EN</span>/<span class="mono">US</span>/regional + cross-region covers from <span class="mono">art.gametdb.com</span> (with Libretro box-art fallback), and writes <span class="mono">.t3x</span> &amp; <span class="mono">.bmp</span> covers automatically.
         </p>
       </div>
       <Button

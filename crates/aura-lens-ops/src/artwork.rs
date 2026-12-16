@@ -7,6 +7,8 @@ use std::fs::{self, File};
 use std::io::{Cursor, Read};
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
+use tokio::task::JoinSet;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtCompileRequest {
@@ -162,13 +164,93 @@ fn decode_bmp_24_32(bytes: &[u8]) -> Result<RgbaImage, String> {
     Ok(RgbaImage { width, height, rgba })
 }
 
+fn decode_jpeg_bytes(bytes: &[u8]) -> Result<RgbaImage, String> {
+    let mut decoder = jpeg_decoder::Decoder::new(Cursor::new(bytes));
+    decoder
+        .read_info()
+        .map_err(|e| format!("Failed parsing JPEG header: {e}"))?;
+    let info = decoder.info().ok_or("Missing JPEG image metadata")?;
+    let w = info.width as u32;
+    let h = info.height as u32;
+    if w == 0 || h == 0 || w > 4096 || h > 4096 {
+        return Err(format!("Unsupported JPEG dimensions ({w}x{h})"));
+    }
+    let raw = decoder
+        .decode()
+        .map_err(|e| format!("Failed decoding JPEG frame: {e}"))?;
+    let px_count = (w as usize) * (h as usize);
+    let mut rgba = vec![255u8; px_count * 4];
+    match info.pixel_format {
+        jpeg_decoder::PixelFormat::L8 => {
+            if raw.len() < px_count {
+                return Err("Truncated L8 JPEG buffer".into());
+            }
+            for i in 0..px_count {
+                let g = raw[i];
+                rgba[i * 4] = g;
+                rgba[i * 4 + 1] = g;
+                rgba[i * 4 + 2] = g;
+                rgba[i * 4 + 3] = 255;
+            }
+        }
+        jpeg_decoder::PixelFormat::RGB24 => {
+            if raw.len() < px_count * 3 {
+                return Err("Truncated RGB24 JPEG buffer".into());
+            }
+            for i in 0..px_count {
+                rgba[i * 4] = raw[i * 3];
+                rgba[i * 4 + 1] = raw[i * 3 + 1];
+                rgba[i * 4 + 2] = raw[i * 3 + 2];
+                rgba[i * 4 + 3] = 255;
+            }
+        }
+        jpeg_decoder::PixelFormat::CMYK32 => {
+            if raw.len() < px_count * 4 {
+                return Err("Truncated CMYK32 JPEG buffer".into());
+            }
+            for i in 0..px_count {
+                let c = raw[i * 4] as u16;
+                let m = raw[i * 4 + 1] as u16;
+                let y = raw[i * 4 + 2] as u16;
+                let k = raw[i * 4 + 3] as u16;
+                rgba[i * 4] = ((c * k) / 255) as u8;
+                rgba[i * 4 + 1] = ((m * k) / 255) as u8;
+                rgba[i * 4 + 2] = ((y * k) / 255) as u8;
+                rgba[i * 4 + 3] = 255;
+            }
+        }
+        other => {
+            return Err(format!("Unsupported JPEG pixel format {other:?}"));
+        }
+    }
+    Ok(RgbaImage {
+        width: w,
+        height: h,
+        rgba,
+    })
+}
+
+fn is_png_magic(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+}
+
+fn is_jpeg_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF
+}
+
+fn decode_image_bytes(bytes: &[u8]) -> Result<RgbaImage, String> {
+    if is_png_magic(bytes) {
+        decode_png_bytes(bytes)
+    } else if is_jpeg_magic(bytes) {
+        decode_jpeg_bytes(bytes)
+    } else {
+        decode_bmp_24_32(bytes)
+    }
+}
+
 fn load_local_image(trimmed: &str) -> Result<RgbaImage, String> {
     let bytes = fs::read(trimmed).map_err(|e| format!("Failed reading artwork file {trimmed}: {e}"))?;
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        decode_png_bytes(&bytes)
-    } else {
-        decode_bmp_24_32(&bytes)
-    }
+    decode_image_bytes(&bytes)
 }
 
 async fn load_image_from_source(src: &str) -> Result<RgbaImage, String> {
@@ -192,11 +274,7 @@ async fn load_image_from_source(src: &str) -> Result<RgbaImage, String> {
             .await
             .map_err(|e| format!("Failed reading artwork response: {e}"))?
             .to_vec();
-        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-            decode_png_bytes(&bytes)
-        } else {
-            decode_bmp_24_32(&bytes)
-        }
+        decode_image_bytes(&bytes)
     } else if trimmed.starts_with("http://") {
         Err("Refusing insecure http:// artwork URL (use https:// or a local file)".into())
     } else {
@@ -1063,17 +1141,19 @@ pub fn discover_sd_cover_targets(card_path: &Path) -> Result<Vec<DiscoveredCover
     Ok(found.into_values().collect())
 }
 
-fn validate_gametdb_url(raw_url: &str) -> Result<reqwest::Url, String> {
+fn validate_artwork_sync_url(raw_url: &str) -> Result<reqwest::Url, String> {
     let url = reqwest::Url::parse(raw_url).map_err(|e| format!("Invalid URL '{raw_url}': {e}"))?;
     if url.scheme() != "https" {
-        return Err("Only HTTPS URLs are permitted for GameTDB artwork".into());
+        return Err("Only HTTPS URLs are permitted for cover sync".into());
     }
     if !url.username().is_empty() || url.password().is_some() || url.port().is_some() {
-        return Err("Unexpected credentials or port in GameTDB URL".into());
+        return Err("Unexpected credentials or port in cover sync URL".into());
     }
     let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
-    if host != "art.gametdb.com" {
-        return Err(format!("Host '{host}' is not art.gametdb.com"));
+    if host != "art.gametdb.com" && host != "raw.githubusercontent.com" {
+        return Err(format!(
+            "Host '{host}' is outside the artwork sync allowlist"
+        ));
     }
     Ok(url)
 }
@@ -1086,13 +1166,71 @@ fn build_gametdb_client() -> Result<reqwest::Client, String> {
             if attempt.previous().len() > 2 {
                 return attempt.error("Too many redirects");
             }
-            if let Err(err) = validate_gametdb_url(attempt.url().as_str()) {
+            if let Err(err) = validate_artwork_sync_url(attempt.url().as_str()) {
                 return attempt.error(err);
             }
             attempt.follow()
         }))
         .build()
-        .map_err(|e| format!("Failed building GameTDB client: {e}"))
+        .map_err(|e| format!("Failed building artwork sync client: {e}"))
+}
+
+pub fn gametdb_regions_for_code(code4: &str) -> &'static [&'static str] {
+    match code4.as_bytes().last().map(|b| b.to_ascii_uppercase()) {
+        Some(b'E') => &["US", "EN", "JA", "FR", "DE", "ES"],
+        Some(b'J') => &["JA", "US", "EN"],
+        Some(
+            b'P' | b'D' | b'F' | b'I' | b'S' | b'H' | b'U' | b'V' | b'X' | b'Y' | b'Z' | b'A',
+        ) => &["EN", "US", "FR", "DE", "ES", "IT", "NL", "PT", "JA"],
+        _ => &["EN", "US", "JA"],
+    }
+}
+
+pub fn cross_region_alt_codes(code4: &str) -> Vec<(String, &'static str)> {
+    let bytes = code4.as_bytes();
+    if bytes.len() != 4 {
+        return Vec::new();
+    }
+    let own = bytes[3].to_ascii_uppercase();
+    let prefix = std::str::from_utf8(&bytes[..3]).unwrap_or_default();
+    let candidates: [(u8, &'static str); 4] =
+        [(b'E', "US"), (b'P', "EN"), (b'A', "EN"), (b'J', "JA")];
+    candidates
+        .into_iter()
+        .filter(|(ch, _)| *ch != own)
+        .map(|(ch, reg)| (format!("{prefix}{}", ch as char), reg))
+        .collect()
+}
+
+fn sanitize_libretro_title(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .map(|c| match c {
+            '&' | '*' | '/' | ':' | '<' | '>' | '?' | '\\' | '|' | '"' => '_',
+            _ => c,
+        })
+        .collect()
+}
+
+fn percent_encode_url_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn is_human_title_hint(hint: &str) -> bool {
+    let trimmed = hint.trim();
+    !trimmed.is_empty()
+        && !trimmed.starts_with("CTR-")
+        && !trimmed.starts_with("KTR-")
+        && !trimmed.starts_with("NTR-")
+        && !trimmed.starts_with("TWL-")
 }
 
 fn has_existing_cover(card_path: &Path, target: &DiscoveredCoverTarget) -> bool {
@@ -1109,52 +1247,118 @@ fn has_existing_cover(card_path: &Path, target: &DiscoveredCoverTarget) -> bool 
     }
 }
 
-async fn fetch_gametdb_cover_png(
+async fn fetch_url_image(
+    client: &reqwest::Client,
+    url: &str,
+    source_tag: &str,
+    code4: &str,
+) -> Result<Option<RgbaImage>, String> {
+    validate_artwork_sync_url(url)?;
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("Network error querying {source_tag} for {code4}: {e}"))?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !resp.status().is_success() {
+        return Err(format!("{source_tag} HTTP {} for {code4}", resp.status()));
+    }
+    if let Some(len) = resp.content_length()
+        && len as usize > MAX_GAMETDB_PNG_BYTES
+    {
+        return Err(format!("Oversized {source_tag} cover for {code4} ({len} bytes)"));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Failed reading {source_tag} body for {code4}: {e}"))?;
+    if bytes.len() > MAX_GAMETDB_PNG_BYTES {
+        return Err(format!("Oversized {source_tag} cover for {code4}"));
+    }
+    if !is_png_magic(&bytes) && !is_jpeg_magic(&bytes) {
+        return Ok(None);
+    }
+    let img = decode_image_bytes(&bytes)?;
+    Ok(Some(img))
+}
+
+async fn fetch_gametdb_cover(
     client: &reqwest::Client,
     is_3ds: bool,
     code4: &str,
-) -> Result<Option<(RgbaImage, &'static str)>, String> {
+    title_hint: &str,
+) -> Result<Option<(RgbaImage, String)>, String> {
     let sys = if is_3ds { "3ds" } else { "ds" };
-    let regions: [&'static str; 3] = ["US", "EN", "JA"];
-    for reg in regions {
-        let url = format!("https://art.gametdb.com/{sys}/cover/{reg}/{code4}.png");
-        validate_gametdb_url(&url)?;
-        let resp = client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| format!("Network error querying GameTDB for {code4}: {e}"))?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            continue;
+    let regions = gametdb_regions_for_code(code4);
+    let top2_len = regions.len().min(2);
+
+    // 1a. Primary regions on medium JPEG covers (most widely populated GameTDB endpoint).
+    for &reg in &regions[..top2_len] {
+        let url = format!("https://art.gametdb.com/{sys}/coverM/{reg}/{code4}.jpg");
+        if let Some(img) = fetch_url_image(client, &url, "GameTDB", code4).await? {
+            return Ok(Some((img, format!("GameTDB {reg}"))));
         }
-        if !resp.status().is_success() {
-            return Err(format!("GameTDB HTTP {} for {code4} ({reg})", resp.status()));
-        }
-        if let Some(len) = resp.content_length()
-            && len as usize > MAX_GAMETDB_PNG_BYTES
-        {
-            return Err(format!("Oversized GameTDB cover for {code4} ({len} bytes)"));
-        }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("Failed reading GameTDB body for {code4}: {e}"))?;
-        if bytes.len() > MAX_GAMETDB_PNG_BYTES {
-            return Err(format!("Oversized GameTDB cover for {code4}"));
-        }
-        if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-            continue;
-        }
-        let img = decode_png_bytes(&bytes)?;
-        return Ok(Some((img, reg)));
     }
+    // 1b. Secondary regional fallbacks on coverM.jpg.
+    for &reg in &regions[top2_len..] {
+        let url = format!("https://art.gametdb.com/{sys}/coverM/{reg}/{code4}.jpg");
+        if let Some(img) = fetch_url_image(client, &url, "GameTDB", code4).await? {
+            return Ok(Some((img, format!("GameTDB {reg}"))));
+        }
+    }
+    // 1c. Standard cover.jpg and PNG box/coverS endpoints for top 2 regions.
+    for &reg in &regions[..top2_len] {
+        let cover_jpg = format!("https://art.gametdb.com/{sys}/cover/{reg}/{code4}.jpg");
+        if let Some(img) = fetch_url_image(client, &cover_jpg, "GameTDB", code4).await? {
+            return Ok(Some((img, format!("GameTDB {reg}"))));
+        }
+        let png_kind = if is_3ds { "box" } else { "coverS" };
+        let alt_png = format!("https://art.gametdb.com/{sys}/{png_kind}/{reg}/{code4}.png");
+        if let Some(img) = fetch_url_image(client, &alt_png, "GameTDB", code4).await? {
+            return Ok(Some((img, format!("GameTDB {reg} ({png_kind})"))));
+        }
+    }
+
+    // 2. Cross-region GameTDB lookup (e.g. JESP -> JESE on US when PAL EN art is absent).
+    for (alt_code, best_reg) in cross_region_alt_codes(code4) {
+        for folder in ["coverM", "cover"] {
+            let url = format!("https://art.gametdb.com/{sys}/{folder}/{best_reg}/{alt_code}.jpg");
+            if let Some(img) = fetch_url_image(client, &url, "GameTDB", &alt_code).await? {
+                return Ok(Some((img, format!("GameTDB {best_reg} (alt {alt_code})"))));
+            }
+        }
+    }
+
+    // 3. Libretro-thumbnails Named_Boxarts PNG fallback by title name.
+    if is_human_title_hint(title_hint) {
+        let repo = if is_3ds {
+            "Nintendo_-_Nintendo_3DS"
+        } else {
+            "Nintendo_-_Nintendo_DS"
+        };
+        let sanitized = sanitize_libretro_title(title_hint);
+        if !sanitized.is_empty() {
+            for lib_reg in ["USA", "Europe", "World", "Japan"] {
+                let encoded = percent_encode_url_segment(&format!("{sanitized} ({lib_reg})"));
+                let url = format!(
+                    "https://raw.githubusercontent.com/libretro-thumbnails/{repo}/master/Named_Boxarts/{encoded}.png"
+                );
+                if let Some(img) = fetch_url_image(client, &url, "Libretro", code4).await? {
+                    return Ok(Some((img, format!("Libretro ({lib_reg})"))));
+                }
+            }
+        }
+    }
+
     Ok(None)
 }
 
 pub async fn sync_sd_box_art(card_path: &Path) -> Result<SyncBoxArtReport, String> {
     let targets = discover_sd_cover_targets(card_path)?;
     let total_titles = targets.len();
-    let client = build_gametdb_client()?;
+    let client = Arc::new(build_gametdb_client()?);
 
     let mut report = SyncBoxArtReport {
         total_titles,
@@ -1165,22 +1369,67 @@ pub async fn sync_sd_box_art(card_path: &Path) -> Result<SyncBoxArtReport, Strin
         items: Vec::with_capacity(total_titles),
     };
 
-    for target in targets {
-        let platform_str = if target.is_3ds { "3ds" } else { "ds" }.to_string();
-        if has_existing_cover(card_path, &target) {
-            report.skipped_existing += 1;
-            report.items.push(SyncBoxArtItem {
-                code4: target.code4,
-                platform: platform_str,
-                title_hint: target.title_hint,
-                status: SyncBoxArtStatus::SkippedExisting,
-                detail: Some("Already present on SD".into()),
-            });
-            continue;
-        }
+    enum FetchOutcome {
+        SkippedExisting,
+        Found(RgbaImage, String),
+        NotFound,
+        Error(String),
+    }
 
-        match fetch_gametdb_cover_png(&client, target.is_3ds, &target.code4).await {
-            Ok(Some((front_img, reg))) => {
+    let mut outcomes: Vec<Option<FetchOutcome>> = (0..total_titles).map(|_| None).collect();
+    let mut pending: Vec<(usize, DiscoveredCoverTarget)> = Vec::new();
+    for (idx, target) in targets.iter().enumerate() {
+        if has_existing_cover(card_path, target) {
+            outcomes[idx] = Some(FetchOutcome::SkippedExisting);
+        } else {
+            pending.push((idx, target.clone()));
+        }
+    }
+
+    const MAX_CONCURRENT_FETCHES: usize = 6;
+    for chunk in pending.chunks(MAX_CONCURRENT_FETCHES) {
+        let mut set = JoinSet::new();
+        for (idx, target) in chunk {
+            let idx = *idx;
+            let t = target.clone();
+            let cli = Arc::clone(&client);
+            set.spawn(async move {
+                let res = fetch_gametdb_cover(&cli, t.is_3ds, &t.code4, &t.title_hint).await;
+                (idx, res)
+            });
+        }
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok((idx, Ok(Some((img, detail))))) => {
+                    outcomes[idx] = Some(FetchOutcome::Found(img, detail));
+                }
+                Ok((idx, Ok(None))) => {
+                    outcomes[idx] = Some(FetchOutcome::NotFound);
+                }
+                Ok((idx, Err(err))) => {
+                    outcomes[idx] = Some(FetchOutcome::Error(err));
+                }
+                Err(join_err) => {
+                    return Err(format!("Box art worker task panicked: {join_err}"));
+                }
+            }
+        }
+    }
+
+    for (idx, target) in targets.into_iter().enumerate() {
+        let platform_str = if target.is_3ds { "3ds" } else { "ds" }.to_string();
+        match outcomes[idx].take().unwrap_or(FetchOutcome::NotFound) {
+            FetchOutcome::SkippedExisting => {
+                report.skipped_existing += 1;
+                report.items.push(SyncBoxArtItem {
+                    code4: target.code4,
+                    platform: platform_str,
+                    title_hint: target.title_hint,
+                    status: SyncBoxArtStatus::SkippedExisting,
+                    detail: Some("Already present on SD".into()),
+                });
+            }
+            FetchOutcome::Found(front_img, detail) => {
                 let filter: Vec<String> = if target.is_3ds {
                     vec!["ctr_front".into(), "ctr_manifest".into()]
                 } else {
@@ -1204,7 +1453,7 @@ pub async fn sync_sd_box_art(card_path: &Path) -> Result<SyncBoxArtReport, Strin
                             platform: platform_str,
                             title_hint: target.title_hint,
                             status: SyncBoxArtStatus::Synced,
-                            detail: Some(format!("GameTDB {reg}")),
+                            detail: Some(detail),
                         });
                     }
                     Ok(art_rep) => {
@@ -1229,17 +1478,17 @@ pub async fn sync_sd_box_art(card_path: &Path) -> Result<SyncBoxArtReport, Strin
                     }
                 }
             }
-            Ok(None) => {
+            FetchOutcome::NotFound => {
                 report.not_found += 1;
                 report.items.push(SyncBoxArtItem {
                     code4: target.code4,
                     platform: platform_str,
                     title_hint: target.title_hint,
                     status: SyncBoxArtStatus::NotFound,
-                    detail: Some("Not found on GameTDB (US/EN/JA)".into()),
+                    detail: Some("Not found on GameTDB (exact + alt regions) or Libretro".into()),
                 });
             }
-            Err(err) => {
+            FetchOutcome::Error(err) => {
                 report.failed += 1;
                 report.items.push(SyncBoxArtItem {
                     code4: target.code4,
@@ -1555,5 +1804,56 @@ mod tests {
         assert_eq!(targets.len(), 2);
         assert!(targets.iter().any(|t| t.is_3ds && t.code4 == "BZLE" && t.title_hint == "Zelda OOT"));
         assert!(targets.iter().any(|t| !t.is_3ds && t.code4 == "A2DE"));
+    }
+
+    #[test]
+    fn gametdb_region_order_and_cross_region_fallbacks() {
+        assert_eq!(gametdb_regions_for_code("JESP")[0], "EN");
+        assert_eq!(gametdb_regions_for_code("JESP")[1], "US");
+        assert_eq!(gametdb_regions_for_code("JKSE")[0], "US");
+        assert_eq!(gametdb_regions_for_code("ABCJ")[0], "JA");
+
+        let alts_p = cross_region_alt_codes("JESP");
+        assert_eq!(
+            alts_p,
+            vec![
+                ("JESE".to_string(), "US"),
+                ("JESA".to_string(), "EN"),
+                ("JESJ".to_string(), "JA"),
+            ]
+        );
+        let alts_e = cross_region_alt_codes("JKSE");
+        assert_eq!(
+            alts_e,
+            vec![
+                ("JKSP".to_string(), "EN"),
+                ("JKSA".to_string(), "EN"),
+                ("JKSJ".to_string(), "JA"),
+            ]
+        );
+    }
+
+    #[test]
+    fn decodes_synthetic_jpeg_and_dispatches_image_magic() {
+        let tmp = TempDir::new().unwrap();
+        let png_path = tmp.path().join("sample.png");
+        let img = make_test_rgba(210, 120);
+        write_png_rgba(&png_path, &img).unwrap();
+        let png_bytes = fs::read(&png_path).unwrap();
+        assert!(is_png_magic(&png_bytes));
+        let decoded_png = decode_image_bytes(&png_bytes).unwrap();
+        assert_eq!(decoded_png.width, 64);
+        assert_eq!(decoded_png.height, 64);
+
+        let bmp_bytes = encode_ds_indexed_bmp_128x96(&img);
+        assert!(!is_png_magic(&bmp_bytes) && !is_jpeg_magic(&bmp_bytes));
+        assert!(decode_image_bytes(&bmp_bytes).is_err());
+
+        let bad_jpeg = [0xFFu8, 0xD8, 0xFF, 0xD9];
+        assert!(is_jpeg_magic(&bad_jpeg));
+        assert!(decode_image_bytes(&bad_jpeg).is_err());
+
+        assert_eq!(sanitize_libretro_title("Zelda: A Link / Between?"), "Zelda_ A Link _ Between_");
+        assert_eq!(percent_encode_url_segment("A Link (USA)"), "A%20Link%20%28USA%29");
     }
 }

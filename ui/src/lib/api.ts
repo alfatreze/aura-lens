@@ -554,8 +554,8 @@ export async function pickImageFile(): Promise<string | null> {
   const result = await open({
     directory: false,
     multiple: false,
-    title: 'Select Box Art Image (PNG or 24/32-bit BMP)',
-    filters: [{ name: 'Artwork Images', extensions: ['png', 'bmp'] }],
+    title: 'Select Box Art Image (PNG, JPEG, or BMP)',
+    filters: [{ name: 'Artwork Images', extensions: ['png', 'jpg', 'jpeg', 'bmp'] }],
   });
   return typeof result === 'string' ? result : null;
 }
