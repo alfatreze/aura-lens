@@ -32,7 +32,8 @@
   import CardOverview from './lib/views/CardOverview.svelte';
   import BrowseCardView from './lib/views/BrowseCardView.svelte';
   import GuidedFlowView from './lib/views/GuidedFlowView.svelte';
-  import OverviewAndPlansView from './lib/views/OverviewAndPlansView.svelte';
+  import SoftwareView from './lib/views/SoftwareView.svelte';
+  import CardTools from './lib/views/CardTools.svelte';
   import ProfilesView from './lib/views/ProfilesView.svelte';
   import AirSyncView from './lib/views/AirSyncView.svelte';
   import SwitcherView from './lib/views/SwitcherView.svelte';
@@ -68,6 +69,7 @@
   const pages = Object.keys(tabs) as CardPage[];
   let activeTab = $state<CardPage | 'push3ds'>('overview');
   let initialPath = $state('');
+  let toolsBusy = $state(false);
   let profileBusy = $state(false);
   const scope = $derived(report?.id0_folders.map(f=>f.id0).sort().join('.') || selectedPath || '');
   let auraStageBusy = $state(false);
@@ -157,7 +159,7 @@
   const showShelf = $derived(!selectedPlan && !choosingSetup && !inspectError && !!selectedPath &&
     (report ? report.target === 'unknown' : !targetOverride && selectedVolume?.detected_target === 'unknown'));
   const targetName = $derived(selectedVolume?.name ?? selectedPath?.split('/').filter(Boolean).pop() ?? 'Folder');
-  const busy = $derived(scanning || backupBusy || executing || fetchingUpstream || planning || ejecting || auraStageBusy || artworkBusy || profileBusy);
+  const busy = $derived(scanning || backupBusy || executing || fetchingUpstream || planning || ejecting || auraStageBusy || artworkBusy || profileBusy || toolsBusy);
   let request = 0;
   let inventoryRequest = 0;
   let confirmAura = $state(false);
@@ -685,7 +687,7 @@
         </div>
       </header>
       {#if canUseBrowse}
-        <nav class="tabs" aria-label="Card tools" inert={artworkBusy || profileBusy}>
+        <nav class="tabs" aria-label="Card tools" inert={artworkBusy || profileBusy || toolsBusy || auraStageBusy}>
           {#each pages as tab}
             {#if tab !== 'switcher' || canUseSwitcher}
               <button class:chosen={activeTab === tab} aria-current={activeTab === tab ? 'page' : undefined}
@@ -776,6 +778,10 @@
       {/key}
     {:else if !selectedPlan && (activeTab === 'browse' || activeTab === 'files') && canUseBrowse}
       {#key selectedPath}
+      {#if activeTab==='files'}
+        <CardTools {report} {targetOverride} bind:busy={toolsBusy} onPlan={handleSelectPlan}
+          onChangeTarget={(t) => selectedPath && selectCard(selectedPath,t)}/>
+      {/if}
       <BrowseCardView
         section={activeTab} {initialPath}
         bind:artworkBusy
@@ -790,15 +796,15 @@
       />
       {/key}
     {:else if !selectedPlan}
-      <OverviewAndPlansView
+      {#key selectedPath}
+      <SoftwareView
         {report}
-        {targetOverride}
-        {scanning}
+        {inventory}
         {softwareStatusRefreshKey}
         auraBusy={auraStageBusy}
         auraResultMessage={auraStageNotice}
         auraResultError={auraStageError}
-        onChangeTarget={(t) => selectedPath && selectCard(selectedPath, t)}
+        onFiles={() => handleOpenBrowse('files')}
         onSelectPlan={handleSelectPlan}
         onAuraAction={async (action) => {
           if (action === 'open_switcher_aura_lite' && canUseSwitcher) {
@@ -811,8 +817,8 @@
             confirmAura = true;
           }
         }}
-        onScrollTop={scrollMainToTop}
       />
+      {/key}
     {:else}
       <div aria-busy={busy}>
       <GuidedFlowView

@@ -31,7 +31,7 @@
     {:else}
       <p>There’s no guided install for this model. Check the hardware notes before continuing.</p>
     {/each}
-    <button class="more" onclick={onMore}>See all software and compare options <Icon name="arrow-right" /></button>
+    <button class="more" onclick={onMore}>View software details <Icon name="arrow-right" /></button>
   </div>
 </section>
 <style>

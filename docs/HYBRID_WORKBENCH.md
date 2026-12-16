@@ -27,6 +27,14 @@ The native scan matches installed title folders against the Aura v3 index. It re
 
 Native card previews have a 12 MiB budget. For visible games, Lens can fetch larger display covers from GameTDB using the platform and game code. The app caches validated images under downloads/display-covers-v1 in its Mac cache directory. Failed lookups fall back to the card. Only Manage covers writes artwork to the card. Files & settings shows previews for up to 12 recent Rosalina screenshots and lists all pairs.
 
+## Software
+
+Software shows one row per supported package. On a configured 3DS, review Aura, the Luma3DS and GodMode9 pair, and a Homebrew apps bundle. Open a row for its files and setup steps. The installed count covers recognizable HOME Menu titles, not installers or loose 3DSX files. A status check that cannot compare both system versions leaves the pair marked as detected. The flashcart list separates the current menu from alternatives, with hardware cautions kept visible. Firmware mode is limited to the USB hardware.
+
+Files & settings → Card tools contains diagnostics, storage checks, cleanup preview, library artwork export and advanced recovery or model corrections. A repeated EmuNAND migration is deliberately kept away from everyday updates. The initial migration guide remains available when the detected setup needs it.
+
+Keep bundles as the unit of installation. Make optional components individually selectable only if they have independent compatibility checks, a known file set, a recovery path and tests against the supported device profiles. Avoid exposing individual loader files or generating arbitrary combinations of system components.
+
 ## Profiles
 
 Selecting a player changes the view only. Check the live and saved copies of a title, inspect DS saves, or expand the card-wide backup section. DS transfers default to copy. Live 3DS switching and restoration take place in Aura on the console.

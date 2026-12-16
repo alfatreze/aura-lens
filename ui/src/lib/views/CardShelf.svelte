@@ -3,7 +3,8 @@
   import { isDsFlashcartTarget, type DeviceTarget } from '../types';
   import Icon from '../ui/Icon.svelte';
 
-  let { onConfirm, onDismiss, onIdentify, inspected }: {
+  let { modelsOnly=false,onConfirm, onDismiss, onIdentify, inspected }: {
+    modelsOnly?:boolean;
     onConfirm: (target: DeviceTarget) => void;
     onDismiss: () => void;
     onIdentify: () => void;
@@ -24,19 +25,19 @@
     <h2>{choice.title}</h2>
     <img src={choice.previewImage} alt="" width="270" />
     <p>{choice.sdRequirement}</p>
-    {#if flashcart}
+    {#if flashcart || modelsOnly}
       <ul>{#each choice.visualCues as cue}<li>{cue}</li>{/each}</ul>
     {:else}
       <p>Use this setup for a console that already has boot9strap. If you’re unsure, check the console before continuing.</p>
     {/if}
     {#if choice.safetyWarning}<p class="notice warn">{choice.safetyWarning}</p>{/if}
     <button class="primary" onclick={() => choice && onConfirm(choice.target)}>
-      {flashcart ? 'This is my flashcart' : 'My 3DS has boot9strap'} <Icon name="arrow-right" />
+      {flashcart || modelsOnly ? 'This is my flashcart' : 'My 3DS has boot9strap'} <Icon name="arrow-right" />
     </button>
   </section>
-{:else if flashcart}
+{:else if flashcart || modelsOnly}
   <section class="view-enter">
-    <button class="back" onclick={() => { flashcart = false; filter = ''; }}>← All choices</button>
+    <button class="back" onclick={() => { if(modelsOnly) onDismiss(); else {flashcart = false; filter = '';} }}>← {modelsOnly?'Card tools':'All choices'}</button>
     <h2>Which flashcart do you have?</h2>
     <p>Match the label and revision on the cartridge.</p>
     <input type="search" aria-label="Find a flashcart" placeholder="Search by model or label website" bind:value={filter} />

@@ -180,6 +180,21 @@ try {
   assert.equal(grouped.byPlayer.get('guest001')[0].game.code,'AMCE');
   assert.equal(grouped.byPlayer.get('owner001')[0].path,'Game.sav');
   assert.equal(grouped.paired.has('other.sav'),false);
+  const softwareReport = {...await inspectCard(path('N3DS')),cfw:'luma3ds',has_boot_firm:true,
+    has_godmode9:true,luma_version:'13.1',godmode9_version:'2.1',likely_emunand_migrated:true,
+    has_emunand_split:true,has_aura_3dsx:true,installed_modern_titles:['Checkpoint','FBI'],homebrew_apps:[]};
+  const softScreen = view => render(App,{props:{card:{path:path('N3DS'),report:softwareReport,volumes},view}}).body
+    .replace(/<!--.*?-->/gs,'').replace(/<dialog.*?<\/dialog>/gs,'');
+  const software = softScreen('software');
+  assert.match(software,/On this card/);
+  assert.match(software,/Luma3DS v13.1 · GodMode9 v2.1/);
+  assert.match(software,/2 of 6 apps detected/);
+  assert.match(software,/Aura.*Homebrew Launcher/s);
+  assert.doesNotMatch(software,/Compare|Re-run Move|Card diagnostics|Export PNG|Preview cleanup/);
+  assert.equal((software.match(/class="software-row/g)??[]).length,3);
+  assert.match(softScreen('files'),/Card tools.*Check storage/s);
+  assert.match(await screen('PICO','software'),/On this card.*Pico-Launcher.*Other startup menus.*AKMenu-Next/s);
+  assert.match(await screen('N3DS','software'),/Guided setup/);
   assert.match(await screen('N3DS', 'files'), /Configuration files.*Luma3DS Configuration.*GodMode9.firm/s);
   assert.doesNotMatch(consoleView, /Lumen Switcher/);
   assert.match(await screen('PICO'), /Startup/);
