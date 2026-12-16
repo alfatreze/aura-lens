@@ -120,8 +120,23 @@ export async function inspectCard(
   targetOverride?: DeviceTarget | null,
 ): Promise<CardReport> {
   if (!isTauriRuntime()) {
-    const target = targetOverride && targetOverride !== 'unknown' ? targetOverride : MOCK_REPORT.target;
-    return { ...MOCK_REPORT, card_path: cardPath, target };
+    const volume = MOCK_VOLUMES.find(v => v.path === cardPath);
+    const detected = volume?.detected_target ?? 'unknown';
+    const target = targetOverride && targetOverride !== 'unknown' ? targetOverride : detected;
+    const base = { ...MOCK_REPORT, card_path: cardPath, target, detected_target: detected };
+    if (detected === 'nintendo_3ds') return base;
+    const pico = detected === 'dspico_sd';
+    const usb = detected === 'dspico_uf2';
+    return {
+      ...base, is_empty: volume?.name === 'UNTITLED', is_3ds_card: false,
+      is_uf2_bootloader: usb, uf2_board_info: usb ? 'RP2040' : null,
+      dspico_has_picoboot: pico, dspico_has_loader: pico, detected_kernels: pico ? ['Pico-Launcher'] : [],
+      cfw: 'unknown', has_boot_3dsx: false, has_reinand_files: false, has_a9lh_payload: false,
+      has_menuhax_files: false, has_ctrbootmanager: false, has_emunand_split: false,
+      region: 'unknown', model: 'unknown', id0_folders: [], homebrew_apps: [], legacy_clutter: [],
+      recommended_track: 'not_a3ds_card', warnings: [],
+      summary: pico ? 'Pico-Loader detected.' : usb ? 'USB bootloader connected.' : 'No hardware detected.',
+    };
   }
   return invoke<CardReport>('inspect_card', {
     cardPath,

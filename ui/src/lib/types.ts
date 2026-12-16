@@ -100,6 +100,7 @@ export interface LegacyClutterItem {
 }
 
 export interface CardReport {
+  is_empty: boolean;
   card_path: string;
   target: DeviceTarget;
   detected_target: DeviceTarget;

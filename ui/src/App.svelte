@@ -22,8 +22,9 @@
     stageAura3dsToSd,
     stageLocalUf2,
   } from './lib/api';
-  import type { ProposedPlan } from './lib/plans';
-  import Badge from './lib/ui/Badge.svelte';
+  import { backupTask, device, illustrations, overview, type Task } from './lib/workbench';
+  import SetupOptions from './lib/views/SetupOptions.svelte';
+  import CardShelf from './lib/views/CardShelf.svelte';
   import Button from './lib/ui/Button.svelte';
   import Icon from './lib/ui/Icon.svelte';
   import Modal from './lib/ui/Modal.svelte';
@@ -59,7 +60,7 @@
   let report = $state<CardReport | null>(null);
   let inspectError = $state<string | null>(null);
 
-  let activeTab = $state<'overview' | 'switcher' | 'profiles' | 'browse' | 'push3ds'>('overview');
+  let activeTab = $state<'summary' | 'overview' | 'switcher' | 'profiles' | 'browse' | 'push3ds'>('summary');
   let auraStageBusy = $state(false);
   let auraStageNotice = $state<string | null>(null);
   let auraStageError = $state<string | null>(null);
@@ -68,7 +69,8 @@
   let browsing = $state(false);
   let browseError = $state<string | null>(null);
 
-  let selectedPlan = $state<ProposedPlan | null>(null);
+  let choosingSetup = $state(false);
+  let selectedPlan = $state<Task | null>(null);
   let stepIndex = $state(0);
 
   let consoleCheck = $state<ConsoleCheckInput>({
@@ -121,6 +123,7 @@
   $effect(() => {
     selectedPath;
     activeTab;
+    choosingSetup;
     selectedPlan?.id;
     stepIndex;
     scrollMainToTop();
@@ -136,42 +139,35 @@
     }
   });
 
-  function targetBadgeInfo(target: DeviceTarget): { label: string; tone: 'accent' | 'info' } | null {
-    switch (target) {
-      case 'nintendo_3ds':
-        return { label: '3DS', tone: 'accent' };
-      case 'm3ds_real':
-        return { label: 'M3DS', tone: 'accent' };
-      case 'm3i_zero_g003':
-        return { label: 'G003', tone: 'accent' };
-      case 'dspico_sd':
-        return { label: 'DSpico', tone: 'accent' };
-      case 'dspico_uf2':
-        return { label: 'RPI-RP2', tone: 'info' };
-      case 'ace3ds_r4ils':
-        return { label: 'Ace3DS', tone: 'accent' };
-      case 'dstti_demon':
-      case 'dstti_clone':
-        return { label: 'DSTTi', tone: 'accent' };
-      case 'r4ids_cn':
-      case 'r4_original':
-        return { label: 'R4', tone: 'accent' };
-      case 'acekard2i':
-        return { label: 'Acekard', tone: 'accent' };
-      case 'bl2ck_clone':
-        return { label: 'BL2CK', tone: 'accent' };
-      case 'supercard_dsone':
-        return { label: 'DSONE', tone: 'accent' };
-      case 'supercard_dstwo':
-        return { label: 'DSTWO', tone: 'accent' };
-      case 'ezflash_parallel':
-        return { label: 'EZ-Flash', tone: 'accent' };
-      case 'cyclods_edge':
-        return { label: 'Cyclo/EDGE', tone: 'accent' };
-      case 'stargate3ds':
-        return { label: 'Stargate', tone: 'accent' };
-      default:
-        return null;
+  const info = $derived(device(report?.target ?? 'unknown'));
+  const showShelf = $derived(report?.is_empty && report.target === 'unknown');
+  const targetName = $derived(selectedVolume?.name ?? selectedPath?.split('/').filter(Boolean).pop() ?? 'Folder');
+  const busy = $derived(scanning || backupBusy || executing || fetchingUpstream || planning || ejecting || auraStageBusy);
+  let request = 0;
+  let inventoryRequest = 0;
+  let confirmAura = $state(false);
+  let ejected = $state(false);
+
+  async function beginSetup(target: DeviceTarget) {
+    if (!selectedPath || !showShelf || busy) return;
+    await selectCard(selectedPath, target);
+    if (report?.is_empty && report.target === target) choosingSetup = true;
+    else if (selectedPath) await selectCard(selectedPath, null, true);
+  }
+
+  function exitGuide() {
+    if (busy) return;
+    selectedPlan = null;
+    inspectError = null;
+    stepIndex = 0;
+    activeTab = 'summary';
+    if (choosingSetup && selectedPath) {
+      choosingSetup = false;
+      void selectCard(selectedPath, null, true);
+    } else if (ejected) {
+      selectedPath = null;
+      report = null;
+      targetOverride = null;
     }
   }
 
@@ -179,8 +175,21 @@
     scanning = true;
     try {
       const list = await listVolumes();
+      inspectError = null;
+      const wasMounted = selectedVolume !== null;
       volumes = list;
-      if (autoSelect && !selectedPath) {
+      if (wasMounted && !list.some(v => v.path === selectedPath) && !selectedPlan) {
+        selectedPath = null;
+        report = null;
+        inventory = null;
+        inventoryRequest++;
+        browsing = false;
+        activeTab = 'summary';
+        if (!autoSelect) return;
+      }
+      if (autoSelect && selectedVolume) {
+        await selectCard(selectedVolume.path, null, true);
+      } else if (autoSelect && !selectedPath) {
         const preferred =
           list.find((v) => v.detected_target && v.detected_target !== 'unknown') ?? list[0];
         if (preferred) {
@@ -194,7 +203,8 @@
     }
   }
 
-  async function selectCard(path: string, overrideArg?: DeviceTarget | null) {
+  async function selectCard(path: string, overrideArg?: DeviceTarget | null, reset = false) {
+    const id = ++request;
     const switchingCard = path !== selectedPath;
     const nextOverride = overrideArg !== undefined ? overrideArg : switchingCard ? null : targetOverride;
     const switchingTarget = nextOverride !== targetOverride;
@@ -202,7 +212,16 @@
     targetOverride = nextOverride;
     inspectError = null;
     scanning = true;
-    if (switchingCard || switchingTarget) {
+    if (switchingCard || switchingTarget || reset) {
+      report = null;
+      ejected = false;
+      choosingSetup = false;
+      activeTab = nextOverride ? 'overview' : 'summary';
+      inventoryRequest++;
+      browsing = false;
+      inventory = null;
+      auraStageNotice = auraStageError = null;
+      consoleCheck = { boot_without_sd: 'unknown', firmware_version: null, region_override: null, model_override: null, sysnand_id0_override: null };
       selectedPlan = null;
       stepIndex = 0;
       builtPlan = null;
@@ -212,37 +231,52 @@
       artifacts = {};
       upstreamWarnings = [];
       fetchError = null;
-    }
-    if (switchingCard) {
       backupReport = null;
       manualBackupConfirmed = false;
       backupError = null;
       ejectMessage = null;
-      inventory = null;
       browseError = null;
     }
     try {
-      report = await inspectCard(path, nextOverride);
+      const result = await inspectCard(path, nextOverride);
+      if (id !== request) return;
+      if (selectedVolume?.detected_target === 'dspico_uf2' && !result.is_uf2_bootloader) {
+        throw new Error('USB firmware volume could not be verified. Reconnect it and refresh drives.');
+      }
+      if (result.is_uf2_bootloader !== (result.target === 'dspico_uf2')) {
+        throw new Error('The selected hardware does not match the USB connection. Refresh drives.');
+      }
+      if (selectedPlan && report && report.detected_target !== result.detected_target &&
+          result.detected_target !== report.target) {
+        throw new Error('The card type changed during setup. Leave the guide and inspect the card again.');
+      }
+      if (ejected) ejectMessage = null;
+      ejected = false;
+      report = result;
       if (activeTab === 'browse' && report.target !== 'dspico_uf2') {
         void loadInventory(path);
       }
     } catch (e) {
-      report = null;
+      if (id !== request) return;
+      if (!selectedPlan) report = null;
+      else ejected = true;
       inspectError = String(e);
     } finally {
-      scanning = false;
+      if (id === request) scanning = false;
     }
   }
 
   async function loadInventory(path: string) {
+    const id = ++inventoryRequest;
     browsing = true;
     browseError = null;
     try {
-      inventory = await browseCard(path);
+      const data = await browseCard(path);
+      if (id === inventoryRequest) inventory = data;
     } catch (e) {
-      browseError = String(e);
+      if (id === inventoryRequest) browseError = String(e);
     } finally {
-      browsing = false;
+      if (id === inventoryRequest) browsing = false;
     }
   }
 
@@ -258,16 +292,18 @@
     if (!selectedPath) {
       throw new Error('No SD card selected.');
     }
-    const res = await saveConfigFile(selectedPath, relPath, content);
+    const path = selectedPath;
+    const res = await saveConfigFile(path, relPath, content);
+    if (selectedPath !== path) return res;
     // Refresh card diagnosis & inventory so Overview warnings reflect updated config.
-    await Promise.all([selectCard(selectedPath, targetOverride), loadInventory(selectedPath)]);
+    await selectCard(path, targetOverride);
     return res;
   }
 
   async function handleChooseFolder() {
     const picked = await pickFolder('Select 3DS / Flashcart SD Card Folder');
     if (picked) {
-      await selectCard(picked);
+      await selectCard(picked, null, true);
     }
   }
 
@@ -342,13 +378,13 @@
   }
 
   async function handleStartBackup() {
-    if (!selectedPath) return;
-    const dest = await pickFolder('Select Backup Destination Folder (on Mac)');
-    if (!dest) return;
+    if (!selectedPath || busy || ejected) return;
     backupBusy = true;
     backupError = null;
     progress = null;
     try {
+      const dest = await pickFolder('Select Backup Destination Folder (on Mac)');
+      if (!dest) return;
       backupReport = await runBackupCard(selectedPath, dest, backupMode);
     } catch (e) {
       backupError = String(e);
@@ -358,14 +394,13 @@
   }
 
   async function handleResumeBackup(existingDir?: string) {
-    if (!selectedPath) return;
-    const dir =
-      existingDir ?? (await pickFolder('Select Partial Aura Lens Backup Folder to Resume'));
-    if (!dir) return;
+    if (!selectedPath || busy || ejected) return;
     backupBusy = true;
     backupError = null;
     progress = null;
     try {
+      const dir = existingDir ?? (await pickFolder('Select Partial Aura Lens Backup Folder to Resume'));
+      if (!dir) return;
       backupReport = await runResumeBackupCard(selectedPath, dir, backupMode);
     } catch (e) {
       backupError = String(e);
@@ -375,7 +410,7 @@
   }
 
   async function handleExecutePlan(confirmWrites: boolean, confirmDeletes: boolean) {
-    if (!selectedPath || !builtPlan) return;
+    if (ejected || !selectedPath || !builtPlan || executing || !confirmWrites || (builtPlan.has_deletions && !confirmDeletes)) return;
     executing = true;
     execError = null;
     progress = null;
@@ -402,16 +437,25 @@
   }
 
   async function handleEject() {
-    if (!selectedPath) return;
-    const activeJob = await getActiveVolumeJob(selectedPath);
-    if (activeJob) {
-      ejectMessage = `Cannot eject SD card while '${activeJob.operation}' is still running${activeJob.timedOut ? ' (timed out — waiting for SD writer thread to exit)' : ''}. Wait for the background SD operation to finish.`;
-      return;
-    }
+    if (!selectedPath || busy) return;
     ejecting = true;
     try {
+      const activeJob = await getActiveVolumeJob(selectedPath);
+      if (activeJob) {
+        ejectMessage = `Cannot eject SD card while '${activeJob.operation}' is still running${activeJob.timedOut ? ' (timed out — waiting for SD writer thread to exit)' : ''}. Wait for the background SD operation to finish.`;
+        return;
+      }
       ejectMessage = await ejectVolume(selectedPath);
+      ejected = true;
+      inventory = null;
+      inventoryRequest++;
+      browsing = false;
       await refreshVolumes(false);
+      if (!selectedPlan) {
+        selectedPath = null;
+        report = null;
+        targetOverride = null;
+      }
     } catch (e) {
       ejectMessage = String(e);
     } finally {
@@ -419,8 +463,14 @@
     }
   }
 
-  function handleSelectPlan(plan: ProposedPlan) {
-    activeTab = 'overview';
+  function handleSelectPlan(plan: Task) {
+    if (busy || !plan.steps.length || ejected) return;
+    choosingSetup = false;
+    manualBackupConfirmed = false;
+    backupReport = null;
+    backupMode = 'full';
+    backupError = null;
+    progress = null;
     selectedPlan = plan;
     stepIndex = 0;
     artifacts = {};
@@ -434,7 +484,7 @@
   }
 
   function handleSelectStep(idx: number) {
-    if (!selectedPlan) return;
+    if (!selectedPlan || busy || ejected || idx > stepIndex + 1) return;
     stepIndex = Math.max(0, Math.min(idx, selectedPlan.steps.length - 1));
     builtPlan = null;
     planError = null;
@@ -465,244 +515,106 @@
       if (unlisten) unlisten();
     };
   });
+  async function stageAura() {
+    confirmAura = false;
+    if (!selectedPath || report?.target !== 'nintendo_3ds' || busy) return;
+    auraStageBusy = true;
+    auraStageNotice = null;
+    auraStageError = null;
+    try {
+      const res = await stageAura3dsToSd(selectedPath);
+      const parts = [res.staged_3dsx_rel, res.staged_cia_rel, res.staged_twl_bridge_rel].filter(Boolean);
+      auraStageNotice = `Staged ${parts.join(', ')} (SHA-256 verified) — launch via Homebrew Launcher or install CIA on 3DS.`;
+      await selectCard(selectedPath, targetOverride);
+      softwareStatusRefreshKey += 1;
+    } catch (err) {
+      auraStageError = err instanceof Error ? err.message : String(err);
+    } finally {
+      auraStageBusy = false;
+    }
+  }
 </script>
 
-<div class="shell">
-  <aside class="sidebar">
-    <div class="brand">
-      <img src="/app-icon.png" alt="" class="brand-icon" width="36" height="36" />
-      <div>
-        <div class="brand-title">Aura Lens</div>
-        <div class="brand-sub">DS &amp; 3DS Upgrader</div>
+<div class="shell" class:guided={!!selectedPlan || choosingSetup}>
+  {#if !selectedPlan && !choosingSetup}
+    <aside inert={busy}>
+      <div class="brand">
+        <img src="/app-icon.png" alt="" width="34" height="34" /> Aura Lens
+        {#if !isTauriRuntime()}<small>Preview</small>{/if}
       </div>
-    </div>
-
-    {#if !isTauriRuntime()}
-      <div class="notice info" style="font-size: 12px; padding: 8px 10px;">
-        Preview mode (mock card).
+      <div class="rail-head">
+        Connected
+        <button aria-label="Refresh drives" title="Refresh drives" disabled={busy} onclick={() => refreshVolumes(true)}>
+          <Icon name="refresh" size={16}/>
+        </button>
       </div>
-    {/if}
-
-    <div class="side-section">
-      <div class="side-head">
-        <span>SD Card</span>
-        <Button variant="ghost" size="xs" loading={scanning} onclick={() => refreshVolumes(false)}>
-          {#if !scanning}
-            <Icon name="refresh" size={13} />
-          {/if}
-        </Button>
-      </div>
-
-      <div class="vol-list">
-        {#each volumes as vol}
-          {@const badge = targetBadgeInfo(vol.detected_target)}
-          {@const usedRatio =
-            vol.total_bytes > 0
-              ? Math.max(0, Math.min(100, Math.round(((vol.total_bytes - vol.available_bytes) / vol.total_bytes) * 100)))
-              : 0}
-          <button
-            type="button"
-            class={`vol-btn ${selectedPath === vol.path ? 'active' : ''}`}
-            onclick={() => selectCard(vol.path)}
-          >
-            <div class="vol-name">
-              <span class="vol-label">
-                <Icon name={vol.detected_target === 'dspico_uf2' ? 'cpu' : 'sd-card'} size={14} />
-                <span class="vol-title">{vol.name}</span>
-              </span>
-              {#if badge}
-                <Badge tone={badge.tone}>{badge.label}</Badge>
-              {/if}
-            </div>
-            {#if vol.total_bytes > 0}
-              <div class="vol-meta tnum muted">
-                {formatBytes(vol.available_bytes)} free / {formatBytes(vol.total_bytes)}
-              </div>
-              <div class="vol-bar" aria-hidden="true">
-                <div class="vol-bar-fill" style={`width: ${usedRatio}%;`}></div>
-              </div>
-            {/if}
+      <nav aria-label="Connected devices">
+        {#each volumes as vol (vol.path)}
+          {@const active = vol.path === selectedPath && activeTab !== 'push3ds'}
+          {@const info = device(vol.path === selectedPath && report ? report.target : vol.detected_target)}
+          <button class="volume" class:active aria-current={active ? 'page' : undefined}
+            title={vol.path} disabled={busy} onclick={() => selectCard(vol.path, null, true)}>
+            <img src={illustrations[info.art]} alt="" />
+            <span><strong>{info.role}</strong>
+              <small>{vol.name}{vol.total_bytes ? ' · ' + formatBytes(vol.total_bytes) : ''}</small>
+            </span>
           </button>
+        {:else}
+          <p class="muted">{scanning ? 'Checking drives…' : 'No drives connected'}</p>
         {/each}
-      </div>
+        <button class="utility" disabled={busy} onclick={handleChooseFolder}><Icon name="folder"/> Open folder…</button>
+      </nav>
+      <div class="rail-head">Other connections</div>
+      <button class="utility" class:active={activeTab === 'push3ds'} disabled={busy}
+        onclick={() => activeTab = 'push3ds'}><Icon name="wifi"/> Send via Wi-Fi</button>
+      <div class="spacer"></div>
+      <button class="utility" onclick={handleOpenPack}><Icon name="package"/> Pack manifests</button>
+    </aside>
+  {/if}
 
-      <div class="side-actions">
-        <Button variant="secondary" size="xs" onclick={handleChooseFolder}>
-          <Icon name="folder" size={13} />
-          Folder…
-        </Button>
-        {#if selectedVolume}
-          <Button variant="secondary" size="xs" loading={ejecting} onclick={handleEject}>
-            {#if !ejecting}
-              <Icon name="eject" size={13} />
-            {/if}
-            {ejecting ? 'Ejecting…' : 'Eject'}
-          </Button>
-        {/if}
-      </div>
-    </div>
-
-    <nav class="side-section" aria-label="Workflow steps">
-      <div class="side-head">
-        <span>{selectedPlan ? 'Active Plan' : 'Workspace'}</span>
-      </div>
-
-      {#if !selectedPlan}
-        <button
-          type="button"
-          class={`nav-item ${activeTab === 'overview' ? 'active' : ''}`}
-          aria-current={activeTab === 'overview' ? 'page' : undefined}
-          onclick={() => (activeTab = 'overview')}
-        >
-          <Icon name="grid" size={15} />
-          <span>Overview &amp; Plans</span>
-        </button>
-        {#if canUseSwitcher}
-          <button
-            type="button"
-            class={`nav-item ${activeTab === 'switcher' ? 'active' : ''}`}
-            aria-current={activeTab === 'switcher' ? 'page' : undefined}
-            onclick={() => (activeTab = 'switcher')}
-          >
-            <Icon name="swap" size={15} />
-            <span>Lumen Switcher</span>
-          </button>
-        {/if}
-        {#if canUseProfiles}
-          <button
-            type="button"
-            class={`nav-item ${activeTab === 'profiles' ? 'active' : ''}`}
-            aria-current={activeTab === 'profiles' ? 'page' : undefined}
-            onclick={() => (activeTab = 'profiles')}
-          >
-            <Icon name="users" size={15} />
-            <span>Profiles</span>
-          </button>
-        {/if}
-        {#if canUseBrowse}
-          <button
-            type="button"
-            class={`nav-item ${activeTab === 'browse' ? 'active' : ''}`}
-            aria-current={activeTab === 'browse' ? 'page' : undefined}
-            onclick={handleOpenBrowse}
-          >
-            <Icon name="sliders" size={15} />
-            <span>Browse &amp; Configure</span>
-          </button>
-        {/if}
-        <button
-          type="button"
-          class={`nav-item ${activeTab === 'push3ds' ? 'active' : ''}`}
-          aria-current={activeTab === 'push3ds' ? 'page' : undefined}
-          onclick={() => (activeTab = 'push3ds')}
-        >
-          <Icon name="download" size={15} />
-          <span>Push to 3DS</span>
-        </button>
-      {:else}
-        <button
-          type="button"
-          class="nav-item"
-          onclick={() => {
-            selectedPlan = null;
-            stepIndex = 0;
-          }}
-        >
-          <Icon name="arrow-left" size={14} />
-          <span>Back to Options</span>
-        </button>
-        <ol class="step-nav">
-          {#each selectedPlan.steps as st, idx}
-            <li>
-              <button
-                type="button"
-                class={`step-nav-btn ${idx === stepIndex ? 'active' : idx < stepIndex ? 'done' : ''}`}
-                aria-current={idx === stepIndex ? 'step' : undefined}
-                onclick={() => handleSelectStep(idx)}
-              >
-                <span class="step-num">
-                  {#if idx < stepIndex}
-                    <Icon name="check" size={11} />
-                  {:else}
-                    {idx + 1}
-                  {/if}
-                </span>
-                <span>{st.shortLabel}</span>
-              </button>
-            </li>
-          {/each}
-        </ol>
-      {/if}
-    </nav>
-
-    <div class="side-footer">
-      <Button variant="ghost" size="xs" onclick={handleOpenPack}>
-        <Icon name="package" size={13} />
-        Pack Manifest (D-029)
-      </Button>
-    </div>
-  </aside>
-
-  <main class="main" bind:this={mainEl}>
-    <header class="topbar">
-      {#if selectedPlan}
-        <div class="topbar-crumb">
-          <Button
-            variant="ghost"
-            size="xs"
-            onclick={() => {
-              selectedPlan = null;
-              stepIndex = 0;
-            }}
-          >
-            <Icon name="arrow-left" size={14} />
-            All Plans
-          </Button>
-          <span class="crumb-sep" aria-hidden="true">/</span>
-          <h1 class="topbar-title-inline">{selectedPlan.title}</h1>
-          {#if report}
-            {@const topBadge = targetBadgeInfo(report.target)}
-            {#if topBadge}
-              <Badge tone={topBadge.tone}>{topBadge.label}</Badge>
-            {/if}
+  <main bind:this={mainEl}>
+    {#if selectedPlan || choosingSetup}
+      <header class="guide-head">
+        <button class="exit" disabled={busy} onclick={exitGuide}><Icon name="arrow-left"/> Leave guide</button>
+        <div><small>GUIDED SETUP</small><h1>{selectedPlan?.title ?? info.title}</h1></div>
+        <span class="destination" title={selectedPath ?? ''}>{targetName} · {ejected ? 'Ejected' : info.role}</span>
+      </header>
+    {:else if activeTab === 'push3ds'}
+      <header><div><h1>Send via Wi-Fi</h1><p>Choose the receiving 3DS in Aura.</p></div></header>
+    {:else if report}
+      <header>
+        <div>
+          <h1>{showShelf ? 'Empty card' : info.title}</h1>
+          <p title={selectedPath ?? ''}>{info.role}　/　{targetName}{selectedVolume?.total_bytes ? '　/　' + formatBytes(selectedVolume.total_bytes) : ''}</p>
+        </div>
+        <div class="controls">
+          {#if !report.is_uf2_bootloader && report.target !== 'dspico_uf2' && !showShelf}
+            <button class="black" disabled={busy} onclick={() => handleSelectPlan(backupTask)}>Back up card</button>
+          {/if}
+          <button aria-label="Rescan card" title="Rescan card" disabled={busy} onclick={() => selectCard(report!.card_path, null, true)}><Icon name="refresh"/></button>
+          {#if selectedVolume}
+            <button aria-label="Eject card" title="Eject card" disabled={busy} onclick={handleEject}><Icon name="eject"/></button>
           {/if}
         </div>
-      {:else}
-        <div class="topbar-heading">
-          <h1>
-            {activeTab === 'browse'
-              ? 'Browse & Configure'
-              : activeTab === 'switcher'
-                ? 'Lumen Switcher'
-                : activeTab === 'profiles'
-                  ? 'Profiles'
-                  : activeTab === 'push3ds'
-                    ? 'Push to 3DS'
-                    : 'Card Overview'}
-          </h1>
-          {#if selectedPath}
-            <span class="path-pill mono" title={selectedPath}>{selectedPath}</span>
+      </header>
+      {#if !showShelf}
+        <nav class="tabs" aria-label="Card tools">
+          <button class:chosen={activeTab === 'summary'} onclick={() => activeTab = 'summary'}>Summary</button>
+          {#if canUseBrowse}<button class:chosen={activeTab === 'browse'} onclick={handleOpenBrowse}>Library</button>{/if}
+          {#if canUseProfiles}<button class:chosen={activeTab === 'profiles'} onclick={() => activeTab = 'profiles'}>Profiles</button>{/if}
+          {#if canUseSwitcher}<button class:chosen={activeTab === 'switcher'} onclick={() => activeTab = 'switcher'}>Lumen Switcher</button>{/if}
+          <button class:chosen={activeTab === 'overview'} onclick={() => activeTab = 'overview'}>
+            {report.target === 'dspico_uf2' ? 'Firmware' : report.target === 'unknown' ? 'Identify' : 'Software'}
+          </button>
+          {#if report.is_empty}
+            <button onclick={() => selectCard(report!.card_path, null, true)}>Change setup</button>
           {/if}
-        </div>
+        </nav>
       {/if}
-
-      {#if selectedPath}
-        <Button
-          variant="secondary"
-          size="sm"
-          loading={scanning || browsing}
-          onclick={() => selectCard(selectedPath!)}
-        >
-          {#if !scanning && !browsing}
-            <Icon name="refresh" size={14} />
-          {/if}
-          {scanning || browsing ? 'Scanning…' : 'Re-scan'}
-        </Button>
-      {/if}
-    </header>
-
+    {/if}
+    {#if ejectMessage && !selectedPlan}<p role="status" class="notice info">{ejectMessage}</p>{/if}
     {#if !selectedPlan && activeTab === 'push3ds'}
-      <Push3dsView cardPath={selectedPath} />
+      <Push3dsView cardPath={report && canUseProfiles ? selectedPath : null} />
     {:else if inspectError}
       <div class="notice danger" style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
         <div class="notice-row">
@@ -746,6 +658,42 @@
           </Button>
         </div>
       </section>
+    {:else if choosingSetup}
+      <SetupOptions {report} onPlan={handleSelectPlan} onMore={() => choosingSetup = false} />
+    {:else if !selectedPlan && showShelf}
+      {#key report.card_path}
+        <CardShelf onConfirm={beginSetup} />
+      {/key}
+    {:else if !selectedPlan && activeTab === 'summary'}
+      {@const status = overview(report)}
+      <section class="summary view-enter" data-device={info.art}>
+        <div class="hero">
+          <img src={illustrations[info.art]} alt="" />
+          <div>
+            <h2>{status.title}</h2><p>{status.description}</p>
+            <button class="primary" onclick={() => activeTab = 'overview'}>{status.action}</button>
+          </div>
+        </div>
+        {#if report.warnings.length}
+          <details class="caution"><summary><Icon name="warning" size={17}/>{report.warnings.length} {report.warnings.length === 1 ? 'warning' : 'warnings'} to review</summary>
+            {#each report.warnings as warning}<p>{warning}</p>{/each}
+          </details>
+        {/if}
+        {#if selectedVolume && selectedVolume.total_bytes > 0 && !report.is_uf2_bootloader}
+          <div class="storage"><strong>Storage</strong><span>{formatBytes(selectedVolume.available_bytes)} free of {formatBytes(selectedVolume.total_bytes)}</span></div>
+          <progress aria-label="Storage used" value={Math.max(0,selectedVolume.total_bytes-selectedVolume.available_bytes)} max={selectedVolume.total_bytes}></progress>
+        {/if}
+        {#if canUseBrowse}
+          <button class="tool" onclick={handleOpenBrowse}><Icon name="folder" size={22}/><span>Browse library<small>Games, artwork and settings</small></span><Icon name="chevron-right"/></button>
+        {/if}
+        {#if canUseProfiles}
+          <button class="tool" onclick={() => activeTab = 'profiles'}><Icon name="users" size={22}/><span>Manage profiles<small>Players and save files</small></span><Icon name="chevron-right"/></button>
+        {/if}
+        {#if canUseSwitcher}
+          <button class="tool" onclick={() => activeTab = 'switcher'}><Icon name="swap" size={22}/><span>Lumen Switcher<small>Choose the menu that opens at startup</small></span><Icon name="chevron-right"/></button>
+        {/if}
+        <details class="details"><summary>Card details</summary><p>{report.card_path}</p><p>{report.summary}</p></details>
+      </section>
     {:else if !selectedPlan && activeTab === 'switcher' && canUseSwitcher}
       <SwitcherView
         cardPath={selectedPath!}
@@ -787,27 +735,18 @@
             activeTab = 'push3ds';
             scrollMainToTop();
           } else if (action === 'stage_aura_3ds' && selectedPath) {
-            auraStageBusy = true;
-            auraStageNotice = null;
-            auraStageError = null;
-            try {
-              const res = await stageAura3dsToSd(selectedPath);
-              const parts = [res.staged_3dsx_rel, res.staged_cia_rel, res.staged_twl_bridge_rel].filter(Boolean);
-              auraStageNotice = `Staged ${parts.join(', ')} (SHA-256 verified) — launch via Homebrew Launcher or install CIA on 3DS.`;
-              await selectCard(selectedPath, targetOverride);
-              softwareStatusRefreshKey += 1;
-            } catch (err) {
-              auraStageError = err instanceof Error ? err.message : String(err);
-            } finally {
-              auraStageBusy = false;
-            }
+            confirmAura = true;
           }
         }}
         onScrollTop={scrollMainToTop}
       />
     {:else}
+      <div aria-busy={busy}>
       <GuidedFlowView
         plan={selectedPlan}
+        {targetName}
+        {busy}
+        {ejected}
         {stepIndex}
         {report}
         {packBundles}
@@ -831,10 +770,7 @@
         {scanning}
         {ejecting}
         {ejectMessage}
-        onBackToPlans={() => {
-          selectedPlan = null;
-          stepIndex = 0;
-        }}
+        onBackToPlans={exitGuide}
         onSelectStep={handleSelectStep}
         onUpdateCheck={(next) => {
           consoleCheck = next;
@@ -854,9 +790,17 @@
         onEject={handleEject}
         onRescan={() => selectedPath && selectCard(selectedPath, targetOverride)}
       />
+      </div>
     {/if}
   </main>
 </div>
+
+<Modal open={confirmAura} title="Review Aura files" onclose={() => confirmAura = false}>
+  <p>Stage Aura and its DS bridge on <strong>{targetName}</strong>?</p>
+  <p class="mono">{selectedPath}</p>
+  <p>Matching Aura files may be replaced. Keep a backup before you continue.</p>
+  <Button variant="primary" onclick={stageAura}>Stage Aura on {targetName}</Button>
+</Modal>
 
 <Modal open={packOpen} title="Tau Omega Target Pack Manifests (D-029)" onclose={() => (packOpen = false)}>
   {#if packBundles.length > 0}
@@ -882,350 +826,99 @@
 
 <style>
   .shell {
-    display: grid;
-    grid-template-columns: 248px 1fr;
-    height: 100%;
-    overflow: hidden;
+    --ink:#192321; --paper:#fffefa; --rail:#ebeee9; --rule:#dfe5df; --note:#53635f;
+    --purple:#4337aa; --orange:#9a3d14;
+    display:grid; grid-template-columns:clamp(222px,25vw,294px) minmax(0,1fr);
+    height:100%; overflow:hidden; background:var(--paper); color:var(--ink);
   }
-
-  .sidebar {
-    background: var(--bg-sidebar);
-    border-right: 1px solid var(--border-subtle);
-    padding: 16px 12px;
-    display: flex;
-    flex-direction: column;
-    gap: 16px;
-    overflow: auto;
+  aside {display:flex;flex-direction:column;overflow:auto;background:var(--rail);padding:20px 14px;border-right:1px solid var(--rule)}
+  button {color:inherit;background:none;border:none;padding:0;cursor:pointer;font:inherit}
+  button:disabled {opacity:.55;cursor:default}
+  .brand,.rail-head,.utility,.volume,.controls,.exit,.tool,.caution summary {display:flex;align-items:center;gap:12px}
+  .brand {font-size:18px;font-weight:720;letter-spacing:-.03em;padding-left:9px;gap:7px}
+  .brand small {margin-left:auto;font:500 11px ui-monospace,monospace;letter-spacing:0;color:var(--note)}
+  .rail-head,header p,.guide-head small,.destination,.volume small {font:600 13px/1.5 ui-monospace,Menlo,monospace}
+  .rail-head {margin:30px 11px 12px;color:var(--note);font-size:12px;text-transform:uppercase;justify-content:space-between}
+  .rail-head button,.controls button:not(.black) {display:grid;place-items:center;width:34px;height:34px;border-radius:8px}
+  .rail-head button:hover,.controls button:not(.black):hover {background:var(--bg-hover)}
+  .volume,.utility {border-radius:11px;width:100%;text-align:left;padding:13px 10px;margin-bottom:5px;font-weight:520}
+  .volume {min-height:75px}
+  .volume img {width:52px;flex-shrink:0}
+  .volume span {min-width:0}
+  .volume strong {font-size:16px;letter-spacing:-.02em}
+  .volume small {display:block;color:var(--note);font-weight:500;overflow-wrap:anywhere;font-size:12px}
+  .utility {font-size:14px;padding:12px 14px}
+  .volume:hover,.utility:hover {background:var(--paper)}
+  .volume.active,.utility.active,.black {background:#192321;color:white}
+  .volume.active small {color:#b3f5c9}
+  .spacer {flex:1;min-height:28px}
+  main {overflow:auto;padding:28px clamp(24px,4vw,60px) 48px;min-width:0}
+  main > * {max-width:1120px;margin-inline:auto}
+  header,.storage {display:flex;justify-content:space-between;align-items:center;gap:14px}
+  header {margin-bottom:24px}
+  header > div {min-width:0}
+  h1,h2 {line-height:1.16;letter-spacing:-.035em;margin:0;font-weight:700}
+  h1 {font-size:clamp(23px,2.5vw,32px)}
+  header p {margin:8px 0 0;overflow-wrap:anywhere;color:var(--accent)}
+  .controls {flex-shrink:0;gap:5px}
+  .black,.primary {border-radius:9px;min-height:42px;padding:9px 22px;font-weight:600}
+  .black:hover,.primary:hover {filter:brightness(1.3)}
+  .tabs {display:flex;gap:clamp(16px,3vw,54px);border-bottom:1px solid var(--rule);margin-bottom:32px;flex-wrap:wrap;row-gap:0}
+  .tabs button {font-size:15px;color:var(--note);font-weight:500;padding:12px 0;border-bottom:3px solid transparent}
+  .tabs button:hover {color:var(--ink)}
+  .tabs .chosen {font-weight:680;color:var(--ink);border-color:var(--accent)}
+  main:has([data-device="console"]) {--accent:var(--purple)}
+  main:has([data-device="flashcart"]) {--accent:var(--orange)}
+  .hero {display:flex;align-items:center;gap:8%;color:#192321;background:#e1f2ea;border-radius:16px;padding:26px 6%;margin-bottom:28px}
+  [data-device="console"] .hero {background:#eae8ff}
+  [data-device="flashcart"] .hero {background:#ffe5d4}
+  .hero img {width:30%;max-width:194px}
+  h2 {font-size:clamp(22px,2.3vw,31px)}
+  .hero p {margin:10px 0 20px;font-size:16px;overflow-wrap:anywhere}
+  .primary {background:#10624c;color:white}
+  [data-device="console"] .primary {background:#4337aa}
+  [data-device="flashcart"] .primary {background:#9a3d14}
+  .storage {margin:26px 0 12px;color:var(--note)}
+  .storage strong {font-size:19px;color:var(--ink)}
+  progress {width:100%;appearance:none;display:block;height:8px;margin-bottom:26px;border:0;border-radius:9px;overflow:hidden}
+  progress::-webkit-progress-bar {background:var(--rule)}
+  progress::-webkit-progress-value {background:var(--accent);border-radius:9px}
+  .tool {text-align:left;border-bottom:1px solid var(--rule);width:100%;padding:16px 8px;gap:18px;color:var(--accent)}
+  .tool:hover {background:var(--bg-subtle)}
+  .tool span {flex:1;color:var(--ink);font-weight:600;font-size:16px}
+  .tool small {display:block;color:var(--note);font-weight:400;font-size:13px}
+  .details {margin-top:24px;color:var(--note);overflow-wrap:anywhere}
+  summary {cursor:pointer;font-weight:600}
+  .caution {color:var(--warn-text);background:var(--warn-bg);padding:12px 16px;border-radius:10px}
+  .empty-state {max-width:560px;margin:6vh auto;text-align:center;padding:32px}
+  .empty-actions {display:flex;gap:12px;justify-content:center;flex-wrap:wrap}
+  .pack-json {max-height:460px;overflow:auto;font-size:12px}
+  .guided {
+    display:block;color-scheme:dark;--bg-card:#182825;--bg-surface:#182825;--bg-input:#10201d;
+    --bg-subtle:#203632;--bg-hover:#304943;--bg-btn:#2c433d;--border:#49615a;--border-subtle:#344b45;
+    --text:#f4faf7;--text-strong:white;--text-secondary:#d7e8e2;--text-muted:#b1c8bf;
+    --accent:#b3f5c9;--accent-solid:#b3f5c9;--accent-on-solid:#10251c;
+    --accent-soft-bg:#1d4434;--accent-soft-text:#b3f5c9;--accent-soft-border:#43755c;
+    background:#111d1b;color:white;
   }
-
-  .brand {
-    display: flex;
-    align-items: center;
-    gap: 10px;
+  .guided main {height:100%;padding-top:0}
+  .guide-head {position:sticky;top:0;z-index:5;background:#111d1b;max-width:960px;padding:23px 0;border-bottom:1px solid #354944}
+  .guide-head div {flex:1;text-align:center}
+  .guide-head h1 {font-size:20px;margin-top:3px}
+  .guide-head small,.exit {color:#b3f5c9}
+  .exit {min-height:40px}
+  .destination {max-width:32%;overflow-wrap:anywhere}
+  @media (prefers-color-scheme:dark) {
+    .shell:not(.guided) {--ink:#f3f8f6;--note:#b2c7bf;--rail:#14211e;--paper:#1b2926;--rule:#384c45;--purple:#bbb6ff;--orange:#ffb184}
+    .volume.active,.utility.active,.black {background:#324e46}
   }
-
-  .brand-icon {
-    width: 36px;
-    height: 36px;
-    display: block;
-    flex-shrink: 0;
-    object-fit: contain;
-  }
-
-  .brand-title {
-    font-weight: 700;
-    font-size: 15px;
-  }
-
-  .brand-sub {
-    font-size: 11.5px;
-    color: var(--text-muted);
-  }
-
-  .side-section {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-
-  .side-head {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    font-size: 11px;
-    font-weight: 650;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-    color: var(--text-muted);
-  }
-
-  .vol-list {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-
-  .vol-btn {
-    text-align: left;
-    padding: 8px 10px;
-    border-radius: 9px;
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-surface);
-    color: var(--text);
-    cursor: pointer;
-    font: inherit;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    transition: background-color 120ms ease, border-color 120ms ease;
-  }
-
-  .vol-btn:hover {
-    background: var(--bg-hover);
-  }
-
-  .vol-btn.active {
-    border-color: var(--accent-solid);
-    background: var(--accent-soft-bg);
-  }
-
-  .vol-name {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 6px;
-    font-weight: 600;
-    font-size: 13px;
-  }
-
-  .vol-label {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
-    color: var(--text);
-  }
-
-  .vol-title {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .vol-meta {
-    font-size: 11px;
-  }
-
-  .vol-bar {
-    width: 100%;
-    height: 3px;
-    border-radius: 999px;
-    background: var(--border-subtle);
-    overflow: hidden;
-    margin-top: 1px;
-  }
-
-  .vol-bar-fill {
-    height: 100%;
-    background: var(--accent-solid);
-    border-radius: 999px;
-  }
-
-  .side-actions {
-    display: flex;
-    gap: 6px;
-    flex-wrap: wrap;
-  }
-
-  .nav-item {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    text-align: left;
-    padding: 8px 10px;
-    border-radius: 8px;
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--text-secondary);
-    cursor: pointer;
-    font: inherit;
-    font-size: 13px;
-    font-weight: 550;
-  }
-
-  .nav-item:hover {
-    background: var(--bg-hover);
-    color: var(--text);
-  }
-
-  .nav-item.active {
-    background: var(--accent-soft-bg);
-    color: var(--accent-soft-text);
-    border-color: var(--accent-soft-border);
-  }
-
-  .step-nav {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-
-  .step-nav-btn {
-    width: 100%;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    text-align: left;
-    padding: 7px 8px;
-    border-radius: 8px;
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--text-secondary);
-    cursor: pointer;
-    font: inherit;
-    font-size: 12.5px;
-    font-weight: 500;
-  }
-
-  .step-nav-btn:hover {
-    background: var(--bg-hover);
-    color: var(--text);
-  }
-
-  .step-nav-btn.active {
-    background: var(--accent-soft-bg);
-    color: var(--accent-soft-text);
-    border-color: var(--accent-soft-border);
-    font-weight: 600;
-  }
-
-  .step-nav-btn.done {
-    color: var(--text);
-  }
-
-  .step-num {
-    width: 20px;
-    height: 20px;
-    border-radius: 999px;
-    display: grid;
-    place-items: center;
-    font-size: 11px;
-    font-weight: 700;
-    background: var(--bg-surface);
-    border: 1px solid var(--border);
-    flex-shrink: 0;
-  }
-
-  .step-nav-btn.active .step-num,
-  .step-nav-btn.done .step-num {
-    background: var(--accent-solid);
-    color: var(--accent-on-solid);
-    border-color: var(--accent-solid);
-  }
-
-  .side-footer {
-    margin-top: auto;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    padding-top: 8px;
-    border-top: 1px solid var(--border-subtle);
-  }
-
-  .main {
-    padding: 22px 28px;
-    overflow: auto;
-  }
-
-  .topbar {
-    max-width: 980px;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 12px;
-    margin-bottom: 18px;
-    min-height: 38px;
-  }
-
-  .topbar-heading {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    flex-wrap: wrap;
-    min-width: 0;
-  }
-
-  .topbar h1 {
-    margin: 0;
-    font-size: 20px;
-    font-weight: 700;
-    letter-spacing: -0.01em;
-  }
-
-  .path-pill {
-    font-size: 11.5px;
-    color: var(--text-muted);
-    background: var(--bg-subtle);
-    border: 1px solid var(--border-subtle);
-    border-radius: 999px;
-    padding: 2px 10px;
-    max-width: 340px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .topbar-crumb {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-    min-width: 0;
-  }
-
-  .crumb-sep {
-    color: var(--text-muted);
-    font-size: 13px;
-  }
-
-  .topbar-title-inline {
-    margin: 0;
-    font-size: 16px;
-    font-weight: 680;
-  }
-
-  .empty-state {
-    max-width: 560px;
-    margin: 32px auto;
-    padding: 32px 28px;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    text-align: center;
-    gap: 10px;
-  }
-
-  .empty-state img {
-    display: block;
-    width: 280px;
-    max-width: 100%;
-    height: auto;
-    border-radius: 12px;
-    border: 1px solid var(--border-subtle);
-    margin-bottom: 6px;
-  }
-
-  .empty-state h2 {
-    margin: 0;
-    font-size: 19px;
-    font-weight: 700;
-  }
-
-  .empty-state p {
-    margin: 0;
-    font-size: 13.5px;
-    max-width: 440px;
-  }
-
-  .empty-actions {
-    display: flex;
-    gap: 10px;
-    flex-wrap: wrap;
-    justify-content: center;
-    margin-top: 8px;
-  }
-
-  .pack-json {
-    background: var(--bg-subtle);
-    border: 1px solid var(--border-subtle);
-    border-radius: 10px;
-    padding: 12px;
-    font-size: 12px;
-    overflow: auto;
-    max-height: 460px;
-    margin: 0;
+  @media (max-width:1000px) {
+    .volume img {width:38px}
+    .volume strong {font-size:14px}
+    .volume small {font-size:11px}
+    .volume {gap:8px;padding:10px 7px}
+    .tabs {gap:18px}
+    .tabs button {font-size:14px}
+    .hero img {max-width:150px}
   }
 </style>

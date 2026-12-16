@@ -1,5 +1,6 @@
 <script lang="ts">
   export type IconName =
+    | 'wifi'
     | 'sd-card'
     | 'refresh'
     | 'folder'
@@ -41,6 +42,7 @@
   let { name, size = 16 }: Props = $props();
 
   const paths: Record<IconName, string> = {
+    wifi: '<path d="M22 94a162 162 0 0 1 212 0M58 134a108 108 0 0 1 140 0M95 173a52 52 0 0 1 66 0" fill="none" stroke="currentColor" stroke-width="18" stroke-linecap="round"/><circle cx="128" cy="210" r="13" fill="currentColor"/>',
     'sd-card':
       '<path d="M56 32h96l48 48v136a16 16 0 0 1-16 16H56a16 16 0 0 1-16-16V48a16 16 0 0 1 16-16Zm80 24v32m-28-32v32m-28-32v32" fill="none" stroke="currentColor" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>',
     refresh:

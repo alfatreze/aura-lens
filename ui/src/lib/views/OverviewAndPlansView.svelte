@@ -187,15 +187,19 @@
 
   const directoryOpen = $derived(report.target === 'unknown' || showDirectory);
 
+  // A bootloader is a different physical connection, never a manual SD profile.
+  const availableHardware = $derived(HARDWARE_SETUP_OPTIONS.filter(option =>
+    (option.target === 'dspico_uf2') === report.is_uf2_bootloader,
+  ));
   const categoryCounts = $derived.by(() => {
     const counts: Record<'all' | HardwareCategory, number> = {
-      all: HARDWARE_SETUP_OPTIONS.length,
+      all: availableHardware.length,
       modern: 0,
       r4_clones: 0,
       classic: 0,
       '3ds': 0,
     };
-    for (const opt of HARDWARE_SETUP_OPTIONS) {
+    for (const opt of availableHardware) {
       counts[opt.category] += 1;
     }
     return counts;
@@ -211,7 +215,7 @@
 
   const filteredHardware = $derived.by(() => {
     const q = searchQuery.trim().toLowerCase();
-    return HARDWARE_SETUP_OPTIONS.filter((opt) => {
+    return availableHardware.filter((opt) => {
       if (categoryFilter !== 'all' && opt.category !== categoryFilter) return false;
       if (!q) return true;
       const haystack = [
@@ -392,7 +396,7 @@
               {#if report.target === 'unknown'}
                 This card wasn't auto-detected. Pick your hardware to inspect its visual check and safe options.
               {:else}
-                Select any of the {HARDWARE_SETUP_OPTIONS.length} supported profiles to verify it visually before viewing options.
+                Select any of the {availableHardware.length} supported profiles to verify it visually before viewing options.
               {/if}
             </p>
           </div>
@@ -433,7 +437,7 @@
           {/if}
         </div>
         <div class="pill-row">
-          {#each categoryTabs as tab}
+          {#each categoryTabs.filter(tab => categoryCounts[tab.id]) as tab}
             <button
               type="button"
               class={`target-pill tnum ${categoryFilter === tab.id ? 'active' : ''}`}

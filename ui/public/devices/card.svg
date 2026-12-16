@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="250" height="240" viewBox="0 0 250 240">
+<polygon transform="translate(50.0 27.0) scale(3.0)" points="0,14 10,4 10,0 46,0 46,62 0,62 0,32 4,29 4,24 0,24" fill="#192321"/>
+<rect transform="translate(50.0 27.0) scale(3.0)" x="7" y="38" width="33" height="17" rx="2" fill="#53635F"/>
+<text transform="translate(50.0 27.0) scale(3.0)" x="24" y="50" text-anchor="middle" font-family="Helvetica Neue, sans-serif" font-weight="700" font-size="11" fill="#FFFFFF">SD</text>
+<rect transform="translate(50.0 27.0) scale(3.0)" x="13.0" y="3" width="3" height="10" rx="0.6" fill="#DDB778"/>
+<rect transform="translate(50.0 27.0) scale(3.0)" x="17.4" y="3" width="3" height="10" rx="0.6" fill="#DDB778"/>
+<rect transform="translate(50.0 27.0) scale(3.0)" x="21.8" y="3" width="3" height="10" rx="0.6" fill="#DDB778"/>
+<rect transform="translate(50.0 27.0) scale(3.0)" x="26.2" y="3" width="3" height="10" rx="0.6" fill="#DDB778"/>
+<rect transform="translate(50.0 27.0) scale(3.0)" x="30.6" y="3" width="3" height="10" rx="0.6" fill="#DDB778"/>
+<rect transform="translate(50.0 27.0) scale(3.0)" x="35.0" y="3" width="3" height="10" rx="0.6" fill="#DDB778"/>
+<rect transform="translate(50.0 27.0) scale(3.0)" x="39.4" y="3" width="3" height="10" rx="0.6" fill="#DDB778"/>
+</svg>

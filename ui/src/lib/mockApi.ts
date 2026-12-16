@@ -22,7 +22,7 @@ import type {
 
 export const MOCK_VOLUMES: VolumeInfo[] = [
   {
-    name: 'N3DS (Preview Mock)',
+    name: 'N3DS',
     path: '/Volumes/N3DS-MOCK',
     total_bytes: 62277025792,
     available_bytes: 31138512896,
@@ -30,9 +30,20 @@ export const MOCK_VOLUMES: VolumeInfo[] = [
     has_3ds_markers: true,
     detected_target: 'nintendo_3ds',
   },
+  ...([
+    ['PICO', 'dspico_sd', 32, 18],
+    ['UNTITLED', 'unknown', 32, 32],
+    ['RPI-RP2', 'dspico_uf2', 0, 0],
+    ['ARCHIVE', 'unknown', 16, 7],
+  ] as const).map(([name, detected_target, total, free]) => ({
+    name, path: `/Volumes/${name}-MOCK`, detected_target,
+    total_bytes: total * 2 ** 30, available_bytes: free * 2 ** 30,
+    is_removable: true, has_3ds_markers: false,
+  })),
 ];
 
 export const MOCK_REPORT: CardReport = {
+  is_empty: false,
   card_path: '/Volumes/N3DS-MOCK',
   target: 'nintendo_3ds',
   detected_target: 'nintendo_3ds',

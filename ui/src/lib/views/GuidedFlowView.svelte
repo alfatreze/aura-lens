@@ -29,7 +29,10 @@
   }
 
   interface Props {
-    plan: ProposedPlan;
+    targetName: string;
+    busy: boolean;
+    ejected: boolean;
+    plan: Pick<ProposedPlan, 'id' | 'steps'>;
     stepIndex: number;
     report: CardReport;
     packBundles: PackBundle[];
@@ -70,6 +73,9 @@
 
   let {
     plan,
+    targetName,
+    busy,
+    ejected,
     stepIndex,
     report,
     packBundles,
@@ -695,7 +701,8 @@
       );
     }
     if (step.kind === 'stage_phase') {
-      return Boolean(execReport && execReport.plan_id === builtPlan?.plan_id);
+      return Boolean(execReport && execReport.plan_id === builtPlan?.plan_id &&
+        !execReport.records.some(record => record.status === 'failed'));
     }
     return true;
   });
@@ -739,6 +746,7 @@
             type="button"
             class={`stepper-pill ${idx === stepIndex ? 'active' : idx < stepIndex ? 'done' : ''}`}
             aria-current={idx === stepIndex ? 'step' : undefined}
+            disabled={busy || ejected || idx >= stepIndex}
             onclick={() => onSelectStep(idx)}
           >
             <span class="stepper-dot">
@@ -759,7 +767,7 @@
     <progress class="step-progress" max={plan.steps.length} value={stepIndex + 1}></progress>
   </header>
 
-  <section class="card step-card">
+  <section class="card step-card" aria-busy={busy}>
     <!-- Illustrated Step Hero -->
     <div class="step-hero">
       <div class="step-hero-copy">
@@ -903,6 +911,7 @@
         </div>
 
         {#if !backupBusy}
+          {#if plan.id !== 'backup-only'}
           <label class="inline-check">
             <input
               type="checkbox"
@@ -911,6 +920,7 @@
             />
             <span>I already backed up this SD card outside the card</span>
           </label>
+          {/if}
         {/if}
 
         {#if backupBusy}
@@ -1015,7 +1025,7 @@
             <div class="val-row">
               <span class="val-icon pending"><Icon name="clock" size={15} /></span>
               <Badge>Pending</Badge>
-              <span class="muted">Complete, resume, or confirm a backup to unlock the next step.</span>
+              <span class="muted">{plan.id === 'backup-only' ? 'Choose a folder or resume a backup.' : 'Complete, resume, or confirm a backup to unlock the next step.'}</span>
             </div>
           {/if}
         </div>
@@ -1352,13 +1362,13 @@
               variant="primary"
               size="sm"
               loading={executing}
-              disabled={!confirmWrites || (builtPlan.has_deletions && !confirmDeletes)}
+              disabled={busy || ejected || !confirmWrites || (builtPlan.has_deletions && !confirmDeletes)}
               onclick={() => onExecutePlan(confirmWrites, confirmDeletes)}
             >
               {#if !executing}
                 <Icon name="shield-check" size={14} />
               {/if}
-              {executing ? 'Writing & verifying…' : 'Write & Verify Files'}
+              {executing ? 'Writing & verifying…' : `Write to ${targetName} and verify`}
             </Button>
           </div>
 
@@ -1406,7 +1416,7 @@
       {@const cSteps = workflowStepsForPhase(step.phase)}
       <div class="substep-head">
         <strong>{consoleActionHeading}</strong>
-        <Button variant="secondary" size="sm" loading={ejecting} onclick={onEject}>
+        <Button variant="secondary" size="sm" disabled={busy || ejected} loading={ejecting} onclick={onEject}>
           {#if !ejecting}
             <Icon name="eject" size={14} />
           {/if}
@@ -1476,7 +1486,7 @@
   <footer class="flow-footer">
     <div>
       {#if stepIndex > 0}
-        <Button variant="secondary" size="md" onclick={() => onSelectStep(stepIndex - 1)}>
+        <Button variant="secondary" size="md" disabled={busy || ejected} onclick={() => onSelectStep(stepIndex - 1)}>
           <Icon name="arrow-left" size={15} />
           Previous Step
         </Button>
@@ -1487,18 +1497,18 @@
         <span class="muted footer-hint">{continueHint}</span>
       {/if}
       {#if isLastStep}
-        <Button variant="primary" size="md" onclick={onBackToPlans}>
+        <Button variant="primary" size="md" disabled={busy || !canContinue} onclick={onBackToPlans}>
           <Icon name="check" size={15} />
-          Finish &amp; Return to Overview
+          Finish and return
         </Button>
       {:else}
         <Button
           variant="primary"
           size="md"
-          disabled={!canContinue}
+          disabled={busy || ejected || !canContinue}
           onclick={() => onSelectStep(stepIndex + 1)}
         >
-          Continue to Step {stepIndex + 2}
+          Continue
           <Icon name="arrow-right" size={15} />
         </Button>
       {/if}
@@ -1507,8 +1517,21 @@
 </div>
 
 <style>
+  .flow-wrap .flow-header, .flow-wrap .step-card, .step-card .step-hero {
+    background:transparent;
+    border:none;
+    padding:0;
+    box-shadow:none;
+  }
+  .flow-wrap .step-card {gap:20px}
+  .step-card .step-hero {padding-block:16px}
+  .step-hero .step-hero-copy h2 {font-size:clamp(23px,2.7vw,32px);line-height:1.2;letter-spacing:-.03em}
+  .step-hero .step-subtitle {font-size:15px;margin-top:6px}
+  .step-card .step-kind-chip {background:none;border:none;padding:0}
+  .stepper-pill:disabled { cursor: default; }
   .flow-wrap {
-    max-width: 820px;
+    max-width: 960px;
+    margin-inline: auto;
     display: flex;
     flex-direction: column;
     gap: 16px;

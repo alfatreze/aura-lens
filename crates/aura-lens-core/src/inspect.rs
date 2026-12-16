@@ -163,6 +163,9 @@ pub enum RecommendedTrack {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CardReport {
+    /// Positive evidence only. Unknown hardware alone says nothing about existing files.
+    #[serde(default)]
+    pub is_empty: bool,
     pub card_path: String,
     pub target: DeviceTarget,
     pub detected_target: DeviceTarget,
@@ -1305,7 +1308,22 @@ pub fn inspect_card_for_target(
         _ => {}
     }
 
+    // Finder and Spotlight metadata can appear immediately after formatting.
+    // Any other entry (including hidden saves), or a failed read, rules out empty setup.
+    let is_empty = detected_target == DeviceTarget::Unknown
+        && fs::read_dir(root).is_ok_and(|mut entries| {
+            entries.all(|entry| {
+                entry.is_ok_and(|item| {
+                    matches!(
+                        item.file_name().to_str(),
+                        Some(".DS_Store" | ".Spotlight-V100" | ".fseventsd")
+                    )
+                })
+            })
+        });
+
     Ok(CardReport {
+        is_empty,
         card_path: root.display().to_string(),
         target,
         detected_target,
@@ -1614,6 +1632,23 @@ mod tests {
         .unwrap();
         let report_off = inspect_card(dir.path()).unwrap();
         assert!(!report_off.luma_autoboot_emunand);
+    }
+
+    #[test]
+    fn empty_card_requires_positive_evidence() {
+        let card = tempdir().unwrap();
+        let root = card.path();
+        assert!(inspect_card(root).unwrap().is_empty);
+        fs::write(root.join(".DS_Store"), b"").unwrap();
+        assert!(inspect_card(root).unwrap().is_empty);
+        fs::write(root.join(".hidden-save"), b"progress").unwrap();
+        let unknown = inspect_card(root).unwrap();
+        assert_eq!(unknown.target, DeviceTarget::Unknown);
+        assert!(!unknown.is_empty);
+        fs::create_dir(root.join("Nintendo 3DS")).unwrap();
+        let configured = inspect_card(root).unwrap();
+        assert_eq!(configured.target, DeviceTarget::Nintendo3ds);
+        assert!(!configured.is_empty);
     }
 
     #[test]
