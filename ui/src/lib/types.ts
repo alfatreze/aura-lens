@@ -778,6 +778,8 @@ export interface QuarantinedSaveEntry {
 export interface ProfileInventoryItem {
   profile: UserProfile;
   playtime_entries: number;
+  playtime?: { id: string; playCount: number; playMinutes: number }[];
+  minutes_only?: boolean;
   nds_save_count: number;
   ctr_save_count: number;
   ctr_3ds_save_count: number;

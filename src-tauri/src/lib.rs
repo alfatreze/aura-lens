@@ -11,6 +11,7 @@ use aura_lens_core::{
     inspect_profiles as core_inspect_profiles, list_save_backups as core_list_save_backups,
     preview_save_restore as core_preview_save_restore, validate_editable_config_path,
 };
+use aura_lens_ops::console_saves;
 use aura_lens_ops::artwork::{
     ArtCompileReport, ArtCompileRequest, SyncBoxArtReport, compile_dual_target_art,
     sync_sd_box_art as ops_sync_sd_box_art,
@@ -827,6 +828,20 @@ async fn sweep_apple_double(
 }
 
 #[tauri::command]
+async fn scan_console_saves(card_path: Option<PathBuf>, address: Option<String>) -> Result<Vec<console_saves::Save>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        console_saves::scan(card_path.as_deref(), address.as_deref())
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn copy_console_saves(card_path: Option<PathBuf>, address: Option<String>, paths: Vec<String>, dest: PathBuf) -> Result<console_saves::Receipt, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        console_saves::copy(card_path.as_deref(), address.as_deref(), &paths, &dest)
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn list_save_backups(card_path: String) -> Result<SaveBackupInventory, String> {
     let task = tauri::async_runtime::spawn_blocking(move || {
         Ok::<_, String>(core_list_save_backups(Path::new(&card_path)))
@@ -1105,6 +1120,8 @@ pub fn run() {
             stage_aura_3ds_to_sd,
             inspect_card_health,
             sweep_apple_double,
+            scan_console_saves,
+            copy_console_saves,
             list_save_backups,
             preview_save_restore,
             export_save_snapshot,

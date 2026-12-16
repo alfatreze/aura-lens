@@ -90,7 +90,7 @@
   {/if}
   <div class="lower">
     <button class="panel" onclick={() => onOpen('profiles')}>
-      <span class="row"><strong>Players &amp; saves</strong><Icon name="chevron-right"/></span>
+      <span class="row"><strong>Profiles</strong><Icon name="chevron-right"/></span>
       {#if profiles}
         <span class="faces">
           {#each profiles.items.slice(0,5) as item}

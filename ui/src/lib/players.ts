@@ -70,7 +70,7 @@ export function separateSaves(card: CardInventory | null, players: ProfilesInven
   }
   for (const file of card?.extras ?? []) {
     if (file.kind !== 'save') continue;
-    const match = /^_aura\/p\/([^/]+)\/nds\/([^/]+\.sav)$/i.exec(file.rel_path);
+    const match = /^_aura\/p\/([^/]+)\/nds\/([^/]+\.sav[123]?)$/i.exec(file.rel_path);
     if (!match) continue;
     const player = players?.items.find(i => i.profile.uid8.toLowerCase() === match[1].toLowerCase());
     if (player) add(player.profile.uid8, file.rel_path, player.profile.isOwner ? undefined : keys.get(match[2].toLowerCase()));
@@ -101,4 +101,24 @@ export function readSet(scope: string, uid: string) {
 export function writeSet(scope: string, uid: string, id: string) {
   if (id === 'pixel') localStorage.removeItem(setKey(scope,uid));
   else localStorage.setItem(setKey(scope,uid), id);
+}
+
+export function playStats(player: ProfileInventoryItem | undefined, library: LibraryItem[]) {
+  const games = (player?.playtime ?? []).map(row => {
+    const path = row.id.replace(/^(?:sdmc:|fat:|sd:)?\/*/i, '').toLowerCase();
+    const id = titleId(row.id);
+    const matches = library.filter(item => item.id === id || item.path.toLowerCase() === path ||
+      (item.platform === 'NDS' && item.code && item.code.toLowerCase() === path));
+    const game = matches.length === 1 ? matches[0] : undefined;
+    const label = game?.name ?? row.id.split('/').pop() ?? row.id;
+    return { ...row, game, label };
+  }).sort((a,b) => b.playMinutes - a.playMinutes || b.playCount - a.playCount || a.label.localeCompare(b.label));
+  return {
+    games,
+    minutes: games.reduce((sum, r) => sum + r.playMinutes, 0),
+    launches: player?.minutes_only ? null : games.reduce((sum,r) => sum + r.playCount, 0),
+  };
+}
+export function duration(minutes: number) {
+  return minutes < 60 ? minutes + 'm' : Math.floor(minutes / 60) + 'h' + (minutes % 60 ? ' ' + minutes % 60 + 'm' : '');
 }

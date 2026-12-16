@@ -8,7 +8,7 @@ Run `npm ci` in `ui` if dependencies are missing, then `npm run preview:offline`
 
 | Select | What to check |
 | --- | --- |
-| N3DS | Review the overview and follow a warning. Inspect Library, Players & saves, Software and Files & settings. Try Back up card as a separate task. |
+| N3DS | Review the overview and follow a warning. Inspect Library, Profiles, Software and Files & settings. Try Back up card as a separate task. |
 | PICO | Switch to a flashcart. Check the startup menu and Lumen Switcher. |
 | UNTITLED | Choose Do nothing or Set up a new card. Match a flashcart or linker, confirm the model and follow the guide. |
 | ARCHIVE | Check the same choices with files present. Expand Advanced for Identify card or console SD setup. |
@@ -27,15 +27,21 @@ The native scan matches installed title folders against the Aura v3 index. It re
 
 Native card previews have a 12 MiB budget. For visible games, Lens can fetch larger display covers from GameTDB using the platform and game code. The app caches validated images under downloads/display-covers-v1 in its Mac cache directory. Failed lookups fall back to the card. Only Manage covers writes artwork to the card. Files & settings shows previews for up to 12 recent Rosalina screenshots and lists all pairs.
 
-## Players and saves
+## Profiles
 
 Selecting a player changes the view only. Check the live and saved copies of a title, inspect DS saves, or expand the card-wide backup section. DS transfers default to copy. Live 3DS switching and restoration take place in Aura on the console.
 
 In Edit profile, browse each of the ten picture sets using the menu or arrows. Preview a portrait and switch sets without picking another one. The preview should stay put. Cancel discards the draft. Upload photo supports JPG, PNG and WebP up to 8 MB and keeps a 192 px thumbnail. The Mac remembers themed sets and photos locally by card scope and player ID. The card stores its supported avatar slot and colour. Changing only the set at the same slot or uploading a photo leaves the card unchanged.
 
+Aura history is read per profile from playtime.json, with legacy text fallback. Title IDs and DS paths resolve through the library. Counts reflect launches, including those with no minutes recorded. Legacy minute-only history does not provide a launch total.
+
+Browse saves lists encrypted Nintendo 3DS archives across all data folders, including games without a player record. A recorded owner is only shown for a unique match. These files are system-specific. Use Checkpoint on the console for a portable or cartridge backup. Copy to Mac creates a new directory, preserves relative paths and records SHA-256 checksums after re-reading the output. The console and card are read-only during this operation.
+
 ## Air Sync
 
-Air Sync sends files from this Mac to a Nintendo 3DS. A mounted card is optional and is never the wireless destination. The initial choices open the system picker. Canceling keeps the workbench open. Local checks cover supported types, file size, wire filenames and effect assets.
+Copy saves from a 3DS uses a user-entered private IPv4 address and port for anonymous FTPD on trusted Wi-Fi. Lens reads the console storage over unencrypted FTP. Close FTPD when finished. Sources include Checkpoint saves, Aura slots and profile copies, encrypted title saves and DS saves under rom, roms and Games. A disconnected transfer must be retried. There is no remote write or automatic restore.
+
+Air Sync also sends files from this Mac to a Nintendo 3DS. A mounted card is optional and is never the wireless destination. The initial choices open the system picker. Canceling keeps the workbench open. Local checks cover supported types, file size, wire filenames and effect assets.
 
 | Stage | Action and result |
 | --- | --- |

@@ -186,6 +186,10 @@ pub struct QuarantinedSaveEntry {
 pub struct ProfileInventoryItem {
     pub profile: UserProfile,
     pub playtime_entries: usize,
+    #[serde(default)]
+    pub playtime: Vec<ProfilePlaytimeEntry>,
+    #[serde(default)]
+    pub minutes_only: bool,
     pub nds_save_count: usize,
     pub ctr_save_count: usize,
     pub ctr_3ds_save_count: usize,
@@ -1837,60 +1841,42 @@ fn count_apple_double_in_dir(dir: &Path, depth: usize, ignored_apple_double: &mu
     }
 }
 
-fn collect_playtime_keys_from_txt(path: &Path, keys: &mut BTreeSet<String>) {
-    let Ok(text) = fs::read_to_string(path) else {
-        return;
-    };
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if let Some((code, _)) = trimmed.split_once('=') {
-            let code = code.trim();
-            if !code.is_empty() {
-                keys.insert(code.to_string());
-            }
-        }
+// Match Aura's overlay precedence. Never add a migrated session a second time.
+fn player_history(root: &Path, profile: &UserProfile) -> Result<(Vec<ProfilePlaytimeEntry>, bool), String> {
+    let dir = root.join("_aura/p").join(&profile.uid8);
+    let mut paths = vec![dir.join("playtime.json"), dir.join("playtime.txt")];
+    if profile.is_owner {
+        paths.extend([root.join("_aura/playtime.txt"), root.join("_aura/playtime.json")]);
     }
-}
-
-fn collect_playtime_keys_from_json(path: &Path, keys: &mut BTreeSet<String>) {
-    let Ok(text) = fs::read_to_string(path) else {
-        return;
-    };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return;
-    };
-    if let Some(obj) = val.as_object() {
-        if let Some(arr) = obj.get("entries").and_then(|v| v.as_array()) {
-            for (idx, item) in arr.iter().enumerate() {
-                let key = item
-                    .get("gameCode")
-                    .or_else(|| item.get("code"))
-                    .or_else(|| item.get("id"))
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("entry_{idx}"));
-                keys.insert(key);
-            }
+    let invalid = || format!("Could not verify play history for {}.", profile.display_name);
+    for path in paths {
+        let meta = match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(invalid()),
+            Ok(m) => m,
+        };
+        if !meta.is_file() || meta.len() > 262144 ||
+            !path.canonicalize().map_err(|_| invalid())?.starts_with(root.canonicalize().map_err(|_| invalid())?) {
+            return Err(invalid());
+        }
+        let text = fs::read_to_string(&path).map_err(|_| invalid())?;
+        let (doc, minutes_only) = if path.ends_with("playtime.txt") {
+            (parse_legacy_playtime_txt(&text, &profile.uid8), true)
         } else {
-            for k in obj.keys() {
-                keys.insert(k.clone());
+            let raw: serde_json::Value = serde_json::from_str(&text).map_err(|_| invalid())?;
+            if raw.get("uid8").is_some_and(|id| id.as_str() != Some(&profile.uid8)) {
+                return Err(invalid());
             }
-        }
-    } else if let Some(arr) = val.as_array() {
-        for (idx, item) in arr.iter().enumerate() {
-            let key = item
-                .get("gameCode")
-                .or_else(|| item.get("code"))
-                .or_else(|| item.get("id"))
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("entry_{idx}"));
-            keys.insert(key);
-        }
+            let legacy = raw.get("entries").is_none();
+            (parse_profile_playtime_json(&text).map_err(|_| invalid())?, legacy)
+        };
+        let mut keys = BTreeSet::new();
+        let rows = doc.entries.into_iter()
+            .filter(|e| keys.insert(e.id.clone()) && (e.play_minutes > 0 || e.play_count > 0))
+            .collect();
+        return Ok((rows, minutes_only));
     }
+    Ok((Vec::new(), false))
 }
 
 fn count_files_matching(
@@ -2176,13 +2162,10 @@ pub fn inspect_profiles(card_path: &Path) -> Result<ProfilesInventory, CoreError
             }
         }
 
-        let mut playtime_keys = BTreeSet::new();
-        collect_playtime_keys_from_txt(&p_dir.join("playtime.txt"), &mut playtime_keys);
-        collect_playtime_keys_from_json(&p_dir.join("playtime.json"), &mut playtime_keys);
-        if profile.is_owner {
-            collect_playtime_keys_from_txt(&card_path.join("_aura/playtime.txt"), &mut playtime_keys);
-            collect_playtime_keys_from_json(&card_path.join("_aura/playtime.json"), &mut playtime_keys);
-        }
+        let (playtime, minutes_only) = player_history(card_path, profile).unwrap_or_else(|e| {
+            warnings.push(e);
+            (Vec::new(), false)
+        });
 
         let mut nds_save_count =
             count_files_matching(&p_dir.join("nds"), 0, 4, true, &mut ignored_apple_double_count);
@@ -2211,7 +2194,9 @@ pub fn inspect_profiles(card_path: &Path) -> Result<ProfilesInventory, CoreError
 
         items.push(ProfileInventoryItem {
             profile: profile.clone(),
-            playtime_entries: playtime_keys.len(),
+            playtime_entries: playtime.len(),
+            playtime,
+            minutes_only,
             nds_save_count,
             ctr_save_count,
             ctr_3ds_save_count,
@@ -2508,6 +2493,22 @@ mod tests {
         let too_long = format!("/roms/{}.nds", "a".repeat(520));
         assert!(canonicalize_rom_path(&too_long).is_err());
         assert!(resolve_ds_save_rel_path("alice002", "AMCE", &too_long).is_err());
+    }
+
+    #[test]
+    fn history_uses_one_source_and_keeps_launches_without_minutes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("_aura/p/owner001");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(tmp.path().join("_aura/playtime.txt"), "ABC=44").unwrap();
+        let data = dir.join("playtime.json");
+        fs::write(&data, r#"{"uid8":"owner001","entries":[{"id":"ABC","playCount":2,"playMinutes":0},{"id":"ABC","playCount":2}]}"#).unwrap();
+        let (items, legacy) = player_history(tmp.path(), &default_owner_profile()).unwrap();
+        assert!(!legacy);
+        assert_eq!(items.len(), 1);
+        assert_eq!((items[0].play_count,items[0].play_minutes),(2,0));
+        fs::write(&data, r#"{"uid8":"other001","entries":[]}"#).unwrap();
+        assert!(player_history(tmp.path(), &default_owner_profile()).is_err());
     }
 
     #[test]

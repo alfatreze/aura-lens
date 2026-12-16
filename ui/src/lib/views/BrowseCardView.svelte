@@ -7,6 +7,7 @@
     previewSaveRestore,
     pullScreenshotsToMac,
   } from '../api';
+  import CopySave from '../ui/CopySave.svelte';
   import Badge from '../ui/Badge.svelte';
   import Button from '../ui/Button.svelte';
   import Icon from '../ui/Icon.svelte';
@@ -31,6 +32,7 @@
 
   interface Props {
     section: 'browse' | 'saves' | 'files';
+    copying?:boolean;
     excludeSaves?: Set<string>;
     initialPath?: string;
     artworkBusy?: boolean;
@@ -45,7 +47,7 @@
   }
 
   let {
-    section, initialPath, excludeSaves, artworkBusy = $bindable(false),
+    copying=$bindable(false), section, initialPath, excludeSaves, artworkBusy = $bindable(false),
     cardPath,
     inventory,
     loading,
@@ -347,12 +349,14 @@
             <li class="item-row">
               {#if item.image}<img class="mini" src={item.icon || item.image} alt="" />{:else}<Icon name="save" />{/if}
               <div class="item-main"><strong>{item.name}</strong><div class="item-path mono">{item.save}</div></div>
+              <CopySave source={{cardPath}} paths={[item.save!]} bind:busy={copying}/>
               {@render reveal(item.save!)}
             </li>
           {/each}
           {#each extraSaves as save}
             <li class="item-row"><Icon name="save"/><div class="item-main"><strong>{save.name}</strong>
               <div class="item-path">{save.detail} · {formatBytes(save.size_bytes)}</div><div class="item-path mono">{save.rel_path}</div></div>
+              <CopySave source={{cardPath}} paths={[save.rel_path]} bind:busy={copying}/>
               {@render reveal(save.rel_path)}
             </li>
           {/each}

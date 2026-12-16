@@ -1,9 +1,11 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
   import type { Snippet } from 'svelte';
-  import { portraitSets, readSet, writeSet, readPhoto, writePhoto, thumbnail, playerTitles, separateSaves } from '../players';
+  import { titleId, playStats, duration, portraitSets, readSet, writeSet, readPhoto, writePhoto, thumbnail, playerTitles, separateSaves } from '../players';
   import { displayItems, type LibraryItem } from '../library';
   import type { CardInventory } from '../types';
+  import CopySave from '../ui/CopySave.svelte';
+  import ConsoleSaves from './ConsoleSaves.svelte';
   import PlayerFace from '../ui/PlayerFace.svelte';
   import DisplayCover from '../ui/DisplayCover.svelte';
   import Button from '../ui/Button.svelte';
@@ -29,6 +31,7 @@
   } from '../types';
 
   interface Props {
+    consoleCard:boolean;
     cardPath: string;
     card: CardInventory | null;
     scope: string;
@@ -39,7 +42,7 @@
     onChanged?: () => void;
   }
 
-  let { cardPath, card, scope, archive, busy = $bindable(false), error, loadingCard, onChanged }: Props = $props();
+  let { consoleCard, cardPath, card, scope, archive, busy = $bindable(false), error, loadingCard, onChanged }: Props = $props();
 
   const AVATAR_SWATCHES: Array<{ id: number; rgb: RgbColorDoc; label: string }> = [
     { id: 0, rgb: { r: 255, g: 141, b: 184 }, label: 'Sakura Rose' },
@@ -100,6 +103,7 @@
   const items = $derived(displayItems(card));
   const selected = $derived(inventory?.items.find(i => i.profile.uid8 === selectedUid) ??
     inventory?.items.find(i => i.profile.uid8 === inventory?.manifest.activeUid) ?? inventory?.items[0]);
+  const stats = $derived(playStats(selected,items));
   const saves = $derived(separateSaves(card, inventory, items));
   const ds = $derived(saves.byPlayer.get(selected?.profile.uid8 ?? '') ?? []);
   const titles = $derived(selected && inventory ? playerTitles(selected,inventory) : []);
@@ -439,7 +443,7 @@
 
 <div class="players view-enter">
   <header class="row">
-    <div><h2>Players &amp; saves</h2><p>Select a player to see their saves. Switch players on the console.</p></div>
+    <div><h2>Profiles</h2><p>Select a player to see their saves. Switch players on the console.</p></div>
     <Button variant="primary" disabled={!canCreateMore || blocked || !inventory} onclick={() => openEditor()}>
       {canCreateMore ? 'New player' : '8 players maximum'}
     </Button>
@@ -451,6 +455,7 @@
       {#if !inventory}<Button onclick={reloadProfiles}>Try again</Button>{/if}
     </div>
   {/if}
+  {#if consoleCard}<ConsoleSaves {cardPath} {items} profiles={inventory} bind:busy disabled={blocked}/>{/if}
   {#if loading && !inventory}<div class="row"><Spinner/>Reading players…</div>{/if}
   {#if inventory}
     {#if inventory.pendingSwapJournal}
@@ -497,28 +502,54 @@
     {#if selected}
       <section>
         <div class="row">
-          <div class="grow"><h3>{selected.profile.displayName}’s saves</h3>
-            {#if selected.playtime_entries}<p>{selected.playtime_entries} {selected.playtime_entries === 1 ? 'game' : 'games'} with play history</p>{/if}
-          </div>
+          <h3 class="grow">{selected.profile.displayName}’s activity</h3>
           <Button disabled={blocked} onclick={() => openEditor(selected?.profile)}>Edit profile</Button>
         </div>
+        {#key selected.profile.uid8}
+          {#if stats.games.length}
+            <div class="metrics">
+              <div><small>Play time</small><strong>{duration(stats.minutes)}</strong></div>
+              <div><small>Launches</small><strong>{stats.launches ?? '—'}</strong></div>
+              <div><small>Titles played</small><strong>{stats.games.length}</strong></div>
+            </div>
+            <details open={stats.games.length <= 3}>
+              <summary>Play history in Aura</summary>
+              {#each stats.games as row}
+                <div class="row save">
+                  <span class="cover">{#if row.game}<DisplayCover item={row.game}/>{:else}<Icon name="gamepad"/>{/if}</span>
+                  <div class="grow"><strong>{row.label}</strong><small>{row.game?.caption || (row.label === row.id ? '' : row.id)}</small></div>
+                  {#if stats.launches !== null}<span>{row.playCount} {row.playCount === 1 ? 'launch' : 'launches'}</span>{/if}
+                  <strong class="status">{duration(row.playMinutes)}</strong>
+                </div>
+              {/each}
+            </details>
+            {#if !stats.minutes}<p>Aura has recorded launches but no play time yet.</p>{/if}
+            {#if stats.launches === null}<p>This older history only records minutes played.</p>{/if}
+          {:else}<p>No play history recorded by Aura for this profile yet.</p>{/if}
+        {/key}
+      </section>
+      <section>
+        <h3>{selected.profile.displayName}’s saves</h3>
         {#if loadingCard}<p role="status">Matching saves to games…</p>{/if}
         {#if error}<div class="notice warn">{error}<Button onclick={onChanged}>Try again</Button></div>{/if}
         {#if titles.length}<h4>Nintendo 3DS</h4>{/if}
         {#each titles as title}
           {@const item = items.find(i => i.id === title.id)}
+          {@const stored = selected.ctr_3ds_title_ids.find(id => titleId(id) === title.id)}
           <div class="row save">
             <span class="cover">{#if item}<DisplayCover {item}/>{:else}<Icon name="save"/>{/if}</span>
             <div class="grow"><strong>{item?.name ?? '3DS save'}</strong><small>{item?.caption || title.id}</small></div>
             <span class="status">{title.active ? title.copy ? 'Live + saved copy' : 'Live on console' : 'Saved copy'}</span>
+            {#if stored}<CopySave source={{cardPath}} paths={['_aura/p/'+selected.profile.uid8+'/3ds/'+stored]} bind:busy disabled={blocked}/>{/if}
           </div>
         {/each}
-        {#if titles.length}<p>Manage live saves and restore saved copies in Aura on the 3DS.</p>{/if}
+        {#if titles.length}<p>Open Browse saves for encrypted copies. Use Aura or Checkpoint on the 3DS to back up live progress.</p>{/if}
         {#if ds.length || selected.nds_save_count}<h4>Nintendo DS</h4>{/if}
         {#each ds as file}
           <div class="row save">
             <span class="cover">{#if file.game}<DisplayCover item={file.game}/>{:else}<Icon name="save"/>{/if}</span>
             <div class="grow"><strong>{file.game?.name ?? file.path.split('/').pop()}</strong><small>{file.path}</small></div>
+            <CopySave source={{cardPath}} paths={[file.path]} bind:busy disabled={blocked || loadingCard}/>
             {#if file.game && profileCount > 1}
               <Button disabled={blocked || loadingCard} onclick={() => startTransfer(file.game)}>Transfer…</Button>
             {/if}
@@ -637,6 +668,12 @@
   {/if}
 </Modal>
 <style>
+  .metrics {display:grid;grid-template-columns:repeat(3,1fr);margin:12px 0 2px;padding:14px 0;background:color-mix(in srgb,var(--accent) 6%,var(--paper));border-radius:14px}
+  .metrics div {padding:0 20px;border-left:1px solid var(--rule)}
+  .metrics div:first-child {border-left:0}
+  .metrics small {margin:0 0 3px}
+  .metrics strong {font-size:23px;letter-spacing:-.04em;font-variant-numeric:tabular-nums}
+
   .players,.editor {display:grid;gap:20px;min-width:0;font-size:14px;overflow-wrap:anywhere}
   .players {padding-bottom:30px}
   .row,.person,.empty,.check {display:flex;align-items:center;gap:12px}

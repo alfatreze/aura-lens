@@ -53,7 +53,7 @@ const output = await build({
     load(id) {
       if (id === '\0' + entry) return [
         "export {default as LibraryArtwork} from '/src/lib/views/LibraryArtwork.svelte'",
-        "export {portraitSets, playerTitles, separateSaves, readSet, writeSet} from '/src/lib/players.ts'",
+        "export {playStats, duration, portraitSets, playerTitles, separateSaves, readSet, writeSet} from '/src/lib/players.ts'",
         "export {inGroup, libraryItems} from '/src/lib/library.ts'",
         "export {default as AirSync} from '/src/lib/views/AirSyncView.svelte'",
         "export {receiverAddress, codeDigits, transferIssue} from '/src/lib/transfer.ts'",
@@ -69,7 +69,7 @@ const output = await build({
 const file = resolve('node_modules/.workbench-' + process.pid + '.mjs');
 await writeFile(file, output.output[0].code);
 try {
-  const { portraitSets, playerTitles, separateSaves, readSet, writeSet, inspectProfiles, App, LibraryArtwork, inGroup, libraryItems, AirSync, receiverAddress, codeDigits, transferIssue, inspectCard, browseCard, listVolumes, preferredVolume, device, backupTask, runBackupCard, proposePlansForCard } = await import(pathToFileURL(file));
+  const { playStats, duration, portraitSets, playerTitles, separateSaves, readSet, writeSet, inspectProfiles, App, LibraryArtwork, inGroup, libraryItems, AirSync, receiverAddress, codeDigits, transferIssue, inspectCard, browseCard, listVolumes, preferredVolume, device, backupTask, runBackupCard, proposePlansForCard } = await import(pathToFileURL(file));
   const volumes = await listVolumes();
   async function screen(name, view = 'overview', override = null, action = null, step = 0, completed = false) {
     const path = volumes.find(v => v.name === name).path;
@@ -119,13 +119,13 @@ try {
   assert.equal(actions.state().showShelf, true);
   assert.equal(actions.state().report, null);
   const overview = await screen('N3DS');
-  assert.match(overview, /On this card.*Open library.*Players &amp; saves.*System software/s);
+  assert.match(overview, /On this card.*Open library.*Profiles.*System software/s);
   assert.doesNotMatch(overview, /Filter library/);
   const consoleView = await screen('N3DS','browse');
   assert.match(consoleView, /Nintendo 3DS/);
   assert.match(consoleView, /Console SD/);
   assert.doesNotMatch(consoleView, /flashcart|Startup menu/i);
-  assert.match(consoleView, /Overview.*Library.*Players &amp; saves.*Software.*Files &amp; settings/s);
+  assert.match(consoleView, /Overview.*Library.*Profiles.*Software.*Files &amp; settings/s);
   assert.match(consoleView, /Mario Kart DS/);
   assert.equal((consoleView.match(/type="search"/g) ?? []).length, 1);
   assert.equal((consoleView.match(/Filter library/g) ?? []).length, 1);
@@ -133,6 +133,13 @@ try {
   assert.doesNotMatch(consoleView, />Summary<|Game saves|GodMode9.firm|Configuration files/);
   const profiles = globalThis.__players = await inspectProfiles(path('N3DS'));
   const playerView = await screen('N3DS', 'profiles');
+  assert.match(playerView,/3DS saves.*Browse saves.*Owner’s activity.*2h 57m.*Launches.*8.*Titles played.*Mario Kart DS/s);
+  assert.doesNotMatch(playerView,/Players &amp; saves/);
+  const stats = playStats({playtime:[{id:'0004000000055200',playMinutes:0,playCount:1}]},[{id:'0004000000055200',name:'Game',path:'x'}]);
+  assert.equal(stats.games[0].label,'Game');
+  assert.equal(stats.launches,1);
+  assert.equal(duration(stats.minutes),'0m');
+  assert.equal(playStats({minutes_only:true,playtime:[{id:'ABCD',playMinutes:61,playCount:1}]},[]).launches,null);
   assert.match(playerView, /Owner’s saves.*Live \+ saved copy.*MarioKartDS.sav.*Card backups/s);
   assert.equal((playerView.match(/MarioKartDS.sav/g) ?? []).length, 1);
   assert.equal(portraitSets.length,10);
@@ -208,6 +215,7 @@ try {
   const air = await screen('PICO', 'push3ds');
   assert.match(air, /Air Sync/);
   assert.match(air, /Single file/);
+  assert.match(air, /Copy saves from a 3DS.*FTPD/s);
   assert.match(air, /Backdrop effect/);
   assert.match(air, /Open Receive Sheet/);
   assert.doesNotMatch(air, /SD card|Library artwork|3DS Address|pairing code|UDP|HMAC|Push v2/i);

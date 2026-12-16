@@ -852,7 +852,7 @@ pub fn browse_card(root: &Path) -> Result<CardInventory, CoreError> {
                 continue;
             }
 
-            if ext_lower == "sav" || ext_lower == "dsv" {
+            if matches!(ext_lower.as_str(), "sav" | "dsv" | "sav1" | "sav2" | "sav3") {
                 standalone_saves.push((name, rel_path, size_bytes));
                 continue;
             }

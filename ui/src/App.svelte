@@ -63,7 +63,7 @@
   let report = $state<CardReport | null>(null);
   let inspectError = $state<string | null>(null);
 
-  const tabs = {overview:'Overview', browse:'Library', profiles:'Players & saves', switcher:'Startup', software:'Software', files:'Files & settings'};
+  const tabs = {overview:'Overview', browse:'Library', profiles:'Profiles', switcher:'Startup', software:'Software', files:'Files & settings'};
   type CardPage = keyof typeof tabs;
   const pages = Object.keys(tabs) as CardPage[];
   let activeTab = $state<CardPage | 'push3ds'>('overview');
@@ -699,7 +699,7 @@
     {/if}
     {#if ejectMessage && !selectedPlan && activeTab !== 'push3ds'}<p role="status" class="notice info">{ejectMessage}</p>{/if}
     {#if !selectedPlan && activeTab === 'push3ds'}
-      <AirSyncView bind:guided={transferGuided} bind:history={transferHistory} bind:progress />
+      <AirSyncView bind:copying={profileBusy} bind:guided={transferGuided} bind:history={transferHistory} bind:progress />
     {:else if inspectError}
       <div class="notice danger" style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
         <div class="notice-row">
@@ -763,11 +763,11 @@
       {/key}
     {:else if !selectedPlan && activeTab === 'profiles' && canUseBrowse}
       {#key selectedPath}
-        <ProfilesView cardPath={selectedPath!} card={inventory} {scope} bind:busy={profileBusy}
+        <ProfilesView consoleCard={report.target === 'nintendo_3ds'} cardPath={selectedPath!} card={inventory} {scope} bind:busy={profileBusy}
           onChanged={() => selectedPath && loadInventory(selectedPath)}
           error={browseError} loadingCard={browsing}>
           {#snippet archive(excludeSaves)}
-            <BrowseCardView section="saves" cardPath={selectedPath!} {inventory} {excludeSaves}
+            <BrowseCardView section="saves" bind:copying={profileBusy} cardPath={selectedPath!} {inventory} {excludeSaves}
               loading={browsing} error={browseError} onRefresh={() => selectedPath && loadInventory(selectedPath)}
               onReveal={revealInFinder} onReadConfig={(relPath) => readConfigFile(selectedPath!, relPath)}
               onSaveConfig={handleSaveConfig}/>

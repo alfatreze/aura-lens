@@ -4,10 +4,12 @@
   import { labels, codeDigits, receiverAddress, transferIssue } from '../transfer';
   import { formatBytes, type Discovered3ds, type ProgressEvent, type PushReport, type TransferPreview } from '../types';
   import Icon from '../ui/Icon.svelte';
+  import ConsoleSaves from './ConsoleSaves.svelte';
   import Spinner from '../ui/Spinner.svelte';
 
   type Step = 'choose' | 'console' | 'review' | 'sending' | 'failed' | 'complete';
-  let { guided = $bindable(false), history = $bindable([]), progress = $bindable(null) }: {
+  let { copying = $bindable(false), guided = $bindable(false), history = $bindable([]), progress = $bindable(null) }: {
+    copying?:boolean;
     guided?: boolean;
     history?: PushReport[];
     progress?: ProgressEvent | null;
@@ -156,7 +158,7 @@
   <div class="workbench view-enter">
     <header>
       <h1 tabindex="-1" bind:this={heading}>Air Sync</h1>
-      <p>Send files from this Mac to your 3DS over Wi-Fi.</p>
+      <p>Send files to your 3DS or copy saves to this Mac over Wi-Fi.</p>
     </header>
     <section aria-label="What would you like to send?" class="shelf" aria-busy={checking}>
       <button disabled={checking} onclick={() => choose(false)}>
@@ -178,6 +180,7 @@
     {#if fileError}
       <div class="notice danger" role="alert">Couldn’t prepare this selection. {fileError}</div>
     {/if}
+    <ConsoleSaves bind:busy={copying}/>
     <div class="tip">
       <img src="/devices/console.svg" alt="" />
       {@render instructions()}
@@ -355,7 +358,7 @@
   .shelf b {display:flex;align-items:center;gap:12px;background:var(--action);color:white;margin-top:auto;padding:11px 20px;font-size:15px;font-weight:600;border-radius:10px}
   .shelf button:hover:not(:disabled) {box-shadow:inset 0 0 0 2px var(--action)}
   .inline,.tip,.history summary,.item,.flow header,.flow header small,.actions,.pair,.flow li {display:flex;align-items:center;gap:12px}
-  .tip {gap:20px;padding:8px 0 26px}
+  .tip {gap:20px;padding:18px 0 26px}
   .tip img {width:86px}
   .instructions strong {font-size:19px}
   .instructions p {margin-top:4px}
