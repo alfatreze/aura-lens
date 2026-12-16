@@ -449,6 +449,12 @@ async fn eject_volume(
 }
 
 #[tauri::command]
+async fn display_cover(app: AppHandle, system: String, code: String) -> Result<Option<String>, String> {
+    let cache = app_cache_dir(&app)?;
+    aura_lens_ops::display_art::display_cover(&cache, &system, &code).await
+}
+
+#[tauri::command]
 async fn browse_card(card_path: String) -> Result<aura_lens_ops::library::LibraryInventory, String> {
     let path_for_err = card_path.clone();
     let task = tauri::async_runtime::spawn_blocking(move || {
@@ -1076,6 +1082,7 @@ pub fn run() {
             eject_volume,
             get_active_volume_job,
             browse_card,
+            display_cover,
             read_config_file,
             save_config_file,
             reveal_in_finder,

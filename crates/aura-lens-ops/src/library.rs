@@ -20,6 +20,7 @@ pub struct LibraryInventory {
 }
 #[derive(Default, Serialize)]
 struct Metadata {
+    save_key: Option<String>,
     name: String,
     publisher: String,
     code: String,
@@ -426,6 +427,16 @@ pub fn enrich(root: &Path, base: CardInventory) -> LibraryInventory {
             );
         } else {
             previews_limited = true
+        }
+        if kind == "nds"
+            && meta.code.len() == 4
+            && meta.code.bytes().all(|c| c.is_ascii_alphanumeric())
+        {
+            meta.save_key = Some(format!(
+                "{}_{:08x}.sav",
+                meta.code.to_uppercase(),
+                aura_lens_core::profiles::fnv32_path(path)
+            ));
         }
         media.insert(path.clone(), meta);
     }

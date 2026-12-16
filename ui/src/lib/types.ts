@@ -380,6 +380,7 @@ export interface ConfigFileEntry {
 }
 
 export interface TitleMedia {
+  save_key?: string | null;
   name: string;
   publisher: string;
   code: string;

@@ -9,10 +9,10 @@ let html = await read('index.html');
 const jsFile = html.match(/src="\/(assets\/[^"]+\.js)"/)[1];
 const cssFile = html.match(/href="\/(assets\/[^"]+\.css)"/)[1];
 let js = await read(jsFile);
-const entries = ['app-icon.png'];
-for (const dir of ['devices', 'previews']) {
+const entries = ['app-icon.png', 'player-faces.png'];
+for (const dir of ['devices', 'previews', 'portraits']) {
   for (const file of await readdir('dist/' + dir)) {
-    if (file.endsWith('.svg')) entries.push(dir + '/' + file);
+    if (file.endsWith('.svg') || file.endsWith('.png')) entries.push(dir + '/' + file);
   }
 }
 for (const file of entries) {
@@ -21,7 +21,7 @@ for (const file of entries) {
   js = js.replaceAll('/' + file, data);
   html = html.replaceAll('/' + file, data);
 }
-assert(!/\/(devices|previews)\//.test(js), 'Unresolved preview asset');
+assert(!/\/(devices|previews|portraits)\//.test(js), 'Unresolved preview asset');
 const css = await read(cssFile);
 html = html.replace(/<script type="module"[^>]+><\/script>/, '')
   .replace(/<link rel="stylesheet"[^>]+>/, () => '<style>' + css + '</style>')

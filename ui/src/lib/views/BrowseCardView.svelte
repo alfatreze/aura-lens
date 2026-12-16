@@ -25,11 +25,14 @@
     type ScreenshotPullReport,
   } from '../types';
 
+  import DisplayCover from '../ui/DisplayCover.svelte';
   import LibraryArtwork from './LibraryArtwork.svelte';
-  import { groups, inGroup, libraryItems, type Filter, type LibraryItem } from '../library';
+  import { groups, inGroup, displayItems, keyFor, type Filter, type LibraryItem } from '../library';
 
   interface Props {
     section: 'browse' | 'saves' | 'files';
+    excludeSaves?: Set<string>;
+    initialPath?: string;
     artworkBusy?: boolean;
     cardPath: string;
     inventory: CardInventory | null;
@@ -42,7 +45,7 @@
   }
 
   let {
-    section, artworkBusy = $bindable(false),
+    section, initialPath, excludeSaves, artworkBusy = $bindable(false),
     cardPath,
     inventory,
     loading,
@@ -230,23 +233,12 @@
   let selected = $state<LibraryItem | null>(null);
   let artworkOpen = $state(false);
   // Only user-supplied names are saved. No card paths or library scans are persisted.
-  const keyFor = (id: string) => 'aura-lens.title.' + id;
   let revision = $state(0);
   let draftName = $state('');
   let nameError = $state('');
   const items = $derived.by(() => {
     revision;
-    const names: Record<string, string> = {};
-    if (typeof window !== 'undefined') {
-      try {
-        for (const low of Object.keys(inventory?.installed_paths ?? {})) {
-          const id = '00040000' + low.toUpperCase();
-          const name = window.localStorage.getItem(keyFor(id));
-          if (name) names[id] = name;
-        }
-      } catch { /* Continue with card metadata when local storage is unavailable. */ }
-    }
-    return libraryItems(inventory, names);
+    return displayItems(inventory);
   });
 
   function showTitle(item: LibraryItem) {
@@ -265,13 +257,22 @@
       selected = null;
     } catch { nameError = 'Lens could not save this name on your Mac.'; }
   }
-  const options = $derived((Object.keys(groups) as Filter[]).map(id => ({
-    id, count: items.filter(item => inGroup(item, id)).length,
-  })).filter(opt => opt.id === 'all' || opt.count || category === opt.id));
+  const options = Object.keys(groups) as Filter[];
+  const headings = {games:'Games',homebrew:'Homebrew',packages:'Installers',other:'Other titles and system apps'};
+  const sections = $derived(Object.entries(headings).map(([id, title]) => ({
+    title, books: visible.filter(t => t.group === id),
+  })).filter(s => s.books.length));
+  let openedPath = '';
+  $effect(() => {
+    if (initialPath && initialPath !== openedPath) {
+      const match = items.find(item => item.path === initialPath);
+      if (match) { openedPath = initialPath; showTitle(match); }
+    }
+  });
   const query = $derived(searchQuery.trim().toLowerCase());
   const visible = $derived(items.filter(item => inGroup(item, category) && item.search.includes(query)));
-  const saves = $derived(items.filter(item => item.save));
-  const extraSaves = $derived((inventory?.extras ?? []).filter(e => e.kind === 'save' &&
+  const saves = $derived(items.filter(item => item.save && !excludeSaves?.has(item.save)));
+  const extraSaves = $derived((inventory?.extras ?? []).filter(e => e.kind === 'save' && !excludeSaves?.has(e.rel_path) &&
     !saveInventory?.groups.some(group => group.snapshots.some(snap =>
       snap.rel_path === e.rel_path || snap.rel_path.startsWith(e.rel_path + '/') || e.rel_path.startsWith(snap.rel_path + '/')))));
   const files = $derived([
@@ -281,17 +282,7 @@
 </script>
 
 {#snippet thumb(item: LibraryItem)}
-  <span class="thumb" class:covered={!!item.cover}>
-    {#if item.cover}
-      <img class="cover" src={item.cover} alt="" loading="lazy" />
-      {#if item.icon}<img class="inset" src={item.icon} alt="" />{/if}
-    {:else if item.icon}
-      <img class="native" src={item.icon} alt="" loading="lazy" />
-    {:else}
-      <Icon name={item.kind === 'package' ? 'package' : item.kind === 'app' ? 'layers' : 'gamepad'} size={32}/>
-      <span>{item.platform}</span>
-    {/if}
-  </span>
+  <span class="thumb"><DisplayCover {item}/></span>
 {/snippet}
 
 {#snippet reveal(rel:string)}
@@ -308,14 +299,14 @@
     {#if section === 'browse'}
       {#if inventory.previews_limited}<p class="notice info">Preview limit reached. Some titles appear without artwork.</p>{/if}
       <div class="library-tools">
-        <label class="find"><Icon name="search" size={17}/>
-          <input type="search" aria-label="Search library" bind:value={searchQuery} placeholder="Search titles, codes or publishers" />
-        </label>
-        <select aria-label="Filter library" bind:value={category}>
+        <div class="scope" role="group" aria-label="Filter library">
           {#each options as option}
-            <option value={option.id}>{groups[option.id]} ({option.count})</option>
+            <button aria-pressed={category === option} onclick={() => category = option}>{groups[option]}</button>
           {/each}
-        </select>
+        </div>
+        <label class="find"><Icon name="search" size={17}/>
+          <input type="search" aria-label="Search library" bind:value={searchQuery} placeholder="Search titles or codes" />
+        </label>
         <button class="art-action" onclick={() => artworkOpen = true}><Icon name="layers"/> Manage covers</button>
       </div>
       {#if loading}<p role="status">Updating library…</p>{/if}
@@ -330,22 +321,27 @@
         </section>
       {:else}
         {#if query}<p role="status" class="muted">{visible.length} {visible.length === 1 ? 'match' : 'matches'}</p>{/if}
-        <ul class="shelf" aria-label="Library titles">
-          {#each visible as item (item.path)}
+        {#each sections as group}
+        <section>
+        <h2 class="group-title">{group.title} <span>{group.books.length}</span></h2>
+        <ul class="shelf" aria-label={group.title}>
+          {#each group.books as item (item.path)}
             <li>
               <button class="book" onclick={() => showTitle(item)} aria-haspopup="dialog" title={item.name + ' · ' + item.label}>
                 {@render thumb(item)}
-                <strong class:code={item.caption === 'Product code' || item.caption === 'Title ID'}>{item.name}</strong>
-                <small>{item.caption}</small>
+                <strong>{item.name}</strong>
+                <small class:code={!!item.code || item.caption === item.id}>{item.caption}</small>
               </button>
             </li>
           {/each}
         </ul>
+        </section>
+        {/each}
       {/if}
     {:else if section === 'saves'}
       <section>
-        <h2>Game saves</h2>
-        <p class="intro">Save files found beside games or elsewhere on the card. Encrypted HOME Menu saves stay on the console.</p>
+        <h2>Other save files</h2>
+        <p class="intro">These files have no confirmed player. Lens keeps them separate until their owner is known.</p>
         <ul class="item-list">
           {#each saves as item}
             <li class="item-row">
@@ -361,7 +357,7 @@
             </li>
           {/each}
         </ul>
-        {#if !saves.length && !extraSaves.length}<p class="quiet">No separate save files found.</p>{/if}
+        {#if !saves.length && !extraSaves.length}<p class="quiet">No unassigned files found.</p>{/if}
       </section>
       {#if supplementalLoading}<p role="status">Checking for backups…</p>
       {:else if supplementalError}<p class="notice warn">{supplementalError}</p>
@@ -487,15 +483,26 @@
       {@render thumb(item)}
       <div>
         <h2>{item.name}</h2>
+        {#if item.code}<p class="mono muted">{item.code}</p>{/if}
         <p>{item.platform} · {item.format}</p>
         {#if item.publisher}<p>{item.publisher}</p>{/if}
-        {#if item.caption === 'Product code' || item.caption === 'Title ID'}
-          <p class="muted">The card provides a {item.caption.toLowerCase()} without a display name.</p>
+        {#if item.unnamed && !item.catalogName && !item.alias}
+          <p class="muted">No reliable name found. You can add one below.</p>
         {/if}
         {#if item.note && item.note !== item.name}<p class="muted">{item.note}</p>{/if}
       </div>
     </div>
+    {#if item.kind === 'installed'}
+      <section class="manage-note">
+        <strong>Manage on your 3DS</strong>
+        <p>Back up your save before removing this title. On the console, open System Settings → Data Management → Nintendo 3DS → Software. Deleting folders in Finder can damage the installation.</p>
+      </section>
+    {:else if item.kind === 'package'}
+      <section class="manage-note"><strong>Installer file</strong>
+        <p>Install trusted homebrew on your 3DS with FBI. Removing the installer file leaves any installed copy in place.</p></section>
+    {/if}
     {#if item.unnamed}
+      <details class="rename" open={!!item.alias || !item.catalogName}><summary>Customize display name</summary>
       <form class="local-name" onsubmit={event => {event.preventDefault(); saveName();}}>
         <label for="title-name">Display name on this Mac</label>
         <div><input id="title-name" maxlength="120" placeholder="Enter a title" bind:value={draftName} />
@@ -503,9 +510,10 @@
         </div>
         {#if nameError}<p class="notice danger">{nameError}</p>{/if}
       </form>
+      </details>
+      {#if item.catalogName}<small class="muted">Title data from No-Intro via Libretro Database · adapted under CC BY-SA 4.0</small>{/if}
     {/if}
     <dl>
-      {#if item.code && item.name !== item.code}<dt>Product code</dt><dd class="mono">{item.code}</dd>{/if}
       {#if item.id && item.name !== item.id}<dt>Title ID</dt><dd class="mono">{item.id}</dd>{/if}
       {#if item.size}<dt>Size</dt><dd>{formatBytes(item.size)}</dd>{/if}
       <dt>Location</dt><dd class="mono">{item.path}</dd>
@@ -673,6 +681,12 @@
 
 <style>
   .collection {color:var(--ink)}
+  .scope {display:flex;gap:2px;border-radius:10px;padding:3px;background:var(--rail)}
+  .scope button {background:none;border:none;color:var(--note);font-size:13px;font-family:inherit;font-weight:600;cursor:pointer;padding:9px 13px;border-radius:7px}
+  .scope button[aria-pressed=true] {color:var(--ink);background:var(--paper);box-shadow:0 1px 3px #12232120}
+  .group-title {margin:0 0 14px;display:flex;align-items:baseline;gap:9px}
+  .group-title span {font-size:14px;color:var(--note);font-weight:500;letter-spacing:0}
+  @media(max-width:1000px){.scope button{padding-inline:9px}}
   h2,h3 {font-size:20px;letter-spacing:-.025em;margin:0;font-weight:680;line-height:1.25}
   .library-tools,.find,.art-action,.actions,.section-head,.item-row,.item-title-row {display:flex;align-items:center;gap:10px}
   .library-tools {gap:12px;flex-wrap:wrap;margin:0 0 24px}
@@ -687,23 +701,21 @@
   .shelf {display:grid;grid-template-columns:repeat(auto-fill,minmax(122px,1fr));gap:26px 20px}
   .shelf li {min-width:0}
   .book {background:transparent;border:0;text-align:left;color:inherit;font:inherit;cursor:pointer;width:100%;padding:0;border-radius:10px;display:block}
-  .thumb {display:flex;flex-direction:column;align-items:center;justify-content:center;aspect-ratio:1;position:relative;
-    background:color-mix(in srgb,var(--accent) 6%,var(--paper));border:1px solid color-mix(in srgb,var(--accent) 11%,var(--paper));
-    border-radius:11px;color:var(--accent);gap:8px;font-size:12px;font-weight:550;overflow:hidden}
-  .thumb.covered {background:var(--rail);border:0;box-shadow:0 1px 3px #12232122,0 0 0 1px #1923210a}
+  .thumb {display:block;aspect-ratio:1;border-radius:10px;overflow:hidden;box-shadow:0 1px 3px #12232116,0 0 0 1px #1923210e}
   .book:hover .thumb {outline:2px solid var(--accent);outline-offset:3px}
   .book:hover strong {color:var(--accent)}
-  .cover {width:100%;height:100%;object-fit:contain}
-  .native {width:48%;max-width:96px;image-rendering:pixelated}
-  .inset {position:absolute;bottom:6px;right:6px;width:28%;border-radius:6px;box-shadow:0 1px 4px #0006}
   .book strong {display:-webkit-box;-webkit-line-clamp:2;line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-size:14px;margin:10px 0 3px;line-height:1.25;overflow-wrap:anywhere;letter-spacing:-.01em}
-  .book .code {font:620 13px/1.35 ui-monospace,Menlo,monospace}
+  .book small.code {font:500 12px/1.35 ui-monospace,Menlo,monospace;overflow-wrap:anywhere}
   .book small,.item-path,.intro,.quiet,.blank p,dt {color:var(--note)}
   .book small {font-size:12.5px;line-height:1.25;display:block}
   .blank {max-width:400px;margin:60px auto;text-align:center}
   .blank h2 {margin:14px 0}
   .detail {display:grid;grid-template-columns:minmax(106px,32%) 1fr;align-items:center;gap:24px;overflow-wrap:anywhere}
   .detail p {margin:6px 0 0}
+  .manage-note {padding:14px 16px;margin:18px 0;background:var(--bg-subtle);border-radius:10px;font-size:13px}
+  .manage-note p {margin:4px 0 0}
+  .rename {margin:12px 0}
+  .rename summary {cursor:pointer;font-weight:600}
   .local-name {margin-top:20px;display:grid;gap:6px;font-weight:600}
   .local-name div {display:flex;gap:8px}
   .local-name input {min-width:0;flex:1;font-weight:400}

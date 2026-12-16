@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
 import { build } from 'vite';
 import { render } from 'svelte/server';
-import { writeFile, rm } from 'node:fs/promises';
+import { readFile, writeFile, rm } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
 
@@ -21,7 +21,7 @@ const fixture = `
   if (done) backupReport = done;
   card.capture?.({
     selectCard, beginSetup, exitGuide, dismissVolume, handleOpenBrowse,
-    state: () => ({report, inventory, selectedPath, choosingSetup, showShelf, dismissed, inspectError, canUseSwitcher})
+    state: () => ({activeTab, report, inventory, selectedPath, choosingSetup, showShelf, dismissed, inspectError, canUseSwitcher})
   });
 `;
 const airFixture = `
@@ -45,6 +45,7 @@ const output = await build({
   configFile: false,
   plugins: [svelte({ preprocess: { script({content,filename}) {
     if (filename.endsWith('/AirSyncView.svelte')) return {code:content + airFixture};
+    if (filename.endsWith('/ProfilesView.svelte')) return {code:content + "inventory = (globalThis as any).__players; if ((globalThis as any).__edit) { openEditor(inventory!.items[0].profile); browsingSet = (globalThis as any).__setIndex ?? 0; }"};
     if (filename.endsWith('/App.svelte')) return {code:content + fixture};
   } } }), {
     name: 'workbench-fixtures', enforce: 'pre',
@@ -52,31 +53,32 @@ const output = await build({
     load(id) {
       if (id === '\0' + entry) return [
         "export {default as LibraryArtwork} from '/src/lib/views/LibraryArtwork.svelte'",
+        "export {portraitSets, playerTitles, separateSaves, readSet, writeSet} from '/src/lib/players.ts'",
         "export {inGroup, libraryItems} from '/src/lib/library.ts'",
         "export {default as AirSync} from '/src/lib/views/AirSyncView.svelte'",
         "export {receiverAddress, codeDigits, transferIssue} from '/src/lib/transfer.ts'",
         "export {default as App} from '/src/App.svelte'",
-        "export {inspectCard, listVolumes, runBackupCard, browseCard} from '/src/lib/api.ts'",
+        "export {inspectProfiles, inspectCard, listVolumes, runBackupCard, browseCard} from '/src/lib/api.ts'",
         "export {backupTask, preferredVolume, device} from '/src/lib/workbench.ts'",
         "export {proposePlansForCard} from '/src/lib/plans.ts'",
       ].join(';');
     },
   }],
-  build: { ssr: true, write: false, rollupOptions: {input: entry, output: {inlineDynamicImports:true}} },
+  build: { ssr: true, write: false, rollupOptions: {external: ['svelte'], input: entry, output: {inlineDynamicImports:true}} },
 });
 const file = resolve('node_modules/.workbench-' + process.pid + '.mjs');
 await writeFile(file, output.output[0].code);
 try {
-  const { App, LibraryArtwork, inGroup, libraryItems, AirSync, receiverAddress, codeDigits, transferIssue, inspectCard, browseCard, listVolumes, preferredVolume, device, backupTask, runBackupCard, proposePlansForCard } = await import(pathToFileURL(file));
+  const { portraitSets, playerTitles, separateSaves, readSet, writeSet, inspectProfiles, App, LibraryArtwork, inGroup, libraryItems, AirSync, receiverAddress, codeDigits, transferIssue, inspectCard, browseCard, listVolumes, preferredVolume, device, backupTask, runBackupCard, proposePlansForCard } = await import(pathToFileURL(file));
   const volumes = await listVolumes();
-  async function screen(name, view = 'browse', override = null, action = null, step = 0, completed = false) {
+  async function screen(name, view = 'overview', override = null, action = null, step = 0, completed = false) {
     const path = volumes.find(v => v.name === name).path;
     const deferred = volumes.find(v => v.path === path).detected_target === 'unknown' && !override && action !== 'inspect';
     const report = deferred ? null : await inspectCard(path, override);
     const task = action === 'backup' ? backupTask : action === 'setup' ? proposePlansForCard(report).find(p => p.steps.length) : null;
     const done = completed ? await runBackupCard(path, '/mock', 'full') : null;
     if (report?.is_uf2_bootloader) view = 'overview';
-    const inventory = report && ['browse', 'files', 'saves'].includes(view) && report.detected_target !== 'unknown' ? await browseCard(path) : null;
+    const inventory = report && ['overview', 'browse', 'files', 'profiles'].includes(view) && report.detected_target !== 'unknown' ? await browseCard(path) : null;
     return render(App, { props: {card: {path, report, volumes, inventory}, view, override, task, step, done} }).body
       .replace(/<!--.*?-->/gs,'').replace(/<aside.*?<\/aside>/gs,'').replace(/<dialog.*?<\/dialog>/gs,'');
   }
@@ -98,6 +100,7 @@ try {
   assert.equal(actions.state().canUseSwitcher, true);
   await actions.selectCard(path('N3DS'));
   assert.equal(actions.state().report.target, 'nintendo_3ds');
+  assert.equal(actions.state().activeTab, 'overview');
   assert.equal(actions.state().canUseSwitcher, false);
   await actions.selectCard(path('ARCHIVE'));
   assert.equal(actions.state().report, null);
@@ -115,16 +118,61 @@ try {
   actions.exitGuide();
   assert.equal(actions.state().showShelf, true);
   assert.equal(actions.state().report, null);
-  const consoleView = await screen('N3DS');
+  const overview = await screen('N3DS');
+  assert.match(overview, /On this card.*Open library.*Players &amp; saves.*System software/s);
+  assert.doesNotMatch(overview, /Filter library/);
+  const consoleView = await screen('N3DS','browse');
   assert.match(consoleView, /Nintendo 3DS/);
   assert.match(consoleView, /Console SD/);
   assert.doesNotMatch(consoleView, /flashcart|Startup menu/i);
-  assert.match(consoleView, /Library.*Saves.*Profiles.*Software.*Files &amp; settings/s);
+  assert.match(consoleView, /Overview.*Library.*Players &amp; saves.*Software.*Files &amp; settings/s);
   assert.match(consoleView, /Mario Kart DS/);
   assert.equal((consoleView.match(/type="search"/g) ?? []).length, 1);
-  assert.equal((consoleView.match(/<select/g) ?? []).length, 1);
+  assert.equal((consoleView.match(/Filter library/g) ?? []).length, 1);
+  assert.match(consoleView, />All<.*>Games<.*>Homebrew</s);
   assert.doesNotMatch(consoleView, />Summary<|Game saves|GodMode9.firm|Configuration files/);
-  assert.match(await screen('N3DS', 'saves'), /Game saves.*MarioKartDS.sav/s);
+  const profiles = globalThis.__players = await inspectProfiles(path('N3DS'));
+  const playerView = await screen('N3DS', 'profiles');
+  assert.match(playerView, /Owner’s saves.*Live \+ saved copy.*MarioKartDS.sav.*Card backups/s);
+  assert.equal((playerView.match(/MarioKartDS.sav/g) ?? []).length, 1);
+  assert.equal(portraitSets.length,10);
+  assert.equal(new Set(portraitSets.map(s => s.url)).size, 10);
+  for (const set of portraitSets) assert.equal(new Set(set.labels).size, 12);
+  globalThis.__edit = true;
+  const editor = render(App, {props:{card:{path:path('N3DS'),report:await inspectCard(path('N3DS')),volumes},view:'profiles'}}).body;
+  assert.match(editor,/Upload photo.*Picture set.*Pixel pals.*Fantasy guild/s);
+  assert.equal((editor.match(/class="choice/g) ?? []).length,12);
+  for (const [index,set] of portraitSets.entries()) {
+    globalThis.__setIndex = index;
+    const sheet = render(App, {props:{card:{path:path('N3DS'),report:await inspectCard(path('N3DS')),volumes},view:'profiles'}}).body;
+    assert.ok(sheet.includes('Set ' + (index + 1) + ' of 10'));
+    assert.equal((sheet.match(/class="choice/g) ?? []).length,12);
+    for (const label of set.labels) assert.ok(sheet.includes('aria-label="' + label + '"'));
+    assert.ok(sheet.includes(set.url));
+    const png = await readFile('public' + set.url);
+    assert.equal(png.toString('ascii',1,4),'PNG');
+    assert.ok(Math.abs(png.readUInt32BE(16) / png.readUInt32BE(20) - 4/3) < 0.02);
+  }
+  delete globalThis.__setIndex;
+  delete globalThis.__edit;
+  delete globalThis.__players;
+  const storage = new Map();
+  globalThis.localStorage = { getItem:k => storage.get(k), setItem:(k,v) => storage.set(k,v), removeItem:k => storage.delete(k) };
+  writeSet('card','player','ink');
+  assert.equal(readSet('card','player'),'ink');
+  assert.equal(readSet('other','player'),'pixel');
+  assert.equal(readSet('card','another'),'pixel');
+  writeSet('card','player','pixel');
+  assert.equal(storage.size,0);
+  delete globalThis.localStorage;
+  assert.equal(playerTitles(profiles.items[0],profiles).length,1);
+  const guest = {...profiles.items[0],profile:{uid8:'guest001',isOwner:false},ctr_3ds_title_ids:[]};
+  const grouped = separateSaves({extras:[{kind:'save',rel_path:'_aura/p/guest001/nds/AMCE_abcdef12.sav'},
+    {kind:'save',rel_path:'other.sav'}]}, {...profiles,items:[...profiles.items,guest]},
+    [{kind:'game',platform:'NDS',saveKey:'AMCE_ABCDEF12.sav',save:'Game.sav',code:'AMCE'}]);
+  assert.equal(grouped.byPlayer.get('guest001')[0].game.code,'AMCE');
+  assert.equal(grouped.byPlayer.get('owner001')[0].path,'Game.sav');
+  assert.equal(grouped.paired.has('other.sav'),false);
   assert.match(await screen('N3DS', 'files'), /Configuration files.*Luma3DS Configuration.*GodMode9.firm/s);
   assert.doesNotMatch(consoleView, /Lumen Switcher/);
   assert.match(await screen('PICO'), /Startup/);
@@ -170,14 +218,22 @@ try {
     installed_paths: { '00112200': 'title/00112200', '00113300': 'title/00113300' },
     media: { 'title/00112200': { code: 'CTR-P-TEST', name: '', cover: 'data:image/png;base64,abc' } }
   });
-  assert.equal(titles[0].caption, 'Product code');
-  assert.equal(titles[0].name, 'CTR-P-TEST');
+  assert.equal(titles[0].caption, 'CTR-P-TEST');
+  assert.equal(titles[0].name, 'Unknown title');
+  for (const [code,name] of [['CTR-P-ABBE','Bust-A-Move Universe'],['CTR-P-ABEP','New Super Mario Bros. 2'],['CTR-P-AC7E','Code of Princess']]) {
+    const [game] = libraryItems({games:[], homebrew:[], installed_paths:{'00112200':'tile'}, media:{tile:{name:code,code}}});
+    assert.equal(game.name,name);
+    assert.equal(game.caption,code);
+    assert.equal(game.group,'games');
+  }
   const named = libraryItems({ games: [], homebrew: [], installed_paths: { '00112200': 'title/00112200' },
     media: { 'title/00112200': { code: 'CTR-P-TEST' } } }, { '0004000000112200': 'A local name' });
   assert.equal(named[0].name, 'A local name');
   assert.match(named[0].search, /ctr-p-test/);
-  assert.equal(titles.filter(t => inGroup(t, 'installed')).length, 2);
-  assert.equal(titles.filter(t => inGroup(t, 'missing')).length, titles.length - 1);
+  assert.equal(titles.filter(t => inGroup(t, 'all')).length,titles.length);
+  assert.ok(titles.some(t => inGroup(t,'games')));
+  assert.ok(titles.some(t => inGroup(t,'homebrew')));
+  assert.ok(titles.every(t => !inGroup(t,'games') || !inGroup(t,'homebrew')));
   assert.equal(titles.find(t => t.name === 'Mario Kart DS').save, 'Games/MarioKartDS.sav');
   assert.equal(titles.some(t => t.name === 'GodMode9.firm'), false);
   assert.equal(receiverAddress(' 192.168.1.13 '), '192.168.1.13:5000');
@@ -231,5 +287,5 @@ try {
     assert.equal(flow.read().file, null);
     assert.match(transfer({}, {history:flow.read().history}), /Sent this session/);
   }
-  console.log('Workbench, card shelf, setup, firmware, backup and Air Sync interaction checks passed');
+  console.log('Overview, library, 120 portraits, save ownership, card shelf, setup, firmware, backup and Air Sync interaction checks passed');
 } finally { await rm(file, {force:true}); }

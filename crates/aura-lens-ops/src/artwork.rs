@@ -1044,7 +1044,7 @@ pub fn discover_sd_cover_targets(card_path: &Path) -> Result<Vec<DiscoveredCover
     Ok(found.into_values().collect())
 }
 
-fn validate_artwork_sync_url(raw_url: &str) -> Result<reqwest::Url, String> {
+pub(crate) fn validate_artwork_sync_url(raw_url: &str) -> Result<reqwest::Url, String> {
     let url = reqwest::Url::parse(raw_url).map_err(|e| format!("Invalid URL '{raw_url}': {e}"))?;
     if url.scheme() != "https" {
         return Err("Only HTTPS URLs are permitted for cover sync".into());
@@ -1061,7 +1061,7 @@ fn validate_artwork_sync_url(raw_url: &str) -> Result<reqwest::Url, String> {
     Ok(url)
 }
 
-fn build_gametdb_client() -> Result<reqwest::Client, String> {
+pub(crate) fn build_gametdb_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .user_agent("AuraLens-ArtSync/0.3")
         .timeout(std::time::Duration::from_secs(15))

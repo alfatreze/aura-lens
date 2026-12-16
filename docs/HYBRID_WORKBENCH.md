@@ -8,7 +8,7 @@ Run `npm ci` in `ui` if dependencies are missing, then `npm run preview:offline`
 
 | Select | What to check |
 | --- | --- |
-| N3DS | Inspect Library, Saves, Profiles, Software and Files & settings. Expand warnings in the header. Try Back up card as a separate task. |
+| N3DS | Review the overview and follow a warning. Inspect Library, Players & saves, Software and Files & settings. Try Back up card as a separate task. |
 | PICO | Switch to a flashcart. Check the startup menu and Lumen Switcher. |
 | UNTITLED | Choose Do nothing or Set up a new card. Match a flashcart or linker, confirm the model and follow the guide. |
 | ARCHIVE | Check the same choices with files present. Expand Advanced for Identify card or console SD setup. |
@@ -21,11 +21,17 @@ The browser simulates operations and does not persist card changes. The native a
 
 ## Selected card
 
-Recognized SD cards open in Library. Only a verified flashcart gets Startup. Unrecognized volumes stay on the choice screen, including after an unsuccessful manual inspection. USB bootloaders only offer firmware.
+Recognized SD cards open in Overview with actionable alerts, recently scanned titles, players and system software. Only a verified flashcart gets Startup. Unrecognized volumes stay on the choice screen, including after an unsuccessful manual inspection. USB bootloaders only offer firmware.
 
-The native scan matches installed title folders against the Aura v3 index. It reads local covers, SMDH icons, DS banners and adjacent saves. Index entries alone cannot create a title or direct Lens to a new file. When the card lacks a readable name, the grid identifies a product code or title ID. For code-only titles, open Title details and save a display name on this Mac. Clear the name and select Remove name to return to the card label. Search includes those names, native names, codes, publishers, formats and paths. Missing artwork uses the same filter as title types.
+The native scan matches installed title folders against the Aura v3 index. It reads local covers, SMDH icons, DS banners and adjacent saves. Index entries alone cannot create a title or direct Lens to a new file. The Library groups Games and Homebrew with one filter. All also includes installers and unclassified items. A bundled [catalog](../ui/src/lib/catalog/NOTICE.md) supplies offline names for exact product codes when card metadata is missing. Ambiguous titles can be named locally. Search includes names, codes, publishers, formats and paths.
 
-Library previews have a 12 MiB budget. Files & settings shows previews for up to 12 recent Rosalina screenshots and lists all pairs. Cover downloads and custom art writes start only in Manage covers. Selecting a game opens details without running it.
+Native card previews have a 12 MiB budget. For visible games, Lens can fetch larger display covers from GameTDB using the platform and game code. The app caches validated images under downloads/display-covers-v1 in its Mac cache directory. Failed lookups fall back to the card. Only Manage covers writes artwork to the card. Files & settings shows previews for up to 12 recent Rosalina screenshots and lists all pairs.
+
+## Players and saves
+
+Selecting a player changes the view only. Check the live and saved copies of a title, inspect DS saves, or expand the card-wide backup section. DS transfers default to copy. Live 3DS switching and restoration take place in Aura on the console.
+
+In Edit profile, browse each of the ten picture sets using the menu or arrows. Preview a portrait and switch sets without picking another one. The preview should stay put. Cancel discards the draft. Upload photo supports JPG, PNG and WebP up to 8 MB and keeps a 192 px thumbnail. The Mac remembers themed sets and photos locally by card scope and player ID. The card stores its supported avatar slot and colour. Changing only the set at the same slot or uploading a photo leaves the card unchanged.
 
 ## Air Sync
 

@@ -2,6 +2,7 @@
 
 mod atomic_fs;
 pub mod artwork;
+pub mod display_art;
 pub mod executor;
 pub mod github;
 pub mod health;

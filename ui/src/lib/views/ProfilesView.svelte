@@ -1,6 +1,11 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
-  import Badge from '../ui/Badge.svelte';
+  import type { Snippet } from 'svelte';
+  import { portraitSets, readSet, writeSet, readPhoto, writePhoto, thumbnail, playerTitles, separateSaves } from '../players';
+  import { displayItems, type LibraryItem } from '../library';
+  import type { CardInventory } from '../types';
+  import PlayerFace from '../ui/PlayerFace.svelte';
+  import DisplayCover from '../ui/DisplayCover.svelte';
   import Button from '../ui/Button.svelte';
   import Icon from '../ui/Icon.svelte';
   import Modal from '../ui/Modal.svelte';
@@ -19,16 +24,22 @@
     type ActiveVolumeJobInfo,
     type ProfilesInventory,
     type RgbColorDoc,
-    type SaveTransferReport,
+
     type UserProfile,
   } from '../types';
 
   interface Props {
     cardPath: string;
+    card: CardInventory | null;
+    scope: string;
+    busy?: boolean;
+    error: string | null;
+    loadingCard: boolean;
+    archive: Snippet<[Set<string>]>;
     onChanged?: () => void;
   }
 
-  let { cardPath, onChanged }: Props = $props();
+  let { cardPath, card, scope, archive, busy = $bindable(false), error, loadingCard, onChanged }: Props = $props();
 
   const AVATAR_SWATCHES: Array<{ id: number; rgb: RgbColorDoc; label: string }> = [
     { id: 0, rgb: { r: 255, g: 141, b: 184 }, label: 'Sakura Rose' },
@@ -70,23 +81,32 @@
 
   let inventory = $state<ProfilesInventory | null>(null);
   let loading = $state(false);
-  let busy = $state(false);
+
   let unresolvedJob = $state<ActiveVolumeJobInfo | null>(null);
   let errorMsg = $state<string | null>(null);
   let successMsg = $state<string | null>(null);
   let pollTimer: ReturnType<typeof setInterval> | null = null;
 
-  // Create profile form modal
-  let createOpen = $state(false);
-  let newName = $state('');
-  let newAvatarId = $state(1);
-  let newPinCombo = $state('');
-  let newThemeId = $state('sakura');
-  let newBackdropFxId = $state('prism-rays');
 
-  // Edit profile modal
-  let editingProfile = $state<UserProfile | null>(null);
-
+  let draft = $state<UserProfile | null>(null);
+  let pickedSet = $state('pixel');
+  let browsingSet = $state(0);
+  let photo = $state('');
+  let decoding = $state(false);
+  let photoInput = $state<HTMLInputElement>();
+  let selectedUid = $state('');
+  let transferOpen = $state(false);
+  let pictureRevision = $state(0);
+  const items = $derived(displayItems(card));
+  const selected = $derived(inventory?.items.find(i => i.profile.uid8 === selectedUid) ??
+    inventory?.items.find(i => i.profile.uid8 === inventory?.manifest.activeUid) ?? inventory?.items[0]);
+  const saves = $derived(separateSaves(card, inventory, items));
+  const ds = $derived(saves.byPlayer.get(selected?.profile.uid8 ?? '') ?? []);
+  const titles = $derived(selected && inventory ? playerTitles(selected,inventory) : []);
+  const blocked = $derived(busy || loading || !!inventory?.pendingSwapJournal);
+  const sheet = $derived(portraitSets[browsingSet]);
+  const unmatched = $derived(inventory?.active3dsOwners.filter(row =>
+    !inventory?.items.some(i => i.profile.uid8 === row.ownerUid)) ?? []);
   // Delete confirmation modal
   let confirmDeleteUid = $state<string | null>(null);
 
@@ -96,7 +116,7 @@
   let txFromUid8 = $state('owner001');
   let txToUid8 = $state('');
   let txMoveFile = $state(false);
-  let transferReport = $state<SaveTransferReport | null>(null);
+
 
   // Quarantined 3DS HOME Menu save assignment map (dirName -> uid8)
   let quarantineAssignMap = $state<Record<string, string>>({});
@@ -107,7 +127,7 @@
     const path = cardPath;
     if (path !== lastCardPath) {
       lastCardPath = path;
-      transferReport = null;
+
       stopUnresolvedJobPolling();
       unresolvedJob = null;
       busy = false;
@@ -182,10 +202,6 @@
     return pin === '' || /^[UDLRABXY]{4}$/i.test(pin);
   }
 
-  function rgbCss(c: RgbColorDoc): string {
-    return `rgb(${c.r}, ${c.g}, ${c.b})`;
-  }
-
   function appendPinButton(current: string, ch: string): string {
     if (current.length >= 4) return current;
     return (current + ch).toUpperCase();
@@ -206,11 +222,6 @@
   function profileLabelForUid(uid: string): string {
     const found = inventory?.items.find((i) => i.profile.uid8 === uid);
     return found ? `${found.profile.displayName} (${found.profile.uid8})` : uid;
-  }
-
-  function shortHash(hex: string): string {
-    if (!hex) return '—';
-    return hex.length > 16 ? `${hex.slice(0, 12)}…${hex.slice(-4)}` : hex;
   }
 
   async function reloadProfiles() {
@@ -236,99 +247,77 @@
     }
   }
 
-  function openCreateModal() {
-    const count = inventory?.items.length ?? 1;
-    newName = '';
-    newAvatarId = count % 12;
-    newPinCombo = '';
-    newThemeId = 'sakura';
-    newBackdropFxId = 'prism-rays';
-    errorMsg = null;
-    createOpen = true;
-  }
 
-  async function handleCreateProfile() {
-    const trimmed = newName.trim();
-    if (!trimmed) {
-      errorMsg = 'Display name cannot be empty.';
-      return;
-    }
-    if (!isPinValid(newPinCombo)) {
-      errorMsg = 'Kid-lock PIN must be empty or 4 buttons from [U, D, L, R, A, B, X, Y].';
-      return;
-    }
-    if (unresolvedJob) {
-      errorMsg = `Waiting for active SD operation (${unresolvedJob.operation}) to finish before starting another write.`;
-      return;
-    }
-    busy = true;
-    errorMsg = null;
-    successMsg = null;
-    try {
-      inventory = await createProfile(
-        cardPath,
-        trimmed,
-        newAvatarId,
-        newPinCombo.toUpperCase(),
-        newThemeId,
-        newBackdropFxId,
-      );
-      createOpen = false;
-      successMsg = `Created profile "${trimmed}".`;
-      if (inventory.items.length >= 2 && !txToUid8) {
-        const alt = inventory.items.find((i) => i.profile.uid8 !== txFromUid8);
-        if (alt) txToUid8 = alt.profile.uid8;
-      }
-      onChanged?.();
-    } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
-    } finally {
-      await releaseBusyOrTrackUnresolved();
-    }
-  }
-
-  function openEditModal(profile: UserProfile) {
-    editingProfile = {
-      ...profile,
-      accentColor: { ...profile.accentColor },
+  function openEditor(profile?: UserProfile) {
+    const index = profileCount % 12;
+    draft = profile ? { ...profile, accentColor: { ...profile.accentColor } } : {
+      uid8:'', displayName:'', avatarId:index, accentColor: AVATAR_SWATCHES[index].rgb,
+      pinCombo:'', themeId:'sakura', backdropFxId:'prism-rays', languageOverride:-1,
+      exitComboKeys:0x0b80, isOwner:false,
     };
-    errorMsg = null;
+    pickedSet = profile ? readSet(scope,profile.uid8) : 'pixel';
+    browsingSet = portraitSets.findIndex(s => s.id === pickedSet);
+    photo = profile ? readPhoto(scope,profile.uid8) : '';
+    errorMsg = successMsg = null;
   }
 
-  async function handleSaveEdit() {
-    if (!editingProfile) return;
-    if (!editingProfile.displayName.trim()) {
-      errorMsg = 'Display name cannot be empty.';
-      return;
-    }
-    if (!isPinValid(editingProfile.pinCombo)) {
-      errorMsg = 'Kid-lock PIN must be empty or 4 buttons from [U, D, L, R, A, B, X, Y].';
-      return;
-    }
-    if (unresolvedJob) {
-      errorMsg = `Waiting for active SD operation (${unresolvedJob.operation}) to finish before saving edits.`;
-      return;
-    }
-    busy = true;
+  async function upload(input: HTMLInputElement) {
+    const file = input.files?.[0];
+    if (!file) return;
+    decoding = true;
     errorMsg = null;
-    successMsg = null;
+    try { photo = await thumbnail(file); }
+    catch (e) { errorMsg = e instanceof Error ? e.message : String(e); }
+    finally { input.value = ''; decoding = false; }
+  }
+
+  async function savePlayer() {
+    if (!draft || blocked || decoding || !inventory) return;
+    const name = draft.displayName.trim();
+    if (!name) { errorMsg = 'Enter a player name.'; return; }
+    if (!isPinValid(draft.pinCombo)) { errorMsg = 'Choose four buttons for the PIN or clear it.'; return; }
+    busy = true;
+    errorMsg = successMsg = null;
+    const previous = inventory.items;
+    const current = previous.find(i => i.profile.uid8 === draft?.uid8)?.profile;
+    const payload = { ...draft, displayName:name, pinCombo:draft.pinCombo.toUpperCase() };
+    if (current && current.avatarId !== payload.avatarId) payload.accentColor = AVATAR_SWATCHES[payload.avatarId].rgb;
     try {
-      const swatch = AVATAR_SWATCHES[editingProfile.avatarId % 12];
-      const payload: UserProfile = {
-        ...editingProfile,
-        displayName: editingProfile.displayName.trim(),
-        pinCombo: editingProfile.pinCombo.toUpperCase(),
-        accentColor: swatch ? { ...swatch.rgb } : editingProfile.accentColor,
-      };
-      inventory = await updateProfile(cardPath, payload);
-      successMsg = `Updated profile "${payload.displayName}" (${payload.uid8}).`;
-      editingProfile = null;
-      onChanged?.();
-    } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
-    } finally {
-      await releaseBusyOrTrackUnresolved();
-    }
+      let uid = payload.uid8;
+      if (!uid) {
+        inventory = await createProfile(cardPath,name,payload.avatarId,payload.pinCombo,payload.themeId,payload.backdropFxId);
+        uid = inventory.items.find(i => !i.profile.isOwner && !previous.some(old => old.profile.uid8 === i.profile.uid8) &&
+          i.profile.displayName === name)?.profile.uid8 ?? '';
+        onChanged?.();
+      } else if (JSON.stringify(current) !== JSON.stringify(payload)) {
+        inventory = await updateProfile(cardPath,payload);
+        onChanged?.();
+      }
+      syncQuarantineAssignDefaults(inventory);
+      draft = null;
+      selectedUid = uid;
+      if (!uid) { errorMsg = 'Player created. Reopen the profile to choose a picture.'; return; }
+      try {
+        if (photo !== readPhoto(scope,uid)) writePhoto(scope,uid,photo);
+        if (pickedSet !== readSet(scope,uid)) writeSet(scope,uid,pickedSet);
+        successMsg = 'Saved ' + name + '’s profile.';
+      } catch {
+        errorMsg = 'Could not store the picture on this Mac. Check available storage and choose the picture again.';
+      }
+      pictureRevision++;
+    } catch (e) { errorMsg = e instanceof Error ? e.message : String(e); }
+    finally { await releaseBusyOrTrackUnresolved(); }
+  }
+
+  function startTransfer(game?: LibraryItem) {
+    if (!inventory || !selected || blocked) return;
+    txFromUid8 = selected.profile.uid8;
+    txToUid8 = inventory.items.find(i => i.profile.uid8 !== txFromUid8)?.profile.uid8 ?? '';
+    txRomRelPath = game?.path ?? '';
+    txGameCode = game?.code ?? '';
+    txMoveFile = false;
+    errorMsg = successMsg = null;
+    transferOpen = true;
   }
 
   async function handleConfirmDelete() {
@@ -344,6 +333,9 @@
     try {
       inventory = await deleteProfile(cardPath, uid);
       confirmDeleteUid = null;
+      selectedUid = '';
+      try { writePhoto(scope,uid,''); writeSet(scope,uid,'pixel'); }
+      catch { errorMsg = 'Could not remove the local portrait.'; }
       successMsg = `Deleted profile ${uid} and quarantined its profile folder.`;
       onChanged?.();
     } catch (e) {
@@ -354,6 +346,7 @@
   }
 
   async function handleTransferSave() {
+    if (blocked) return;
     const cleanRom = txRomRelPath
       .trim()
       .replace(/^(?:sdmc:|sd:|fat:)/i, '')
@@ -381,7 +374,7 @@
     busy = true;
     errorMsg = null;
     successMsg = null;
-    transferReport = null;
+
     try {
       const rep = await transferProfileDsSave(
         cardPath,
@@ -391,7 +384,7 @@
         txToUid8,
         txMoveFile,
       );
-      transferReport = rep;
+      transferOpen = false;
       const archiveNote = rep.previous_dest_archived
         ? ` Previous destination archived at /${rep.previous_dest_archived}.`
         : '';
@@ -444,938 +437,244 @@
   );
 </script>
 
-<section class="profiles-view view-enter">
-  <div class="card hero-card">
-    <div class="hero-row">
-      <div>
-        <h2>Player profiles</h2>
-        <p class="muted" style="margin: 4px 0 0; font-size: 14px;">
-          Keep each player’s saves separate. Add a button PIN or transfer a DS save between players.
-        </p>
-      </div>
-      <div class="hero-actions">
-        <Button variant="primary" size="sm" disabled={!canCreateMore || busy} onclick={openCreateModal}>
-          <Icon name="users" size={14} />
-          New profile ({profileCount}/8)
-        </Button>
-      </div>
+<div class="players view-enter">
+  <header class="row">
+    <div><h2>Players &amp; saves</h2><p>Select a player to see their saves. Switch players on the console.</p></div>
+    <Button variant="primary" disabled={!canCreateMore || blocked || !inventory} onclick={() => openEditor()}>
+      {canCreateMore ? 'New player' : '8 players maximum'}
+    </Button>
+  </header>
+  {#if unresolvedJob}<div class="notice warn" role="status">Waiting for {unresolvedJob.operation} to finish. Keep the card connected.</div>{/if}
+  {#if successMsg}<div class="notice success" role="status">{successMsg}</div>{/if}
+  {#if errorMsg && !draft && !confirmDeleteUid && !transferOpen}
+    <div class="notice danger" role="alert">{errorMsg}
+      {#if !inventory}<Button onclick={reloadProfiles}>Try again</Button>{/if}
     </div>
-
-    {#if inventory}
-      <div class="meta-strip">
-        <Badge tone={inventory.manifest_exists ? 'accent' : 'info'}>
-          {inventory.manifest_exists ? 'Profiles saved' : 'Default owner · not yet saved'}
-        </Badge>
-        <Badge tone="neutral">
-          Choose player at startup · {inventory.manifest.showBootPicker ? 'Enabled' : 'Disabled'}
-        </Badge>
-        {#if inventory.ignored_apple_double_count > 0}
-          <Badge tone="warn">
-            Ignored {inventory.ignored_apple_double_count} AppleDouble (._*)
-          </Badge>
-        {/if}
-      </div>
+  {/if}
+  {#if loading && !inventory}<div class="row"><Spinner/>Reading players…</div>{/if}
+  {#if inventory}
+    {#if inventory.pendingSwapJournal}
+      {@const journal = inventory.pendingSwapJournal}
+      <div class="notice warn"><strong>Finish the interrupted save switch on the 3DS</strong>
+        <p>{journal.titleIdHex} · {journal.state} · {profileLabelForUid(journal.fromUid)} → {profileLabelForUid(journal.toUid)}</p>
+        Safely eject the card and launch Aura on the console before editing players or transferring saves.</div>
     {/if}
-  </div>
-
-  {#if unresolvedJob}
-    <div class="notice danger">
-      <div class="notice-row">
-        <span class="notice-icon"><Icon name="warning" size={16} /></span>
-        <div>
-          <strong>Unresolved SD Operation: <span class="mono">{unresolvedJob.operation}</span></strong>
-          <div style="font-size: 12.5px; margin-top: 2px;">
-            {unresolvedJob.timedOut
-              ? 'The request timed out, but the background SD card writer thread is still running. Keep the SD card inserted and wait until it completes before retrying or ejecting.'
-              : 'An SD write operation is currently active on this card. Write and eject actions are locked until it completes.'}
+    {#each inventory.warnings as warning}<div class="notice warn">{warning}</div>{/each}
+    {#if inventory.quarantinedSaves.length}
+      <section>
+        <h3>Recovered saves</h3><p>Choose the player for each save. Launch Aura on the 3DS to finish the assignment.</p>
+        {#each inventory.quarantinedSaves as q}
+          {@const queued = inventory.pendingQuarantineReconcile?.find(r => r.quarantineDir === q.dirName || r.quarantineDir === q.relPath)}
+          <div class="row save">
+            <div class="grow"><strong>{items.find(i => i.id === q.titleIdHex.toUpperCase())?.name ?? q.titleIdHex}</strong>
+              <small>{q.timestamp} · {formatBytes(q.totalBytes)}</small><small>{q.relPath}</small></div>
+            {#if queued}Waiting for {profileLabelForUid(queued.assignedUid)}
+            {:else}
+              <select aria-label="Assign recovered save to" bind:value={quarantineAssignMap[q.dirName]} disabled={blocked}>
+                {#each inventory.items as item}<option value={item.profile.uid8}>{item.profile.displayName}</option>{/each}
+              </select>
+              <Button disabled={blocked || !quarantineAssignMap[q.dirName]} loading={resolvingDirName === q.dirName}
+                onclick={() => handleAssignQuarantinedSave(q.dirName)}>Assign</Button>
+            {/if}
           </div>
-        </div>
-      </div>
-    </div>
-  {/if}
-
-  {#if errorMsg}
-    <div class="notice danger">
-      <div class="notice-row">
-        <span class="notice-icon"><Icon name="warning" size={16} /></span>
-        <span>{errorMsg}</span>
-      </div>
-    </div>
-  {/if}
-
-  {#if successMsg}
-    <div class="notice success">
-      <div class="notice-row">
-        <span class="notice-icon"><Icon name="check-circle" size={16} /></span>
-        <span>{successMsg}</span>
-      </div>
-    </div>
-  {/if}
-
-  {#if inventory?.pendingSwapJournal}
-    {@const j = inventory.pendingSwapJournal}
-    <div class="notice warn swap-recovery-banner">
-      <div class="notice-row">
-        <span class="notice-icon"><Icon name="warning" size={16} /></span>
-        <div>
-          <strong>Pending 3DS Swap Recovery</strong>
-          <div style="font-size: 12.5px; margin-top: 2px;">
-            An interrupted 3DS save swap journal (<span class="mono">/_aura/profiles/.swap_journal.json</span>) is present:
-            Title <span class="mono">{j.titleIdHex}</span> · State <span class="mono">{j.state || 'unknown'}</span> ·
-            <span class="mono">{j.fromUid || '?'}</span> → <span class="mono">{j.toUid || '?'}</span>
-            ({j.fileCount} file{j.fileCount === 1 ? '' : 's'}).
-          </div>
-        </div>
-      </div>
-    </div>
-  {/if}
-
-  {#if inventory?.warnings.length}
-    {#each inventory.warnings as warn}
-      <div class="notice warn">
-        <div class="notice-row">
-          <span class="notice-icon"><Icon name="info" size={16} /></span>
-          <span>{warn}</span>
-        </div>
-      </div>
-    {/each}
-  {/if}
-
-  {#if loading && !inventory}
-    <div class="activity-banner">
-      <Spinner size={16} />
-      <span>Scanning /_aura/profiles and per-profile save folders…</span>
-    </div>
-  {:else if inventory}
-    {#if inventory.quarantinedSaves.length > 0}
-      <section class="card quarantine-card">
-        <div class="section-head">
-          <div>
-            <h3>Quarantined HOME Menu Saves</h3>
-            <p class="muted" style="margin: 2px 0 0; font-size: 12.5px;">
-              Unclaimed or recovered 3DS save snapshots found in <span class="mono">/_aura/profiles/.quarantine/</span>. Assigning a profile queues an offline intent in <span class="mono">.pending_quarantine_reconcile.json</span> (keeping the quarantine backup untouched until Aura finalizes ownership on your 3DS).
-            </p>
-          </div>
-          <Badge tone="warn">{inventory.quarantinedSaves.length} pending</Badge>
-        </div>
-
-        <div class="quarantine-list">
-          {#each inventory.quarantinedSaves as entry (entry.dirName)}
-            {@const queuedIntent = (inventory.pendingQuarantineReconcile ?? []).find(
-              (r) => r.quarantineDir === `/${entry.relPath}` || r.titleIdHex === entry.titleIdHex,
-            )}
-            <div class="quarantine-row">
-              <div class="quarantine-meta">
-                <div class="quarantine-title-line">
-                  <strong class="mono">{entry.titleIdHex}</strong>
-                  <span class="uid-pill mono">{entry.timestamp}</span>
-                  <span class="muted tnum" style="font-size: 12px;">
-                    {entry.fileCount} file{entry.fileCount === 1 ? '' : 's'} · {formatBytes(entry.totalBytes)}
-                  </span>
-                  {#if queuedIntent}
-                    <Badge tone="info">Queued → {queuedIntent.assignedUid}</Badge>
-                  {/if}
-                </div>
-                <div class="muted mono" style="font-size: 11.5px;">/{entry.relPath}</div>
-              </div>
-              <div class="quarantine-actions">
-                <select
-                  aria-label={`Assign owner for ${entry.dirName}`}
-                  value={quarantineAssignMap[entry.dirName] ?? inventory.manifest.activeUid}
-                  onchange={(e) => {
-                    quarantineAssignMap = {
-                      ...quarantineAssignMap,
-                      [entry.dirName]: (e.currentTarget as HTMLSelectElement).value,
-                    };
-                  }}
-                >
-                  {#each inventory.items as item}
-                    <option value={item.profile.uid8}>
-                      {item.profile.displayName} ({item.profile.uid8})
-                    </option>
-                  {/each}
-                </select>
-                <Button
-                  variant="primary"
-                  size="sm"
-                  loading={resolvingDirName === entry.dirName}
-                  disabled={busy}
-                  onclick={() => handleAssignQuarantinedSave(entry.dirName)}
-                >
-                  Assign Owner
-                </Button>
-              </div>
-            </div>
-          {/each}
-        </div>
+        {/each}
       </section>
     {/if}
-
-    <div class="profile-grid">
+    {#if !inventory.manifest_exists}<p>Aura uses a default owner until you save a profile on this card.</p>{/if}
+    <div class="people">
       {#each inventory.items as item (item.profile.uid8)}
-        {@const p = item.profile}
-        <article class="card profile-card">
-          <div class="profile-head">
-            <div class="profile-identity">
-              <span
-                class="avatar-dot"
-                style={`background: ${rgbCss(p.accentColor)};`}
-                aria-hidden="true"
-              >
-                {p.displayName.slice(0, 1).toUpperCase()}
-              </span>
-              <div>
-                <div class="profile-name-row">
-                  <strong>{p.displayName}</strong>
-                  <span class="uid-pill mono">{p.uid8}</span>
-                </div>
-                <div class="profile-badges">
-                  <Badge tone={p.isOwner ? 'accent' : 'neutral'}>
-                    {p.isOwner ? 'Owner (Protected)' : 'Secondary'}
-                  </Badge>
-                  {#if p.uid8 === inventory.manifest.activeUid}
-                    <Badge tone="info">Active</Badge>
-                  {/if}
-                  {#if p.pinCombo}
-                    <Badge tone="warn">PIN enabled</Badge>
-                  {:else}
-                    <Badge tone="neutral">No PIN</Badge>
-                  {/if}
-                </div>
-              </div>
-            </div>
-
-            <div class="profile-actions">
-              <Button variant="secondary" size="xs" disabled={busy} onclick={() => openEditModal(p)}>
-                Edit
-              </Button>
-              <Button
-                variant="danger"
-                size="xs"
-                disabled={p.isOwner || busy}
-                onclick={() => (confirmDeleteUid = p.uid8)}
-              >
-                <Icon name="trash" size={12} />
-                Delete
-              </Button>
-            </div>
-          </div>
-
-          <div class="profile-stats">
-            <div class="stat-box">
-              <span class="stat-label">Games played</span>
-              <strong class="stat-val tnum">{item.playtime_entries}</strong>
-            </div>
-            <div class="stat-box">
-              <span class="stat-label">DS Saves (.sav)</span>
-              <strong class="stat-val tnum">{item.nds_save_count}</strong>
-            </div>
-            <div class="stat-box">
-              <span class="stat-label">3DS Snapshots</span>
-              <strong class="stat-val tnum">{item.ctr_3ds_save_count}</strong>
-              <span class="stat-sub tnum">{item.ctr_save_count} file{item.ctr_save_count === 1 ? '' : 's'}</span>
-            </div>
-          </div>
-
-          {#if item.ctr_3ds_title_ids.length > 0}
-            <div class="title-chip-row">
-              {#each item.ctr_3ds_title_ids as tid}
-                <span class="uid-pill mono">{tid}</span>
-              {/each}
-            </div>
-          {/if}
-
-          <div class="profile-meta-row muted">
-            <span>Theme: <span class="mono">{p.themeId}</span></span>
-            <span>FX: <span class="mono">{p.backdropFxId}</span></span>
-            <span>Save Dir: <span class="mono">{p.isOwner ? 'Beside ROMs' : `/_aura/p/${p.uid8}/nds`}</span></span>
-          </div>
-        </article>
+        {@const player = item.profile}
+        <button class="person" aria-pressed={selected === item} onclick={() => selectedUid = player.uid8}>
+          {#key pictureRevision}
+            <PlayerFace id={player.avatarId} set={readSet(scope,player.uid8)} photo={readPhoto(scope,player.uid8)} size={58}/>
+          {/key}
+          <span><strong>{player.displayName}</strong>
+            <small>{player.isOwner ? 'Owner' : 'Player'}{inventory.manifest.activeUid === player.uid8 && inventory.manifest_exists ? ' · Active' : ''}</small>
+          </span>
+        </button>
       {/each}
     </div>
-
-    <section class="card ownership-card">
-      <div class="section-head">
-        <div>
-          <h3>Active 3DS saves</h3>
-          <p class="muted" style="margin: 2px 0 0; font-size: 12.5px;">
-            See which player owns each active HOME Menu save and how many backup copies they have.
-          </p>
-        </div>
-        <Badge tone="neutral">{inventory.active3dsOwners.length} title{inventory.active3dsOwners.length === 1 ? '' : 's'}</Badge>
-      </div>
-
-      {#if inventory.active3dsOwners.length === 0}
-        <p class="muted" style="margin: 10px 0 0; font-size: 12.5px;">
-          No active 3DS save ownership records yet. Records appear after launching or swapping 3DS titles on-console or resolving a quarantined snapshot.
-        </p>
-      {:else}
-        <div class="ownership-table-wrap">
-          <table class="ownership-table">
-            <thead>
-              <tr>
-                <th>Title ID</th>
-                <th>Live Owner</th>
-                <th>Profile 3DS Snapshots</th>
-                <th>SHA-256 Fingerprint</th>
-              </tr>
-            </thead>
-            <tbody>
-              {#each inventory.active3dsOwners as rec (rec.titleIdHex)}
-                {@const ownerItem = inventory.items.find((i) => i.profile.uid8 === rec.ownerUid)}
-                <tr>
-                  <td class="mono">{rec.titleIdHex}</td>
-                  <td>
-                    {#if ownerItem}
-                      <span>{ownerItem.profile.displayName}</span>
-                      <span class="uid-pill mono">{rec.ownerUid}</span>
-                    {:else}
-                      <span class="mono">{rec.ownerUid}</span>
-                    {/if}
-                  </td>
-                  <td class="tnum">
-                    {#if ownerItem}
-                      {ownerItem.ctr_3ds_save_count} title{ownerItem.ctr_3ds_save_count === 1 ? '' : 's'} ({ownerItem.ctr_save_count} files)
-                    {:else}
-                      —
-                    {/if}
-                  </td>
-                  <td class="mono muted" title={rec.sha256Hex}>{shortHash(rec.sha256Hex)}</td>
-                </tr>
-              {/each}
-            </tbody>
-          </table>
-        </div>
-      {/if}
-    </section>
-
-    <section class="card transfer-card">
-      <div class="transfer-head">
-        <div>
-          <h3>Transfer a DS save</h3>
-          <p class="muted" style="margin: 2px 0 0; font-size: 12.5px;">
-            Resolves Owner (<span class="mono">&lt;rom&gt;.sav</span>) and Secondary (<span class="mono">/_aura/p/&lt;uid8&gt;/nds/&lt;CODE&gt;_&lt;fnv32&gt;.sav</span>) paths deterministically, verifies SHA-256 on disk, and atomically archives any differing existing destination to <span class="mono">.prev_&lt;ts&gt;.sav</span> before replacing.
-          </p>
-        </div>
-      </div>
-
-      <div class="transfer-grid">
-        <div class="field">
-          <label for="tx-rom">ROM Relative Path</label>
-          <input
-            id="tx-rom"
-            type="text"
-            bind:value={txRomRelPath}
-            placeholder="roms/nds/Mario Kart DS.nds"
-          />
-        </div>
-        <div class="field">
-          <label for="tx-code">Game Code (4 chars)</label>
-          <input
-            id="tx-code"
-            type="text"
-            maxlength="8"
-            bind:value={txGameCode}
-            placeholder="AMCE or NTR-AMCE"
-          />
-        </div>
-        <div class="field">
-          <label for="tx-from">From Profile</label>
-          <select id="tx-from" bind:value={txFromUid8}>
-            {#each inventory.items as item}
-              <option value={item.profile.uid8}>
-                {item.profile.displayName} ({item.profile.uid8})
-              </option>
-            {/each}
-          </select>
-        </div>
-        <div class="field">
-          <label for="tx-to">To Profile</label>
-          <select id="tx-to" bind:value={txToUid8}>
-            {#each inventory.items as item}
-              <option value={item.profile.uid8}>
-                {item.profile.displayName} ({item.profile.uid8})
-              </option>
-            {/each}
-          </select>
-        </div>
-      </div>
-
-      <div class="transfer-footer">
-        <label class="checkbox-row">
-          <input type="checkbox" bind:checked={txMoveFile} />
-          <span>Move file (remove source <span class="mono">.sav</span> only after SHA-256 verification succeeds; existing differing destination is archived to <span class="mono">.prev_&lt;ts&gt;.sav</span>)</span>
-        </label>
-        <Button
-          variant="primary"
-          size="sm"
-          loading={busy}
-          disabled={inventory.items.length < 2 || busy}
-          onclick={handleTransferSave}
-        >
-          <Icon name="swap" size={14} />
-          {txMoveFile ? 'Move DS Save' : 'Copy DS Save'}
-        </Button>
-      </div>
-
-      {#if transferReport}
-        <div class="notice info" style="margin-top: 10px;">
-          <div>
-            <strong>{transferReport.moved ? 'Moved' : 'Copied'}</strong>
-            <span class="mono">/{transferReport.source_rel_path}</span> →
-            <span class="mono">/{transferReport.dest_rel_path}</span>
+    {#if selected}
+      <section>
+        <div class="row">
+          <div class="grow"><h3>{selected.profile.displayName}’s saves</h3>
+            {#if selected.playtime_entries}<p>{selected.playtime_entries} {selected.playtime_entries === 1 ? 'game' : 'games'} with play history</p>{/if}
           </div>
-          {#if transferReport.previous_dest_archived}
-            <div class="mono" style="font-size: 12px; margin-top: 4px;">
-              Archived previous destination: /{transferReport.previous_dest_archived}
-            </div>
-          {/if}
-          <div class="muted mono" style="font-size: 11.5px; margin-top: 4px;">
-            {formatBytes(transferReport.bytes_transferred)} · SHA-256: {transferReport.sha256_hex}
-          </div>
+          <Button disabled={blocked} onclick={() => openEditor(selected?.profile)}>Edit profile</Button>
         </div>
-      {/if}
-    </section>
+        {#if loadingCard}<p role="status">Matching saves to games…</p>{/if}
+        {#if error}<div class="notice warn">{error}<Button onclick={onChanged}>Try again</Button></div>{/if}
+        {#if titles.length}<h4>Nintendo 3DS</h4>{/if}
+        {#each titles as title}
+          {@const item = items.find(i => i.id === title.id)}
+          <div class="row save">
+            <span class="cover">{#if item}<DisplayCover {item}/>{:else}<Icon name="save"/>{/if}</span>
+            <div class="grow"><strong>{item?.name ?? '3DS save'}</strong><small>{item?.caption || title.id}</small></div>
+            <span class="status">{title.active ? title.copy ? 'Live + saved copy' : 'Live on console' : 'Saved copy'}</span>
+          </div>
+        {/each}
+        {#if titles.length}<p>Manage live saves and restore saved copies in Aura on the 3DS.</p>{/if}
+        {#if ds.length || selected.nds_save_count}<h4>Nintendo DS</h4>{/if}
+        {#each ds as file}
+          <div class="row save">
+            <span class="cover">{#if file.game}<DisplayCover item={file.game}/>{:else}<Icon name="save"/>{/if}</span>
+            <div class="grow"><strong>{file.game?.name ?? file.path.split('/').pop()}</strong><small>{file.path}</small></div>
+            {#if file.game && profileCount > 1}
+              <Button disabled={blocked || loadingCard} onclick={() => startTransfer(file.game)}>Transfer…</Button>
+            {/if}
+          </div>
+        {/each}
+        {#if selected.nds_save_count > ds.length && !loadingCard}<p>{selected.nds_save_count} DS files recorded in the profile. Some couldn’t be matched.</p>{/if}
+        {#if selected.ctr_save_count}<p>{selected.ctr_save_count} additional CTR save files in this profile.</p>{/if}
+        {#if !titles.length && !ds.length && !selected.nds_save_count && !selected.ctr_save_count && !loadingCard && !error}
+          <div class="empty"><Icon name="save"/>No saves linked to this player yet.</div>
+        {/if}
+        {#if profileCount > 1 && (ds.length || selected.nds_save_count || items.some(i => i.platform === 'NDS'))}
+          <Button variant="ghost" size="sm" disabled={blocked || loadingCard} onclick={() => startTransfer()}>Transfer a DS save by path…</Button>
+        {/if}
+      </section>
+    {/if}
+    {#each unmatched as owner}<p>No matching player for 3DS save {owner.titleIdHex}. Check ownership in Aura on your console.</p>{/each}
   {/if}
-</section>
+  <details class="archive">
+    <summary>Card backups &amp; other save files</summary>
+    {@render archive(saves.paired)}
+  </details>
+</div>
 
-<Modal open={createOpen} title="Create Secondary Profile" onclose={() => (createOpen = false)}>
-  <div class="modal-form">
-    <div class="field">
-      <label for="new-name">Display Name (max 24 chars)</label>
-      <input id="new-name" type="text" maxlength="24" bind:value={newName} placeholder="e.g. Alice" />
-    </div>
-
-    <div class="field">
-      <span class="field-label">Avatar Accent Color</span>
-      <div class="swatch-row">
-        {#each AVATAR_SWATCHES as sw}
-          <button
-            type="button"
-            class={`swatch-btn ${newAvatarId === sw.id ? 'active' : ''}`}
-            style={`background: ${rgbCss(sw.rgb)};`}
-            aria-label={sw.label}
-            title={sw.label}
-            onclick={() => (newAvatarId = sw.id)}
-          ></button>
-        {/each}
+<Modal open={!!draft} locked={busy || decoding} title={draft?.uid8 ? 'Edit profile' : 'New player'} onclose={() => draft = null}>
+  {#if draft}
+    <div class="editor">
+      <div class="row identity">
+        <PlayerFace id={draft.avatarId} set={pickedSet} {photo} size={86}/>
+        <label class="grow">Player name<input maxlength="24" placeholder="Enter a name" bind:value={draft.displayName}/></label>
+        <input hidden type="file" accept="image/png,image/jpeg,image/webp" bind:this={photoInput} onchange={event => upload(event.currentTarget)}/>
+        <Button disabled={decoding || busy} onclick={() => photoInput?.click()}>{photo ? 'Change photo…' : 'Upload photo…'}</Button>
       </div>
-    </div>
-
-    <div class="field">
-      <label for="new-pin">Kid-Lock PIN (optional, 4 chars from UDLRABXY)</label>
-      <div class="pin-row">
-        <input
-          id="new-pin"
-          type="text"
-          maxlength="4"
-          bind:value={newPinCombo}
-          placeholder="Leave blank or e.g. UDLR"
-        />
-        <Button variant="ghost" size="xs" onclick={() => (newPinCombo = '')}>Clear</Button>
-      </div>
-      <div class="pin-pad">
-        {#each PIN_BUTTONS as btn}
-          <Button
-            variant="secondary"
-            size="xs"
-            disabled={newPinCombo.length >= 4}
-            onclick={() => (newPinCombo = appendPinButton(newPinCombo, btn))}
-          >
-            {btn}
-          </Button>
-        {/each}
-      </div>
-    </div>
-
-    <div class="two-col">
-      <div class="field">
-        <label for="new-theme">Theme</label>
-        <select id="new-theme" bind:value={newThemeId}>
-          {#each THEMES as th}
-            <option value={th.id}>{th.label}</option>
-          {/each}
-        </select>
-      </div>
-      <div class="field">
-        <label for="new-fx">Backdrop FX</label>
-        <select id="new-fx" bind:value={newBackdropFxId}>
-          {#each BACKDROP_FX as fx}
-            <option value={fx.id}>{fx.label}</option>
-          {/each}
-        </select>
-      </div>
-    </div>
-
-    <div class="modal-actions">
-      <Button variant="secondary" size="sm" onclick={() => (createOpen = false)}>Cancel</Button>
-      <Button variant="primary" size="sm" loading={busy} onclick={handleCreateProfile}>
-        Create Profile
-      </Button>
-    </div>
-  </div>
-</Modal>
-
-<Modal
-  open={editingProfile !== null}
-  title={editingProfile ? `Edit Profile: ${editingProfile.displayName}` : 'Edit Profile'}
-  onclose={() => (editingProfile = null)}
->
-  {#if editingProfile}
-    <div class="modal-form">
-      <div class="field">
-        <label for="edit-name">Display Name (max 24 chars)</label>
-        <input id="edit-name" type="text" maxlength="24" bind:value={editingProfile.displayName} />
-      </div>
-
-      <div class="field">
-        <span class="field-label">Avatar Accent Color</span>
-        <div class="swatch-row">
-          {#each AVATAR_SWATCHES as sw}
-            <button
-              type="button"
-              class={`swatch-btn ${editingProfile.avatarId === sw.id ? 'active' : ''}`}
-              style={`background: ${rgbCss(sw.rgb)};`}
-              aria-label={sw.label}
-              title={sw.label}
-              onclick={() => {
-                if (editingProfile) {
-                  editingProfile.avatarId = sw.id;
-                  editingProfile.accentColor = { ...sw.rgb };
-                }
-              }}
-            ></button>
-          {/each}
-        </div>
-      </div>
-
-      <div class="field">
-        <label for="edit-pin">Kid-Lock PIN (empty or 4 chars in UDLRABXY)</label>
-        <div class="pin-row">
-          <input
-            id="edit-pin"
-            type="text"
-            maxlength="4"
-            bind:value={editingProfile.pinCombo}
-            placeholder="Leave blank to disable"
-          />
-          <Button
-            variant="ghost"
-            size="xs"
-            onclick={() => {
-              if (editingProfile) editingProfile.pinCombo = '';
-            }}
-          >
-            Clear
-          </Button>
-        </div>
-        <div class="pin-pad">
-          {#each PIN_BUTTONS as btn}
-            <Button
-              variant="secondary"
-              size="xs"
-              disabled={editingProfile.pinCombo.length >= 4}
-              onclick={() => {
-                if (editingProfile) {
-                  editingProfile.pinCombo = appendPinButton(editingProfile.pinCombo, btn);
-                }
-              }}
-            >
-              {btn}
-            </Button>
-          {/each}
-        </div>
-      </div>
-
-      <div class="two-col">
-        <div class="field">
-          <label for="edit-theme">Theme</label>
-          <select id="edit-theme" bind:value={editingProfile.themeId}>
-            {#each THEMES as th}
-              <option value={th.id}>{th.label}</option>
-            {/each}
+      <section class="chooser">
+        <div class="row">
+          <div class="grow"><strong>Profile picture</strong><small>Set {browsingSet + 1} of {portraitSets.length}</small></div>
+          <button class="arrow" aria-label="Previous picture set" onclick={() => browsingSet = (browsingSet + portraitSets.length - 1) % portraitSets.length}>‹</button>
+          <select aria-label="Picture set" bind:value={browsingSet}>
+            {#each portraitSets as collection, index}<option value={index}>{collection.name}</option>{/each}
           </select>
+          <button class="arrow" aria-label="Next picture set" onclick={() => browsingSet = (browsingSet + 1) % portraitSets.length}>›</button>
         </div>
-        <div class="field">
-          <label for="edit-fx">Backdrop FX</label>
-          <select id="edit-fx" bind:value={editingProfile.backdropFxId}>
-            {#each BACKDROP_FX as fx}
-              <option value={fx.id}>{fx.label}</option>
-            {/each}
-          </select>
+        <div class="grid" role="group" aria-label={sheet.name}>
+          {#each sheet.labels as label, id}
+            <button class="choice" title={label} aria-label={label} aria-pressed={!photo && pickedSet === sheet.id && id === draft.avatarId}
+              disabled={busy || decoding} onclick={() => { if (draft) draft.avatarId = id; pickedSet = sheet.id; photo = ''; errorMsg = null; }}>
+              <PlayerFace {id} set={sheet.id} size={68}/>
+            </button>
+          {/each}
         </div>
-      </div>
-
-      <div class="modal-actions">
-        <Button variant="secondary" size="sm" onclick={() => (editingProfile = null)}>Cancel</Button>
-        <Button variant="primary" size="sm" loading={busy} onclick={handleSaveEdit}>
-          Save Changes
+        <p>Pictures and photos stay on this Mac. Aura uses the matching avatar slot and colour on the card.</p>
+      </section>
+      <details>
+        <summary>Console theme &amp; button PIN</summary>
+        <div class="row">
+          <label class="grow">Theme<select bind:value={draft.themeId}>
+            {#each THEMES as theme}<option value={theme.id}>{theme.label}</option>{/each}
+          </select></label>
+          <label class="grow">Backdrop<select bind:value={draft.backdropFxId}>
+            {#each BACKDROP_FX as fx}<option value={fx.id}>{fx.label}</option>{/each}
+          </select></label>
+        </div>
+        <div class="row pin">
+          <label>Button PIN<input type="password" autocomplete="off" placeholder="Optional" maxlength="4" bind:value={draft.pinCombo}/></label>
+          {#each PIN_BUTTONS as key}
+            <Button size="xs" disabled={draft.pinCombo.length >= 4} onclick={() => { if (draft) draft.pinCombo = appendPinButton(draft.pinCombo,key); }}>{key}</Button>
+          {/each}
+          <Button variant="ghost" onclick={() => { if (draft) draft.pinCombo = ''; }}>Clear</Button>
+        </div>
+        <p>Use four buttons or leave blank. U, D, L and R are directions.</p>
+      </details>
+      {#if errorMsg}<div class="notice danger" role="alert">{errorMsg}</div>{/if}
+      <footer class="row">
+        {#if draft.uid8 && !draft.isOwner}
+          <Button variant="danger" disabled={busy || decoding} onclick={() => { confirmDeleteUid = draft!.uid8; draft = null; errorMsg = null; }}>Delete player…</Button>
+        {/if}
+        <span class="grow"></span>
+        <Button disabled={busy || decoding} onclick={() => draft = null}>Cancel</Button>
+        <Button variant="primary" disabled={blocked || decoding || !draft.displayName.trim()} loading={busy} onclick={savePlayer}>
+          {draft.uid8 ? 'Save changes' : 'Create player'}
         </Button>
-      </div>
+      </footer>
     </div>
   {/if}
 </Modal>
 
-<Modal
-  open={confirmDeleteUid !== null}
-  title="Delete Secondary Profile?"
-  onclose={() => (confirmDeleteUid = null)}
->
+<Modal open={transferOpen} locked={busy} title="Transfer DS save" onclose={() => transferOpen = false}>
+  {#if transferOpen && inventory}
+    <div class="editor">
+      <div class="row">
+        <label class="grow">From<input disabled value={selected?.profile.displayName}/></label>
+        <label class="grow">To<select bind:value={txToUid8}>
+          {#each inventory.items.filter(i => i.profile.uid8 !== txFromUid8) as i}<option value={i.profile.uid8}>{i.profile.displayName}</option>{/each}
+        </select></label>
+      </div>
+      <label>DS game path on this card<input placeholder="Games/MyGame.nds" bind:value={txRomRelPath}/></label>
+      <label>Game code<input placeholder="AMCE" maxlength="8" bind:value={txGameCode}/></label>
+      <label class="check"><input type="checkbox" bind:checked={txMoveFile}/> Move the save and remove the source after verification</label>
+      <p>{txMoveFile ? 'The original will be removed.' : 'The original will stay with this player.'} Any existing destination save will be archived before replacement.</p>
+      {#if errorMsg}<div class="notice danger" role="alert">{errorMsg}</div>{/if}
+      <footer class="row"><span class="grow"></span><Button disabled={busy} onclick={() => transferOpen = false}>Cancel</Button>
+        <Button variant={txMoveFile ? 'danger' : 'primary'} disabled={blocked || !txRomRelPath || !txGameCode || !txToUid8} onclick={handleTransferSave}>{txMoveFile ? 'Move save' : 'Copy save'}</Button>
+      </footer>
+    </div>
+  {/if}
+</Modal>
+
+<Modal open={!!confirmDeleteUid} locked={busy} title="Delete player?" onclose={() => confirmDeleteUid = null}>
   {#if deleteTargetItem}
-    <p style="margin-top: 0;">
-      Delete <strong>{deleteTargetItem.profile.displayName}</strong>
-      (<span class="mono">{deleteTargetItem.profile.uid8}</span>) from
-      <span class="mono">profiles.json</span>?
-    </p>
-    <p class="muted" style="font-size: 13px;">
-      Its folder <span class="mono">/_aura/p/{deleteTargetItem.profile.uid8}</span> will be moved to
-      <span class="mono">/_aura/profiles/.quarantine/</span> so saves are not lost immediately.
-    </p>
-    <div class="modal-actions">
-      <Button variant="secondary" size="sm" onclick={() => (confirmDeleteUid = null)}>Cancel</Button>
-      <Button variant="danger" size="sm" loading={busy} onclick={handleConfirmDelete}>
-        Delete Profile
-      </Button>
+    <div class="editor">
+      <p>Remove <strong>{deleteTargetItem.profile.displayName}</strong> from this card? Aura moves their profile folder into quarantine. Their local picture will be removed from this Mac.</p>
+      {#if errorMsg}<div class="notice danger" role="alert">{errorMsg}</div>{/if}
+      <footer class="row"><span class="grow"></span><Button disabled={busy} onclick={() => confirmDeleteUid = null}>Cancel</Button>
+        <Button variant="danger" disabled={blocked || deleteTargetItem.profile.isOwner} onclick={handleConfirmDelete}>Delete player</Button>
+      </footer>
     </div>
   {/if}
 </Modal>
-
 <style>
-  .profiles-view {
-    max-width: 980px;
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
-  }
-
-  .eyebrow {
-    font-size: 11px;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
-    color: var(--accent);
-    margin-bottom: 2px;
-  }
-
-  .hero-row {
-    display: flex;
-    justify-content: space-between;
-    align-items: flex-start;
-    gap: 14px;
-    flex-wrap: wrap;
-  }
-
-  .hero-row h2 {
-    margin: 0;
-    font-size: 18px;
-    font-weight: 700;
-  }
-
-  .hero-actions {
-    display: flex;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-
-  .meta-strip {
-    display: flex;
-    gap: 6px;
-    flex-wrap: wrap;
-    margin-top: 12px;
-  }
-
-  .profile-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(380px, 1fr));
-    gap: 12px;
-  }
-
-  .profile-card {
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-  }
-
-  .profile-head {
-    display: flex;
-    justify-content: space-between;
-    align-items: flex-start;
-    gap: 10px;
-  }
-
-  .profile-identity {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    min-width: 0;
-  }
-
-  .avatar-dot {
-    width: 38px;
-    height: 38px;
-    border-radius: 12px;
-    display: grid;
-    place-items: center;
-    font-weight: 800;
-    font-size: 16px;
-    color: #16121b;
-    flex-shrink: 0;
-    border: 1px solid rgba(0, 0, 0, 0.14);
-  }
-
-  .profile-name-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-
-  .uid-pill {
-    font-size: 11.5px;
-    padding: 1px 7px;
-    border-radius: 999px;
-    background: var(--bg-subtle);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-muted);
-  }
-
-  .profile-badges {
-    display: flex;
-    gap: 5px;
-    flex-wrap: wrap;
-    margin-top: 5px;
-  }
-
-  .profile-actions {
-    display: flex;
-    gap: 6px;
-    flex-shrink: 0;
-  }
-
-  .profile-stats {
-    display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: 8px;
-  }
-
-  .stat-box {
-    background: var(--bg-subtle);
-    border: 1px solid var(--border-subtle);
-    border-radius: 9px;
-    padding: 8px 10px;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-
-  .stat-label {
-    font-size: 11px;
-    color: var(--text-muted);
-  }
-
-  .stat-val {
-    font-size: 15px;
-    font-weight: 700;
-  }
-
-  .profile-meta-row {
-    display: flex;
-    gap: 12px;
-    flex-wrap: wrap;
-    font-size: 12px;
-  }
-
-  .transfer-card h3,
-  .quarantine-card h3,
-  .ownership-card h3 {
-    margin: 0;
-    font-size: 15px;
-    font-weight: 700;
-  }
-
-  .section-head {
-    display: flex;
-    justify-content: space-between;
-    align-items: flex-start;
-    gap: 12px;
-    flex-wrap: wrap;
-  }
-
-  .stat-sub {
-    font-size: 10.5px;
-    color: var(--text-muted);
-  }
-
-  .title-chip-row {
-    display: flex;
-    gap: 5px;
-    flex-wrap: wrap;
-  }
-
-  .quarantine-list {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    margin-top: 12px;
-  }
-
-  .quarantine-row {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 12px;
-    flex-wrap: wrap;
-    padding: 10px 12px;
-    border-radius: 10px;
-    background: var(--bg-subtle);
-    border: 1px solid var(--border-subtle);
-  }
-
-  .quarantine-meta {
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
-    min-width: 0;
-  }
-
-  .quarantine-title-line {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-
-  .quarantine-actions {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-
-  .ownership-table-wrap {
-    margin-top: 10px;
-    overflow-x: auto;
-  }
-
-  .ownership-table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: 12.5px;
-  }
-
-  .ownership-table th,
-  .ownership-table td {
-    text-align: left;
-    padding: 8px 10px;
-    border-bottom: 1px solid var(--border-subtle);
-    vertical-align: middle;
-  }
-
-  .ownership-table th {
-    font-size: 11px;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    color: var(--text-muted);
-  }
-
-  .transfer-grid {
-    display: grid;
-    grid-template-columns: 2fr 1fr 1fr 1fr;
-    gap: 10px;
-    margin-top: 12px;
-  }
-
-  @media (max-width: 780px) {
-    .transfer-grid {
-      grid-template-columns: 1fr;
-    }
-  }
-
-  .transfer-footer {
-    margin-top: 12px;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 12px;
-    flex-wrap: wrap;
-  }
-
-  .checkbox-row {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    font-size: 12.5px;
-    color: var(--text-secondary);
-    cursor: pointer;
-  }
-
-  .modal-form {
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
-  }
-
-  .field {
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-  }
-
-  .field label,
-  .field-label {
-    font-size: 12px;
-    font-weight: 600;
-    color: var(--text-secondary);
-  }
-
-  .swatch-row {
-    display: flex;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-
-  .swatch-btn {
-    width: 26px;
-    height: 26px;
-    border-radius: 999px;
-    border: 2px solid transparent;
-    cursor: pointer;
-    padding: 0;
-  }
-
-  .swatch-btn.active {
-    border-color: var(--text-strong);
-    box-shadow: 0 0 0 2px var(--bg-surface) inset;
-  }
-
-  .pin-row {
-    display: flex;
-    gap: 8px;
-    align-items: center;
-  }
-
-  .pin-row input {
-    flex: 1;
-  }
-
-  .pin-pad {
-    display: flex;
-    gap: 6px;
-    flex-wrap: wrap;
-    margin-top: 4px;
-  }
-
-  .two-col {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 10px;
-  }
-
-  .modal-actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: 8px;
-    margin-top: 4px;
-  }
+  .players,.editor {display:grid;gap:20px;min-width:0;font-size:14px;overflow-wrap:anywhere}
+  .players {padding-bottom:30px}
+  .row,.person,.empty,.check {display:flex;align-items:center;gap:12px}
+  header {justify-content:space-between}
+  h2,h3,h4 {margin:0;letter-spacing:-.025em}
+  h2 {font-size:22px}
+  h3 {font-size:19px}
+  h4 {font-size:14px;color:var(--note);margin-top:20px}
+  p,small {display:block;margin:4px 0 0;color:var(--note);font-size:13px;line-height:1.45}
+  .grow {flex:1;min-width:0}
+  .people {display:grid;grid-template-columns:repeat(auto-fill,minmax(min(204px,100%),1fr));gap:12px}
+  .person,.choice,.arrow {font:inherit;color:inherit;cursor:pointer;background:var(--paper);border:1px solid var(--rule)}
+  .person {padding:14px;text-align:left;border-radius:16px;font-size:16px}
+  .person:hover,.choice:hover,.arrow:hover {border-color:var(--accent)}
+  .person[aria-pressed=true],.choice[aria-pressed=true] {border-color:var(--accent);box-shadow:0 0 0 1px var(--accent);background:color-mix(in srgb,var(--accent) 8%,var(--paper))}
+  .person[aria-pressed=true] small,.status {color:var(--accent);font-weight:600}
+  .save {border-bottom:1px solid var(--rule);padding:11px 0}
+  .save small {font:12px ui-monospace,Menlo,monospace}
+  .cover {display:grid;place-items:center;width:44px;height:44px;border-radius:7px;flex-shrink:0;background:var(--rail)}
+  .status {font-size:13px}
+  .empty {padding:24px;color:var(--note);background:var(--rail);border-radius:12px;margin:12px 0}
+  summary {cursor:pointer;font-size:14px;font-weight:600;padding:10px 0}
+  .archive {padding:6px 16px;border:1px solid var(--rule);border-radius:12px}
+  .archive[open] summary {margin-bottom:16px}
+  .editor {gap:14px}
+  .identity {padding:0 6px}
+  label {display:grid;gap:6px;font-size:13px;font-weight:600}
+  input:not([type=checkbox],[hidden]),select {font:inherit;font-weight:500;min-width:0;border-radius:8px;color:inherit;background:var(--paper);border:1px solid var(--rule);padding:8px 10px;height:38px}
+  input[hidden] {display:none}
+  .chooser {background:color-mix(in srgb,var(--rail) 67%,var(--paper));border-radius:16px;padding:14px 18px}
+  .chooser .row {gap:6px}
+  .chooser select {width:180px}
+  .arrow {font:22px/1 system-ui;width:36px;height:36px;border-radius:9px}
+  .grid {display:grid;grid-template-columns:repeat(6,1fr);justify-items:center;gap:10px 2px;margin:14px 0}
+  .choice {border-radius:50%;display:grid;padding:3px}
+  .choice[aria-pressed=true] {box-shadow:0 0 0 2px var(--accent)}
+  .pin {margin:10px 0;align-items:end;flex-wrap:wrap}
+  .pin input {width:110px}
+  footer {border-top:1px solid var(--rule);padding-top:14px}
+  @media(max-width:680px){.grid{grid-template-columns:repeat(4,1fr)}.row{flex-wrap:wrap}.grow{min-width:130px}}
 </style>

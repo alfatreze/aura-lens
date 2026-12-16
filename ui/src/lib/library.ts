@@ -1,16 +1,26 @@
+import catalog from './catalog/3ds.json';
 import type { CardInventory } from './types';
 
-export const groups = {
-  all: 'All titles',
-  installed: 'Installed titles',
-  game: 'Game files',
-  app: 'Homebrew',
-  package: 'Installers',
-  missing: 'Missing artwork',
-};
-
+export const groups = { all: 'All', games: 'Games', homebrew: 'Homebrew' };
 export type Filter = keyof typeof groups;
-type Kind = Exclude<Filter, 'all' | 'missing'>;
+type Kind = 'installed' | 'game' | 'app' | 'package';
+
+const titles: Record<string, string> = catalog;
+export const keyFor = (id: string) => 'aura-lens.title.' + id;
+
+export function displayItems(inventory: CardInventory | null) {
+  const names: Record<string, string> = {};
+  if (typeof window !== 'undefined') {
+    try {
+      for (const low of Object.keys(inventory?.installed_paths ?? {})) {
+        const id = '00040000' + low.toUpperCase();
+        const name = window.localStorage.getItem(keyFor(id));
+        if (name) names[id] = name;
+      }
+    } catch { /* Local names are optional. */ }
+  }
+  return libraryItems(inventory, names);
+}
 
 export function libraryItems(inventory: CardInventory | null, names: Record<string, string> = {}) {
   if (!inventory) return [];
@@ -19,23 +29,31 @@ export function libraryItems(inventory: CardInventory | null, names: Record<stri
     size = 0, save?: string | null, note = '', id = '') {
     const data = media[path];
     const code = data?.code && !['CTR-3DSX', 'NTR-NDS'].includes(data.code) ? data.code : '';
-    const nativeName = data?.name || code || fallback;
+    const nativeName = data?.name?.trim() || code || fallback;
     const unnamed = !!id && (nativeName === id || (nativeName === code && /^[A-Z0-9]+-[A-Z0-9]+-/i.test(code)));
     const alias = unnamed ? names[id] || '' : '';
-    const name = alias || nativeName;
+    // Match the complete serial including the region. A title ID alone
+    // can collide with a completely different homebrew application.
+    const catalogName = /^CTR-[PN]-[A-Z0-9]{4}$/i.test(code) ? titles[code.toUpperCase()] : '';
+    const name = alias || (unnamed ? catalogName || 'Unknown title' : nativeName);
     const label = kind === 'installed' ? 'HOME Menu' : kind === 'app' ? 'Homebrew'
       : kind === 'package' ? 'CIA installer' : platform + ' game';
-    const caption = unnamed && !alias ? (code ? 'Product code' : 'Title ID') : label;
+    const caption = code || (unnamed ? id : label);
+    const recognizedUtility = !!id && ['Aura', 'Universal-Updater', 'Checkpoint', 'Anemone3DS', 'FTPD', 'Homebrew Launcher', 'FBI', 'BigBlueMenu'].includes(nativeName);
+    const homebrew = kind === 'app' || recognizedUtility || (!!id && (/^CTR-HB?-/.test(code) || ['CTR-P-CFBI','HWC-P-COIN'].includes(code)));
+    const systemApp = ['CTR-N-JS7A','CTR-N-JFRP','CTR-N-JESP','CTR-N-KLTP','CTR-N-JYTP','CTR-N-JRVA'].includes(code);
+    const group = homebrew ? 'homebrew' : kind === 'package' ? 'packages'
+      : kind === 'game' || (catalogName && !systemApp) ? 'games' : 'other';
     const publisher = data?.publisher ?? '';
-    return { kind, name, unnamed, alias, platform, format, path, save, code, id, note, publisher, label, caption,
+    return { kind, group, name, unnamed, alias, catalogName, saveKey: data?.save_key, platform, format, path, save, code, id, note, publisher, label, caption,
       size: size || data?.size_bytes || 0, cover: data?.cover, icon: data?.icon,
       image: data?.cover || data?.icon,
-      search: [name, fallback, code, id, publisher, platform, format, label, path, note].join(' ').toLowerCase() };
+      search: [name, catalogName, fallback, code, id, publisher, platform, format, label, path, note].join(' ').toLowerCase() };
   }
   const installed = Object.entries(inventory.installed_paths ?? {}).map(([low, path]) => {
     const id = '00040000' + low.toUpperCase();
     return item('installed', path, id, 'Nintendo 3DS', 'Installed title', 0, null,
-      'Installed on the console SD card. Managed from the 3DS HOME Menu.', id);
+      '', id);
   });
   const games = inventory.games.map(game => {
     const cia = game.format.toLowerCase() === '.cia';
@@ -54,14 +72,13 @@ export function libraryItems(inventory: CardInventory | null, names: Record<stri
     if (format === 'App folder') title.caption = 'Homebrew folder';
     return title;
   });
-  const sortName = (entry: ReturnType<typeof item>) => entry.unnamed && !entry.alias
-    ? entry.name.replace(/^CTR-[NP]-/, '') : entry.name;
+  const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
   return [...installed, ...games, ...apps].sort((a,b) =>
-    Number(!!b.image) - Number(!!a.image) || sortName(a).localeCompare(sortName(b), undefined, { numeric: true }));
+    Number(!!b.image) - Number(!!a.image) || collator.compare(a.name, b.name) || collator.compare(a.caption,b.caption));
 }
 
 export type LibraryItem = ReturnType<typeof libraryItems>[number];
 
 export function inGroup(item: LibraryItem, filter: Filter) {
-  return filter === 'all' || (filter === 'missing' ? !item.image : item.kind === filter);
+  return filter === 'all' || filter === item.group;
 }
