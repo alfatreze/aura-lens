@@ -58,6 +58,7 @@ import type {
   ShellFamily,
   SwitcherConfig,
   SwitcherStatus,
+  SyncBoxArtReport,
   UpstreamCheckResult,
   UserProfile,
   VolumeInfo,
@@ -576,6 +577,23 @@ export async function compileGameArt(
     };
   }
   return invoke<ArtCompileReport>('compile_game_art', { cardPath, request });
+}
+
+export async function syncSdBoxArt(cardPath: string): Promise<SyncBoxArtReport> {
+  if (!isTauriRuntime()) {
+    return {
+      total_titles: 2,
+      synced: 2,
+      skipped_existing: 0,
+      not_found: 0,
+      failed: 0,
+      items: [
+        { code4: 'BZLE', platform: '3ds', title_hint: 'Zelda Ocarina of Time 3D', status: 'synced', detail: 'GameTDB US' },
+        { code4: 'A2DE', platform: 'nds', title_hint: 'New Super Mario Bros.', status: 'synced', detail: 'GameTDB US' },
+      ],
+    };
+  }
+  return invoke<SyncBoxArtReport>('sync_sd_box_art', { cardPath });
 }
 
 export async function listRosalinaScreenshots(cardPath: string): Promise<ScreenshotGalleryReport> {

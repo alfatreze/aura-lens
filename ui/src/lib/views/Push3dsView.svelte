@@ -13,6 +13,7 @@
     pickPushFile,
     pushEffectPackTo3ds,
     pushFileTo3ds,
+    syncSdBoxArt,
     validateEffectPack,
   } from '../api';
   import {
@@ -23,6 +24,7 @@
     type ProgressEvent,
     type PushKind,
     type PushReport,
+    type SyncBoxArtReport,
   } from '../types';
 
   interface Props {
@@ -53,6 +55,10 @@
   let compilingArt = $state(false);
   let artError = $state<string | null>(null);
   let artReport = $state<ArtCompileReport | null>(null);
+
+  let syncingLibraryArt = $state(false);
+  let syncArtError = $state<string | null>(null);
+  let syncArtReport = $state<SyncBoxArtReport | null>(null);
 
   onMount(() => {
     try {
@@ -260,6 +266,20 @@
   let failedArtTargets = $derived(
     (artReport?.targets ?? []).filter((t) => t.status === 'failed').map((t) => t.target_id),
   );
+
+  async function handleSyncLibraryArt() {
+    if (!cardPath || syncingLibraryArt) return;
+    syncingLibraryArt = true;
+    syncArtError = null;
+    syncArtReport = null;
+    try {
+      syncArtReport = await syncSdBoxArt(cardPath);
+    } catch (err) {
+      syncArtError = err instanceof Error ? err.message : String(err);
+    } finally {
+      syncingLibraryArt = false;
+    }
+  }
 </script>
 
 <div class="push-layout view-enter">
@@ -449,6 +469,56 @@
       </div>
     </section>
   {/if}
+
+  <section class="card form-card">
+    <div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex-wrap: wrap;">
+      <div class="hero-copy" style="max-width: 580px;">
+        <div class="eyebrow">Library Artwork · One-Click Sync</div>
+        <h3 style="margin: 4px 0 4px;">Sync Library Covers (GameTDB)</h3>
+        <p class="muted" style="margin: 0; font-size: 13px;">
+          Reads your scanned <span class="mono">_aura/library_index.bin</span> and SD <span class="mono">.nds</span> ROM headers, fetches missing box art from <span class="mono">art.gametdb.com</span>, and writes <span class="mono">.t3x</span> &amp; <span class="mono">.bmp</span> covers automatically.
+        </p>
+      </div>
+      <Button
+        variant="primary"
+        size="sm"
+        loading={syncingLibraryArt}
+        disabled={syncingLibraryArt || !cardPath}
+        onclick={handleSyncLibraryArt}
+      >
+        {syncingLibraryArt ? 'Syncing Covers…' : cardPath ? 'Sync Library Covers' : 'Select SD Card First'}
+      </Button>
+    </div>
+
+    {#if syncArtError}
+      <div class="notice danger">{syncArtError}</div>
+    {/if}
+    {#if syncArtReport}
+      <div
+        class={`notice ${syncArtReport.failed > 0 ? 'warn' : 'success'}`}
+        style="display: flex; flex-direction: column; gap: 6px;"
+      >
+        <div>
+          <strong>Scanned {syncArtReport.total_titles} titles</strong> —
+          {syncArtReport.synced} synced,
+          {syncArtReport.skipped_existing} already present,
+          {syncArtReport.not_found} not found,
+          {syncArtReport.failed} failed.
+        </div>
+        {#if syncArtReport.items.length > 0}
+          <ul style="margin: 0; padding-left: 18px; font-size: 12px; max-height: 180px; overflow-y: auto;">
+            {#each syncArtReport.items.slice(0, 40) as item}
+              <li>
+                <span class="mono">[{item.platform}] {item.code4}</span>
+                {item.title_hint ? ` (${item.title_hint})` : ''}:
+                <strong>{item.status}</strong>{item.detail ? ` — ${item.detail}` : ''}
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      </div>
+    {/if}
+  </section>
 
   <section class="card form-card">
     <div class="hero-copy" style="max-width: none;">

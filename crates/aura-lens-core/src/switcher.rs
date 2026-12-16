@@ -136,7 +136,7 @@ fn default_schema_version() -> u32 {
 }
 
 fn default_menu_hotkey() -> BootHotkey {
-    BootHotkey::Select
+    BootHotkey::X
 }
 
 fn default_countdown_sec() -> u8 {
@@ -168,7 +168,7 @@ impl Default for SwitcherConfig {
         Self {
             schema_version: 1,
             default_id: None,
-            menu_hotkey: BootHotkey::Select,
+            menu_hotkey: BootHotkey::X,
             autoboot_mode: AutobootMode::Instant,
             countdown_sec: 2,
             remember_last: false,

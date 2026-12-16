@@ -610,6 +610,25 @@ export interface ArtCompileReport {
   targets?: ArtTargetResult[];
 }
 
+export type SyncBoxArtStatus = 'synced' | 'skipped_existing' | 'not_found' | 'failed';
+
+export interface SyncBoxArtItem {
+  code4: string;
+  platform: string;
+  title_hint: string;
+  status: SyncBoxArtStatus;
+  detail: string | null;
+}
+
+export interface SyncBoxArtReport {
+  total_titles: number;
+  synced: number;
+  skipped_existing: number;
+  not_found: number;
+  failed: number;
+  items: SyncBoxArtItem[];
+}
+
 export interface RosalinaScreenshotPair {
   stem: string;
   top_rel_path: string | null;

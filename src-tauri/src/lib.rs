@@ -11,7 +11,10 @@ use aura_lens_core::{
     inspect_profiles as core_inspect_profiles, list_save_backups as core_list_save_backups,
     preview_save_restore as core_preview_save_restore, validate_editable_config_path,
 };
-use aura_lens_ops::artwork::{ArtCompileReport, ArtCompileRequest, compile_dual_target_art};
+use aura_lens_ops::artwork::{
+    ArtCompileReport, ArtCompileRequest, SyncBoxArtReport, compile_dual_target_art,
+    sync_sd_box_art as ops_sync_sd_box_art,
+};
 use aura_lens_ops::executor::{
     BackupMode, BackupReport, ConfigSaveReport, ExecuteConfirmation, ExecutionReport,
     ProgressEvent, backup_card, execute_plan, resume_backup_card,
@@ -857,6 +860,18 @@ async fn compile_game_art(
 }
 
 #[tauri::command]
+async fn sync_sd_box_art(
+    jobs: tauri::State<'_, ActiveVolumeJobs>,
+    card_path: String,
+) -> Result<SyncBoxArtReport, String> {
+    let card_for_work = card_path.clone();
+    run_tracked_async_job(&jobs, &card_path, "sync_sd_box_art", Some(300), async move {
+        ops_sync_sd_box_art(Path::new(&card_for_work)).await
+    })
+    .await
+}
+
+#[tauri::command]
 async fn list_rosalina_screenshots(card_path: String) -> Result<ScreenshotGalleryReport, String> {
     let task = tauri::async_runtime::spawn_blocking(move || {
         ops_list_rosalina_screenshots(Path::new(&card_path))
@@ -1068,6 +1083,7 @@ pub fn run() {
             preview_save_restore,
             export_save_snapshot,
             compile_game_art,
+            sync_sd_box_art,
             list_rosalina_screenshots,
             pull_screenshots_to_mac,
             export_library_play_card,

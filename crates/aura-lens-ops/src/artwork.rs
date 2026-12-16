@@ -1,9 +1,10 @@
 use crate::atomic_fs::write_validated_atomic;
+use crate::executor::VolumeWriteGuard;
 use aura_lens_core::sha256_hex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::Path;
 use std::process::Command;
 
@@ -797,6 +798,463 @@ pub fn compile_dual_target_art_local(
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncBoxArtStatus {
+    Synced,
+    SkippedExisting,
+    NotFound,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncBoxArtItem {
+    pub code4: String,
+    pub platform: String,
+    pub title_hint: String,
+    pub status: SyncBoxArtStatus,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncBoxArtReport {
+    pub total_titles: usize,
+    pub synced: usize,
+    pub skipped_existing: usize,
+    pub not_found: usize,
+    pub failed: usize,
+    pub items: Vec<SyncBoxArtItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredCoverTarget {
+    pub code4: String,
+    pub is_3ds: bool,
+    pub title_hint: String,
+}
+
+const MAX_GAMETDB_PNG_BYTES: usize = 2 * 1024 * 1024;
+const MAX_AIDX_BYTES: u64 = 16 * 1024 * 1024;
+
+pub fn extract_short_code4(raw: &str) -> Option<String> {
+    let clean: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if matches!(
+        clean.as_str(),
+        "" | "CTR-3DSX" | "CTR-CART" | "NTR-NDS" | "NTR-SLOT1"
+    ) {
+        return None;
+    }
+    if clean.len() == 4 && clean.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Some(clean);
+    }
+    if let Some((_, tail)) = clean.rsplit_once('-')
+        && tail.len() == 4
+        && tail.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return Some(tail.to_string());
+    }
+    None
+}
+
+fn read_nds_gamecode4(rom_path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(rom_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() < 0x10 {
+        return None;
+    }
+    let mut f = File::open(rom_path).ok()?;
+    let mut hdr = [0u8; 0x10];
+    f.read_exact(&mut hdr).ok()?;
+    let raw = std::str::from_utf8(&hdr[0x0C..0x10]).ok()?;
+    extract_short_code4(raw)
+}
+
+fn read_u8(buf: &[u8], off: &mut usize) -> Option<u8> {
+    let b = *buf.get(*off)?;
+    *off += 1;
+    Some(b)
+}
+
+fn read_u32_le(buf: &[u8], off: &mut usize) -> Option<u32> {
+    let end = off.checked_add(4)?;
+    let slice: [u8; 4] = buf.get(*off..end)?.try_into().ok()?;
+    *off = end;
+    Some(u32::from_le_bytes(slice))
+}
+
+fn skip_u64_le(buf: &[u8], off: &mut usize) -> Option<()> {
+    let end = off.checked_add(8)?;
+    if end > buf.len() {
+        return None;
+    }
+    *off = end;
+    Some(())
+}
+
+fn read_len_prefixed_str(buf: &[u8], off: &mut usize) -> Option<String> {
+    let n = read_u32_le(buf, off)? as usize;
+    if n > 512 {
+        return None;
+    }
+    let end = off.checked_add(n)?;
+    let slice = buf.get(*off..end)?;
+    *off = end;
+    Some(String::from_utf8_lossy(slice).into_owned())
+}
+
+fn skip_blob(buf: &[u8], off: &mut usize, max_len: usize) -> Option<()> {
+    let n = read_u32_le(buf, off)? as usize;
+    if n > max_len {
+        return None;
+    }
+    let end = off.checked_add(n)?;
+    if end > buf.len() {
+        return None;
+    }
+    *off = end;
+    Some(())
+}
+
+fn parse_aidx_v3_targets(
+    card_path: &Path,
+    bytes: &[u8],
+    out: &mut BTreeMap<(bool, String), DiscoveredCoverTarget>,
+) {
+    if bytes.len() < 16 || &bytes[0..4] != b"AIDX" {
+        return;
+    }
+    let mut off = 4usize;
+    let Some(version) = read_u32_le(bytes, &mut off) else {
+        return;
+    };
+    if version != 3 {
+        return;
+    }
+    let Some(_sig) = read_u32_le(bytes, &mut off) else {
+        return;
+    };
+    let Some(count) = read_u32_le(bytes, &mut off) else {
+        return;
+    };
+    if count > 4096 {
+        return;
+    }
+
+    for _ in 0..count {
+        if skip_u64_le(bytes, &mut off).is_none()
+            || read_u8(bytes, &mut off).is_none()
+            || read_u8(bytes, &mut off).is_none()
+        {
+            break;
+        }
+        let plat = bytes[off - 1];
+        if read_u8(bytes, &mut off).is_none()
+            || read_u8(bytes, &mut off).is_none()
+            || skip_u64_le(bytes, &mut off).is_none()
+            || read_u8(bytes, &mut off).is_none()
+            || read_u8(bytes, &mut off).is_none()
+            || read_u8(bytes, &mut off).is_none()
+        {
+            break;
+        }
+        let Some(name) = read_len_prefixed_str(bytes, &mut off) else {
+            break;
+        };
+        if read_len_prefixed_str(bytes, &mut off).is_none() {
+            break;
+        }
+        let Some(nds_path) = read_len_prefixed_str(bytes, &mut off) else {
+            break;
+        };
+        let Some(product_code) = read_len_prefixed_str(bytes, &mut off) else {
+            break;
+        };
+        if read_len_prefixed_str(bytes, &mut off).is_none()
+            || skip_blob(bytes, &mut off, 16384).is_none()
+            || skip_blob(bytes, &mut off, 0x23C0).is_none()
+        {
+            break;
+        }
+
+        // platform: 0=Ctr3ds, 1=NdsSd, 2=VirtualConsole
+        if plat == 0 || plat == 2 {
+            if let Some(code4) = extract_short_code4(&product_code) {
+                out.entry((true, code4.clone()))
+                    .or_insert(DiscoveredCoverTarget {
+                        code4,
+                        is_3ds: true,
+                        title_hint: if name.trim().is_empty() {
+                            product_code
+                        } else {
+                            name
+                        },
+                    });
+            }
+        } else if plat == 1 {
+            let mut code4 = extract_short_code4(&product_code);
+            if code4.is_none() && !nds_path.is_empty() {
+                let rel = nds_path.trim_start_matches('/');
+                code4 = read_nds_gamecode4(&card_path.join(rel));
+            }
+            if let Some(c4) = code4 {
+                out.entry((false, c4.clone()))
+                    .or_insert(DiscoveredCoverTarget {
+                        code4: c4,
+                        is_3ds: false,
+                        title_hint: if name.trim().is_empty() {
+                            nds_path
+                        } else {
+                            name
+                        },
+                    });
+            }
+        }
+    }
+}
+
+pub fn discover_sd_cover_targets(card_path: &Path) -> Result<Vec<DiscoveredCoverTarget>, String> {
+    if !card_path.is_dir() {
+        return Err(format!("Card path does not exist: {}", card_path.display()));
+    }
+    let mut found: BTreeMap<(bool, String), DiscoveredCoverTarget> = BTreeMap::new();
+
+    let aidx_path = card_path.join("_aura/library_index.bin");
+    if let Ok(meta) = fs::symlink_metadata(&aidx_path)
+        && !meta.file_type().is_symlink()
+        && meta.is_file()
+        && meta.len() <= MAX_AIDX_BYTES
+        && let Ok(bytes) = fs::read(&aidx_path)
+    {
+        parse_aidx_v3_targets(card_path, &bytes, &mut found);
+    }
+
+    for rel_dir in ["roms/nds", "nds", "games/nds"] {
+        let dir = card_path.join(rel_dir);
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for ent in entries.flatten().take(512) {
+            let name = ent.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || !name.to_ascii_lowercase().ends_with(".nds") {
+                continue;
+            }
+            if let Some(code4) = read_nds_gamecode4(&ent.path()) {
+                let display = name
+                    .trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.')
+                    .strip_suffix(".nds")
+                    .or_else(|| name.strip_suffix(".NDS"))
+                    .unwrap_or(&name)
+                    .to_string();
+                found
+                    .entry((false, code4.clone()))
+                    .or_insert(DiscoveredCoverTarget {
+                        code4,
+                        is_3ds: false,
+                        title_hint: display,
+                    });
+            }
+        }
+    }
+
+    Ok(found.into_values().collect())
+}
+
+fn validate_gametdb_url(raw_url: &str) -> Result<reqwest::Url, String> {
+    let url = reqwest::Url::parse(raw_url).map_err(|e| format!("Invalid URL '{raw_url}': {e}"))?;
+    if url.scheme() != "https" {
+        return Err("Only HTTPS URLs are permitted for GameTDB artwork".into());
+    }
+    if !url.username().is_empty() || url.password().is_some() || url.port().is_some() {
+        return Err("Unexpected credentials or port in GameTDB URL".into());
+    }
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    if host != "art.gametdb.com" {
+        return Err(format!("Host '{host}' is not art.gametdb.com"));
+    }
+    Ok(url)
+}
+
+fn build_gametdb_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .user_agent("AuraLens-ArtSync/0.3")
+        .timeout(std::time::Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() > 2 {
+                return attempt.error("Too many redirects");
+            }
+            if let Err(err) = validate_gametdb_url(attempt.url().as_str()) {
+                return attempt.error(err);
+            }
+            attempt.follow()
+        }))
+        .build()
+        .map_err(|e| format!("Failed building GameTDB client: {e}"))
+}
+
+fn has_existing_cover(card_path: &Path, target: &DiscoveredCoverTarget) -> bool {
+    if target.is_3ds {
+        let dir = card_path.join(format!("_aura/covers/3ds/{}", target.code4));
+        dir.join("front.t3x").is_file() || dir.join("front.rgb565").is_file()
+    } else {
+        card_path
+            .join(format!("_aura/covers/nds/{}.bmp", target.code4))
+            .is_file()
+            && card_path
+                .join(format!("_pico/covers/nds/{}.bmp", target.code4))
+                .is_file()
+    }
+}
+
+async fn fetch_gametdb_cover_png(
+    client: &reqwest::Client,
+    is_3ds: bool,
+    code4: &str,
+) -> Result<Option<(RgbaImage, &'static str)>, String> {
+    let sys = if is_3ds { "3ds" } else { "ds" };
+    let regions: [&'static str; 3] = ["US", "EN", "JA"];
+    for reg in regions {
+        let url = format!("https://art.gametdb.com/{sys}/cover/{reg}/{code4}.png");
+        validate_gametdb_url(&url)?;
+        let resp = client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| format!("Network error querying GameTDB for {code4}: {e}"))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            continue;
+        }
+        if !resp.status().is_success() {
+            return Err(format!("GameTDB HTTP {} for {code4} ({reg})", resp.status()));
+        }
+        if let Some(len) = resp.content_length()
+            && len as usize > MAX_GAMETDB_PNG_BYTES
+        {
+            return Err(format!("Oversized GameTDB cover for {code4} ({len} bytes)"));
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("Failed reading GameTDB body for {code4}: {e}"))?;
+        if bytes.len() > MAX_GAMETDB_PNG_BYTES {
+            return Err(format!("Oversized GameTDB cover for {code4}"));
+        }
+        if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            continue;
+        }
+        let img = decode_png_bytes(&bytes)?;
+        return Ok(Some((img, reg)));
+    }
+    Ok(None)
+}
+
+pub async fn sync_sd_box_art(card_path: &Path) -> Result<SyncBoxArtReport, String> {
+    let targets = discover_sd_cover_targets(card_path)?;
+    let total_titles = targets.len();
+    let client = build_gametdb_client()?;
+
+    let mut report = SyncBoxArtReport {
+        total_titles,
+        synced: 0,
+        skipped_existing: 0,
+        not_found: 0,
+        failed: 0,
+        items: Vec::with_capacity(total_titles),
+    };
+
+    for target in targets {
+        let platform_str = if target.is_3ds { "3ds" } else { "ds" }.to_string();
+        if has_existing_cover(card_path, &target) {
+            report.skipped_existing += 1;
+            report.items.push(SyncBoxArtItem {
+                code4: target.code4,
+                platform: platform_str,
+                title_hint: target.title_hint,
+                status: SyncBoxArtStatus::SkippedExisting,
+                detail: Some("Already present on SD".into()),
+            });
+            continue;
+        }
+
+        match fetch_gametdb_cover_png(&client, target.is_3ds, &target.code4).await {
+            Ok(Some((front_img, reg))) => {
+                let filter: Vec<String> = if target.is_3ds {
+                    vec!["ctr_front".into(), "ctr_manifest".into()]
+                } else {
+                    vec!["pico_nds_bmp".into(), "aura_nds_mirror".into()]
+                };
+                let write_res = VolumeWriteGuard::acquire(card_path).and_then(|_guard| {
+                    compile_dual_target_art_images(
+                        card_path,
+                        target.code4.clone(),
+                        front_img,
+                        None,
+                        None,
+                        Some(&filter),
+                    )
+                });
+                match write_res {
+                    Ok(art_rep) if art_rep.overall_status == "ok" => {
+                        report.synced += 1;
+                        report.items.push(SyncBoxArtItem {
+                            code4: target.code4,
+                            platform: platform_str,
+                            title_hint: target.title_hint,
+                            status: SyncBoxArtStatus::Synced,
+                            detail: Some(format!("GameTDB {reg}")),
+                        });
+                    }
+                    Ok(art_rep) => {
+                        report.failed += 1;
+                        report.items.push(SyncBoxArtItem {
+                            code4: target.code4,
+                            platform: platform_str,
+                            title_hint: target.title_hint,
+                            status: SyncBoxArtStatus::Failed,
+                            detail: Some(format!("Partial/failed write ({})", art_rep.overall_status)),
+                        });
+                    }
+                    Err(err) => {
+                        report.failed += 1;
+                        report.items.push(SyncBoxArtItem {
+                            code4: target.code4,
+                            platform: platform_str,
+                            title_hint: target.title_hint,
+                            status: SyncBoxArtStatus::Failed,
+                            detail: Some(err),
+                        });
+                    }
+                }
+            }
+            Ok(None) => {
+                report.not_found += 1;
+                report.items.push(SyncBoxArtItem {
+                    code4: target.code4,
+                    platform: platform_str,
+                    title_hint: target.title_hint,
+                    status: SyncBoxArtStatus::NotFound,
+                    detail: Some("Not found on GameTDB (US/EN/JA)".into()),
+                });
+            }
+            Err(err) => {
+                report.failed += 1;
+                report.items.push(SyncBoxArtItem {
+                    code4: target.code4,
+                    platform: platform_str,
+                    title_hint: target.title_hint,
+                    status: SyncBoxArtStatus::Failed,
+                    detail: Some(err),
+                });
+            }
+        }
+    }
+
+    Ok(report)
+}
+
 pub async fn compile_dual_target_art(
     card_path: &Path,
     req: &ArtCompileRequest,
@@ -1034,5 +1492,68 @@ mod tests {
             fs::read(&mirror_path).unwrap(),
             fs::read(card.join("_pico/covers/nds/AENE.bmp")).unwrap()
         );
+    }
+
+    #[test]
+    fn discovers_aidx_v3_and_nds_header_cover_targets() {
+        let tmp = TempDir::new().unwrap();
+        let card = tmp.path();
+        fs::create_dir_all(card.join("_aura")).unwrap();
+        fs::create_dir_all(card.join("roms/nds")).unwrap();
+
+        // Build synthetic AIDX v3 index with 1 3DS title (CTR-P-BZLE) and 1 placeholder DS entry (NTR-NDS)
+        let mut aidx = Vec::new();
+        aidx.extend_from_slice(b"AIDX");
+        aidx.extend_from_slice(&3u32.to_le_bytes());
+        aidx.extend_from_slice(&0x12345678u32.to_le_bytes());
+        aidx.extend_from_slice(&2u32.to_le_bytes());
+
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+
+        // Entry 0: 3DS (platform = 0)
+        aidx.extend_from_slice(&0x0004000000055D00u64.to_le_bytes());
+        aidx.push(1);
+        aidx.push(0); // Ctr3ds
+        aidx.push(0);
+        aidx.push(0);
+        aidx.extend_from_slice(&1024u64.to_le_bytes());
+        aidx.extend_from_slice(&[100, 150, 200]);
+        push_str(&mut aidx, "Zelda OOT");
+        push_str(&mut aidx, "Nintendo");
+        push_str(&mut aidx, "");
+        push_str(&mut aidx, "CTR-P-BZLE");
+        push_str(&mut aidx, "");
+        aidx.extend_from_slice(&0u32.to_le_bytes());
+        aidx.extend_from_slice(&0u32.to_le_bytes());
+
+        // Entry 1: DS placeholder NTR-NDS pointing to /roms/nds/mario.nds
+        aidx.extend_from_slice(&0u64.to_le_bytes());
+        aidx.push(1);
+        aidx.push(1); // NdsSd
+        aidx.push(0);
+        aidx.push(0);
+        aidx.extend_from_slice(&2048u64.to_le_bytes());
+        aidx.extend_from_slice(&[200, 80, 90]);
+        push_str(&mut aidx, "New Super Mario Bros");
+        push_str(&mut aidx, "Nintendo");
+        push_str(&mut aidx, "/roms/nds/mario.nds");
+        push_str(&mut aidx, "NTR-NDS");
+        push_str(&mut aidx, "");
+        aidx.extend_from_slice(&0u32.to_le_bytes());
+        aidx.extend_from_slice(&0u32.to_le_bytes());
+
+        fs::write(card.join("_aura/library_index.bin"), &aidx).unwrap();
+
+        let mut nds_hdr = vec![0u8; 0x200];
+        nds_hdr[0x0C..0x10].copy_from_slice(b"A2DE");
+        fs::write(card.join("roms/nds/mario.nds"), &nds_hdr).unwrap();
+
+        let targets = discover_sd_cover_targets(card).unwrap();
+        assert_eq!(targets.len(), 2);
+        assert!(targets.iter().any(|t| t.is_3ds && t.code4 == "BZLE" && t.title_hint == "Zelda OOT"));
+        assert!(targets.iter().any(|t| !t.is_3ds && t.code4 == "A2DE"));
     }
 }
