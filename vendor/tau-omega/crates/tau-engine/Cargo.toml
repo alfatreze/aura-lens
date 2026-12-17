@@ -1,0 +1,20 @@
+[package]
+name = "tau-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure portable domain engine for Tau Omega (native + wasm32-wasip1): platform registry, device classification, durability ladder, policy resolution, staging sandbox, and source/plugin contracts."
+
+[dependencies]
+crc32fast = "1.5"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+ts-rs = { version = "10", optional = true }
+
+[features]
+serde = ["serde/derive"]
+ts = ["dep:ts-rs", "serde"]
+
+[lints]
+workspace = true
