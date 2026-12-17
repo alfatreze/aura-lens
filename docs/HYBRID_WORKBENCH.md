@@ -35,11 +35,9 @@ Game details use the catalog serial or a DS header code. Public lookups use game
 
 ## Shortcuts
 
-Open Shortcuts on a card or from Air Sync. The default view combines recognized mounted cards. Use Add 3DS to include one FTPD address on a trusted network. FTPD exposes the console SD, so keep the flashcart in a separate reader. A successful FTPD address is remembered for this session. Reading shortcuts never installs an app, changes a setting or sends a save.
+Open **Shortcuts** on a card or from **Air Sync**. Select an action to see which buttons to hold or tap on the console illustration. Actions are grouped by when the shortcut works, from power-on to playing a DS game. When multiple sources are available, use **Together** or select an individual console or flashcart.
 
-Search by tool, action or button combination. “On card” indicates a setting or startup file, including the Rosalina combination, Luma payloads, nds-bootstrap menu and enabled Lumen assignments. Quick Return requires Aura Lite and a compatible active Pico loader. Other entries are reference controls that can vary by version. The scanner uses known title IDs, cached Universal-DB matches and executable filenames. Installer files and unsupported tools do not generate default controls. Some custom installations may not be identified.
-
-The controls are drawn from the Aura, Aura Lite and Lumen input handlers, the [Luma3DS wiki](https://github.com/LumaTeam/Luma3DS/wiki), [GodMode9](https://github.com/d0k3/GodMode9), [DS-Homebrew](https://wiki.ds-homebrew.com/nds-bootstrap/controls), [3ds-hbmenu](https://github.com/devkitPro/3ds-hbmenu) and individual app guides.
+See [System shortcuts](CARD_SHORTCUTS.md) for supported settings, diagram layouts and Wi-Fi access.
 
 ## Software
 
@@ -104,8 +102,6 @@ The drive list and inspection share target detection and serialization. Initial 
 ## Checks
 
 From `ui`, run `npm run check` and `npm test`. The latter renders Svelte views against in-memory fixtures. From the repository root, run `cargo test --locked -p aura-lens-core` with the sibling `aura-core` checkout available. Run the volume tests with `cargo test --locked -p aura-lens-ops --features tokio/rt-multi-thread --lib volumes::`. Run the preview and cover tests with `cargo test --locked -p aura-lens-ops --features tokio/rt-multi-thread --lib -- library:: artwork::tests::discovers memories::`. Build the UI before compiling the native app.
-
-See [Card shortcuts](CARD_SHORTCUTS.md) for the planned combined device inventory.
 
 ## macOS test app
 

@@ -1,11 +1,11 @@
 //! Read only. Return button assignments and tool names, never a full config or PIN.
-use super::{Device, DeviceTarget, Path, Serialize, parse, read_presence};
-use aura_lens_core::{inspect::known_title_name, profiles, switcher};
-use std::collections::BTreeSet;
+use super::{Device, DeviceTarget, Path, Serialize};
+use aura_lens_core::{profiles, switcher};
 
 #[derive(Default, Serialize)]
 pub struct ShortcutScan {
-    apps: BTreeSet<String>,
+    console: bool,
+    twilight: bool,
     luma: bool,
     rosalina: Option<String>,
     payloads: Vec<String>,
@@ -55,23 +55,7 @@ fn read_config(
         }
     }
 }
-// Encrypted 3DS content can only be named by the optional Aura index or
-// our title catalog. Never count an index entry without installed content.
-fn indexed_utility(name: &str, code: &str) -> Option<String> {
-    match (name, code) {
-        ("BigBlueMenu", _) => Some("BigBlueMenu".into()),
-        (_, "CTR-P-CFBI") => Some("FBI".into()),
-        (_, "CTR-H-ANGEL") => Some("CIAngel".into()),
-        (_, "HWC-P-COIN") => Some("Play Coins (HWC-P-COIN)".into()),
-        _ if code.starts_with("CTR-H-") || code.starts_with("CTR-HB-") => {
-            Some(if name.is_empty() { code } else { name }.to_owned())
-        }
-        _ => None,
-    }
-}
-
 pub fn shortcut_scan(
-    cache: &Path,
     path: &Path,
     target: DeviceTarget,
     wifi: Option<String>,
@@ -85,48 +69,12 @@ pub fn shortcut_scan(
         }
         Device::Local(path.into())
     };
-    let mut out = ShortcutScan::default();
-    let presence = read_presence(&mut dev, console)?;
-    let catalog = std::fs::read(cache.join("community.json"))
-        .ok()
-        .and_then(|b| parse(&b).ok())
-        .unwrap_or_default();
-    let index = if console {
-        dev.get("_aura/library_index.bin", 16 * 1024 * 1024)
-            .ok()
-            .flatten()
-            .unwrap_or_default()
-    } else {
-        Vec::new()
+    let mut out = ShortcutScan {
+        console,
+        ..Default::default()
     };
-    let indexed: std::collections::BTreeMap<_, _> = crate::library::index_rows(&index)
-        .into_iter()
-        .filter(|r| matches!(r.platform, 0 | 2) && r.id >> 32 == 0x40000)
-        .filter_map(|r| indexed_utility(&r.name, &r.code).map(|name| (r.id & 0xffff_ffff, name)))
-        .collect();
-    for code in presence.installed {
-        if let Some(name) = known_title_name(&format!("{code:08x}")) {
-            out.apps.insert(name.to_owned());
-        } else if let Some(name) = indexed.get(&code) {
-            out.apps.insert(name.clone());
-        } else {
-            let mut candidates = catalog
-                .iter()
-                .filter(|a| a.ids.iter().any(|id| id.checked_mul(256) == Some(code)));
-            if let Some(app) = candidates.next()
-                && candidates.next().is_none()
-            {
-                out.apps.insert(app.title.clone());
-            }
-        }
-    }
-    for file in presence.files {
-        if file.to_ascii_lowercase().ends_with(".cia") {
-            continue;
-        }
-        if let Some(name) = Path::new(&file).file_stem().and_then(|n| n.to_str()) {
-            out.apps.insert(name.to_string());
-        }
+    if matches!(dev, Device::Wifi(_)) {
+        dev.console_id()?;
     }
     let root = dev.list("")?;
     let has = |file: &str| {
@@ -134,12 +82,6 @@ pub fn shortcut_scan(
             .any(|e| !e.dir && e.size > 0 && e.name.eq_ignore_ascii_case(file))
     };
     if console {
-        if dev.exists("_aura/AURA_TWL_BRIDGE.nds")? {
-            out.apps.insert("Aura TWL Bridge".into());
-        }
-        if presence.menu {
-            out.apps.insert("boot.3dsx".into());
-        }
         out.luma = has("boot.firm")
             && (dev.exists("luma/config.ini")? || dev.exists("luma/config.bin")?);
         if out.luma {
@@ -245,7 +187,7 @@ pub fn shortcut_scan(
             .any(|e| e.dir && e.name.eq_ignore_ascii_case("TWiLightMenu"))
             && has("BOOT.NDS")
         {
-            out.apps.insert("TWiLight Menu++".into());
+            out.twilight = true;
         }
     }
     Ok(out)
@@ -255,18 +197,6 @@ pub fn shortcut_scan(
 mod tests {
     use super::*;
     use std::fs;
-    #[test]
-    fn legacy_apps_use_the_index_without_treating_games_as_utilities() {
-        assert_eq!(
-            indexed_utility("CTR-P-CFBI", "CTR-P-CFBI").as_deref(),
-            Some("FBI")
-        );
-        assert_eq!(
-            indexed_utility("BigBlueMenu", "").as_deref(),
-            Some("BigBlueMenu")
-        );
-        assert_eq!(indexed_utility("Game", "CTR-P-ABCD"), None);
-    }
     #[test]
     fn shortcut_scan_uses_config_and_ignores_installers() {
         let tmp = tempfile::tempdir().unwrap();
@@ -296,17 +226,31 @@ mod tests {
             "[NDS-BOOTSTRAP]\nHOTKEY=284",
         )
         .unwrap();
-        let scan = shortcut_scan(root, root, DeviceTarget::Nintendo3ds, None).unwrap();
+        let scan = shortcut_scan(root, DeviceTarget::Nintendo3ds, None).unwrap();
         assert_eq!(scan.rosalina.as_deref(), Some("R + Up + X"));
         assert_eq!(scan.payloads, ["GodMode9.firm"]);
         assert_eq!(scan.nds_combo.as_deref(), Some("284"));
-        assert_eq!(scan.apps.into_iter().collect::<Vec<_>>(), ["Aura"]);
+        assert!(scan.console && !scan.twilight);
+    }
+    #[test]
+    fn stock_card_ignores_stale_config_and_software() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("luma")).unwrap();
+        fs::write(
+            root.join("luma/config.ini"),
+            "[rosalina]\nrosalina_menu_combo=L+X",
+        )
+        .unwrap();
+        fs::write(root.join("3ds"), "not a directory").unwrap();
+        let scan = shortcut_scan(root, DeviceTarget::Nintendo3ds, None).unwrap();
+        assert!(scan.console && !scan.luma && scan.rosalina.is_none() && scan.payloads.is_empty());
     }
     #[test]
     fn shortcuts_flashcart_does_not_infer_luma_or_quick_return() {
         let tmp = tempfile::tempdir().unwrap();
         fs::write(tmp.path().join("_picoboot.nds"), b"Aura Lite   test").unwrap();
-        let scan = shortcut_scan(tmp.path(), tmp.path(), DeviceTarget::DspicoSd, None).unwrap();
+        let scan = shortcut_scan(tmp.path(), DeviceTarget::DspicoSd, None).unwrap();
         assert!(scan.lite && !scan.luma && !scan.enhanced && scan.quick.is_empty());
     }
 }

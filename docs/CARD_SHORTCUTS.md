@@ -1,23 +1,29 @@
-# Card shortcuts
+# System shortcuts
 
-Planned follow-up for Aura Lens. This feature is outside the current workbench implementation.
+Open **Shortcuts** on a recognized card or in **Air Sync**. Choose an action to highlight the buttons on the console and see when to press and release them. The guide reads settings without writing to either device. It never launches a tool.
 
-## What can I launch, and how?
+## When to press the buttons
 
-Open **Shortcuts** from a connected device. Start with that device, and offer **Both devices** when Lens can see a console and a flashcart together. Keep the two sources visible side by side or in labeled groups. Wi-Fi can be the only connection.
+- **At power-on**. Start with the console off. Hold the mint buttons, then tap Power in amber. With one Luma3DS startup tool, Start opens it directly. With several, Start opens a menu where you can choose the tool. Select opens Luma3DS settings.
+- **After startup**. Check the instruction for where the shortcut works. Rosalina works on HOME and in 3DS games. Its combination comes from the console SD when configured. HOME Menu controls include the camera and screenshot shortcuts.
+- **Launching DS software**. Hold Start or Select while launching a DS title from HOME to use its original resolution. The guide can illustrate either button.
+- **Starting the flashcart**. Hold the indicated button as the flashcart starts. Lens shows Lumen’s picker and enabled menu shortcuts with existing targets. TWiLight Menu++ shortcuts apply as that menu starts.
+- **In a DS game**. The loader determines which combinations work. Lens reads the nds-bootstrap menu combination and supported Aura Lite Quick Return settings for the active profile. A game can override the loader default. Save before returning to the launcher or restarting.
 
-Each entry shows the button combination, what it launches, when to press it and which device owns the binding. Distinguish power-on shortcuts, launcher actions and in-game combinations. Show a tool without a shortcut as “Open from menu” only if a menu entry is known. Mark missing targets and overlapping bindings in the same context. Do not treat identical keys on different devices as conflicts.
+## Console and flashcart
 
-## Sources and availability
+With one source, Lens shows its controls directly. With several, **Together** groups actions by stage and labels their source. Choose **Console** or **Flashcart** to isolate one device. Use refresh after changing settings on a card.
 
-- Read the configured mappings and installed payloads on each accessible card. Distinguish configured bindings from documented defaults and unverified suggestions.
-- For a paired console, request a read-only inventory through a capability agreed with the receiver. Include each accessible device’s identity, source, active menu, mapping context, target and observation time. A Wi-Fi receiver advertising file transfer alone does not establish access to either card.
-- A connected console may be unable to inspect a flashcart. Say “Flashcart unavailable over Wi-Fi” and keep its last known mappings separate from live results. Never infer that an unseen card is empty.
-- Merge local and remote results only when device identity matches. Keep ambiguous sources separate. Show connection status and allow refresh without installing, writing files or launching a tool.
+The illustration uses the New 3DS layout when the 3DS model is unknown. Select Original 3DS if the buttons are below the touch screen. A flashcart alone starts with a DS Lite illustration. Choosing a 3DS layout without a console adds **Standard 3DS** reference controls. Changing the diagram leaves card identification and configuration untouched.
 
-## Acceptance checks
+## Wi-Fi and detection limits
 
-1. A single SD or flashcart shows its own tools with the exact startup or menu context.
-2. With both sources available, every row identifies the correct card, including identical button combinations.
-3. Wi-Fi-only discovery handles both inventories, one inventory, an older receiver and disconnection without silently dropping or merging results.
-4. Missing files, conflicting mappings and stale snapshots are clearly distinguished. No write permission is required.
+Use **Add 3DS** or **Air Sync → Shortcuts**. Start FTPD on the 3DS, enter its address and port and choose **Read shortcuts**. Use trusted Wi-Fi because FTP is unencrypted. Lens remembers a successful address for the session. FTPD exposes the console SD. Connect the flashcart to a separate reader to include both.
+
+Lens reads supported startup files, menu assignments and loader settings. A detected file cannot confirm that a console will boot it successfully. Check the source under the illustration for a configured mapping or a documented default. Unreadable settings, missing Lumen targets and ambiguous startup keys can produce warnings. The guide excludes controls used only inside individual applications.
+
+## References
+
+- [3DS Hacks Guide — Finalizing Setup](https://3ds.hacks.guide/finalizing-setup.html)
+- [Luma3DS documentation](https://github.com/LumaTeam/Luma3DS/wiki)
+- [nds-bootstrap controls](https://wiki.ds-homebrew.com/nds-bootstrap/controls)

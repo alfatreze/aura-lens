@@ -313,9 +313,8 @@ async fn community_page(app: AppHandle, slug: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn shortcut_scan(app: AppHandle, card_path: String, target: DeviceTarget, wifi: Option<String>) -> Result<homebrew::ShortcutScan, String> {
-    let cache = app_cache_dir(&app)?;
-    tauri::async_runtime::spawn_blocking(move || homebrew::shortcut_scan(&cache, Path::new(&card_path), target, wifi))
+async fn shortcut_scan(card_path: String, target: DeviceTarget, wifi: Option<String>) -> Result<homebrew::ShortcutScan, String> {
+    tauri::async_runtime::spawn_blocking(move || homebrew::shortcut_scan(Path::new(&card_path), target, wifi))
         .await.map_err(|e| e.to_string())?
 }
 

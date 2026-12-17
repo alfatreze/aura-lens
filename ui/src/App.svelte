@@ -761,7 +761,7 @@
       />
     {:else if !selectedPlan && activeTab === 'shortcuts' && canUseBrowse}
       {#key selectedPath}
-        <Shortcuts {volumes} {report} {inventory}/>
+        <Shortcuts {volumes} {report}/>
       {/key}
     {:else if !selectedPlan && activeTab === 'overview' && canUseBrowse}
       {#key selectedPath}
