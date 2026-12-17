@@ -797,7 +797,7 @@
       {/key}
     {:else if !selectedPlan}
       {#key selectedPath}
-      <SoftwareView
+      <SoftwareView bind:busy={toolsBusy} onChanged={() => selectedPath && loadInventory(selectedPath)}
         {report}
         {inventory}
         {softwareStatusRefreshKey}

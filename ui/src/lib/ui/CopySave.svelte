@@ -4,8 +4,8 @@
   import { revealInFinder } from '../api';
   import Button from './Button.svelte';
   import Modal from './Modal.svelte';
-  let {source,paths,busy=$bindable(false),disabled=false,encrypted=false}:{
-    source:SaveSource; paths:string[];busy?:boolean;disabled?:boolean;encrypted?:boolean;
+  let {source,paths,busy=$bindable(false),disabled=false,encrypted=false,label=''}:{
+    source:SaveSource; paths:string[];busy?:boolean;disabled?:boolean;encrypted?:boolean;label?:string;
   }=$props();
   let receipt=$state<Receipt|null>(null);
   let error=$state('');
@@ -21,11 +21,12 @@
   }
 </script>
 <Button disabled={disabled || busy || !paths.length} onclick={copy}>
-  {paths.length>1 ? 'Copy '+paths.length+' to Mac…' : 'Copy to Mac…'}
+  {label||(paths.length>1 ? 'Back up '+paths.length+' to Mac…' : 'Back up to Mac…')}
 </Button>
-<Modal open={opened} title={receipt?'Copy verified':'Couldn’t copy saves'} onclose={() => opened=false}>
+<Modal open={opened} title={receipt?'Backup verified':'Couldn’t copy saves'} onclose={() => opened=false}>
   {#if receipt}
     <p>{receipt.files} {receipt.files===1?'file':'files'} · {formatBytes(receipt.bytes)} · SHA-256 checked</p>
+    <p>The original stays on the card. Changes won’t sync to this backup.</p>
     <p class="path">{receipt.folder}</p>
     {#if encrypted}<p>Encrypted 3DS saves depend on the original system. Keep a full card backup too.</p>{/if}
     <Button onclick={async () => {try {await revealInFinder(receipt!.folder);} catch(e){error=String(e);}}}>Show in Finder</Button>

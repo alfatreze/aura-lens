@@ -1,4 +1,7 @@
 <script lang="ts">
+  import SoftwareArt from '../ui/SoftwareArt.svelte';
+  import CommunityView from './CommunityView.svelte';
+  import {essentials} from '../community';
   import { check3dsSoftwareStatus } from '../api';
   import { displayItems } from '../library';
   import { proposePlansForCard, manualAlternativesForTarget, safetyNoticeForTarget, type ProposedPlan } from '../plans';
@@ -7,8 +10,8 @@
   import Icon from '../ui/Icon.svelte';
   import Modal from '../ui/Modal.svelte';
 
-  let { report, inventory, softwareStatusRefreshKey, auraBusy, auraResultMessage, auraResultError, onSelectPlan, onAuraAction, onFiles }: {
-    report:CardReport; inventory:CardInventory|null; softwareStatusRefreshKey:number; auraBusy:boolean;
+  let { report, inventory, busy=$bindable(false),onChanged, softwareStatusRefreshKey, auraBusy, auraResultMessage, auraResultError, onSelectPlan, onAuraAction, onFiles }: {
+    busy?:boolean;onChanged:()=>void;report:CardReport; inventory:CardInventory|null; softwareStatusRefreshKey:number; auraBusy:boolean;
     auraResultMessage:string|null; auraResultError:string|null;
     onSelectPlan:(plan:ProposedPlan)=>void;
     onAuraAction:(action:NonNullable<ProposedPlan['auraAction']>)=>void;
@@ -26,17 +29,28 @@
   const alternatives=$derived(manualAlternativesForTarget(report.target));
   const warning=$derived(safetyNoticeForTarget(report.target));
   const checkable=$derived(consoleSD && report.is_3ds_card && report.cfw==='luma3ds');
-  const apps=['FBI','Universal-Updater','Checkpoint','Anemone3DS','FTPD','Homebrew Launcher'];
+  const apps=essentials.map(a=>a[1]);
+  let page=$state<'main'|'apps'|'system'>('main');
+  const canBrowse=$derived(!usb && report.detected_target!=='unknown');
+  const hub=$derived(page==='main' && canBrowse);
+  let top=$state<HTMLDivElement>();
+  function go(to:typeof page) {
+    page=to;
+    top?.scrollIntoView({block:'nearest'});
+  }
   const detected=$derived(apps.filter(app=>report.installed_modern_titles.includes(app)));
   const plans=$derived(proposePlansForCard(report,status).filter(p=>p.id!=='revisit-move-emunand' &&
     !(p.auraAction==='open_switcher_aura_lite' && report.detected_target==='unknown')));
   const current=$derived(plans.find(p=>p.id===picked));
+  const detailPlans=$derived(plans.filter(p=>!canBrowse||!p.isAuraSignature));
   const sections=$derived([
-    {title:'On this card', rows:plans.filter(installed)},
-    {title:usb?'Firmware options':consoleSD?'Available software':'Other startup menus', rows:plans.filter(p=>!installed(p)&&!setup(p))},
-    {title:'Guided setup', rows:plans.filter(setup)},
+    {title:'On this card', rows:detailPlans.filter(p=>installed(p)&&p.id!=='finalize-refresh')},
+    {title:usb?'Firmware options':consoleSD?'Available software':'Other startup menus', rows:detailPlans.filter(p=>!installed(p)&&!setup(p)&&p.id!=='finalize-refresh')},
+    {title:'Guided setup', rows:detailPlans.filter(p=>setup(p)||p.id==='finalize-refresh')},
   ].filter(group=>group.rows.length));
-  const core=(p:ProposedPlan)=>['luma-quick-update','update-luma-keep-emunand'].includes(p.id);
+  function core(p:ProposedPlan){return ['luma-quick-update','update-luma-keep-emunand'].includes(p.id)}
+  const aura=$derived(plans.find(p=>p.isAuraSignature));
+  const system=$derived(plans.find(core));
   function setup(p:ProposedPlan) {
     return consoleSD && !p.isAuraSignature && !core(p) && p.id!=='finalize-refresh';
   }
@@ -50,7 +64,7 @@
   }
   function name(p:ProposedPlan) {
     if(core(p))return 'Luma3DS & GodMode9';
-    if(p.id==='finalize-refresh')return 'Homebrew apps';
+    if(p.id==='finalize-refresh')return 'Finish setup & back up system';
     if(p.id==='aura-3ds-signature')return 'Aura';
     if(p.id==='aura-lite-signature')return 'Aura Lite';
     return p.title.replace(/\s*\(Recommended\)$/i,'');
@@ -74,7 +88,7 @@
       if(status?.cfw_state==='up_to_date' && status.luma_latest_version && status.godmode9_latest_version && report.luma_version && report.godmode9_version)return 'Up to date';
       return 'Detected';
     }
-    if(p.id==='finalize-refresh')return detected.length===apps.length?'Installed':report.has_finalize_script?'Finish on 3DS':'View apps';
+    if(p.id==='finalize-refresh')return report.has_finalize_script?'Finish on 3DS':'Review guide';
     if(p.updateAvailable)return 'Update available';
     if(p.isUpToDate)return 'Files match';
     if(installed(p))return 'Installed';
@@ -100,15 +114,50 @@
   });
 </script>
 
-<div class="software view-enter">
+<div class="software view-enter" bind:this={top}>
+  {#if page!=='main'}
+    <button class="link" disabled={busy} onclick={()=>go('main')}><Icon name="arrow-left"/>Software</button>
+  {/if}
+  {#if page==='apps'}
+    <CommunityView {report} {inventory} bind:busy {onChanged}/>
+  {:else}
   <header>
-    <h2>{usb?'Review firmware':consoleSD?'Software':'Startup software'}</h2>
-    {#if checkable}
+    <h2>{usb?'Review firmware':hub?'Software':consoleSD?'System setup':'Startup software'}</h2>
+    {#if checkable && !hub}
       <Button variant="ghost" loading={checking} disabled={auraBusy} onclick={()=>refresh++}>
         {#if !checking}<Icon name="refresh"/>{/if}{checking?'Checking versions…':'Check for updates'}
       </Button>
     {/if}
   </header>
+  {#if hub}
+    <div class="choices">
+      {#if aura}
+        <button class="choice purple" disabled={auraBusy} aria-haspopup="dialog" onclick={()=>picked=aura!.id}>
+          <span class="art"><SoftwareArt kind="launcher" native={iconFor('Aura')}/></span>
+          <strong>{name(aura)}</strong>
+          <span>{consoleSD?'Launch games, switch profiles and manage saves.':'Choose your DS launcher and startup menu.'}</span>
+          <small>{planStatus(aura)}</small>
+          <b>View launcher <Icon name="arrow-right"/></b>
+        </button>
+      {/if}
+      <button class="choice green" disabled={auraBusy} onclick={()=>go('apps')}>
+        <span class="art"><SoftwareArt kind="apps"/></span>
+        <strong>Homebrew</strong>
+        <span>Discover community apps, games and updates.</span>
+        <small>{consoleSD?detected.length+' of '+apps.length+' essentials detected':'Nintendo DS'}</small>
+        <b>Browse apps <Icon name="arrow-right"/></b>
+      </button>
+      <button class="choice orange" disabled={auraBusy} onclick={()=>go('system')}>
+        <span class="art"><SoftwareArt kind="system"/></span>
+        <strong>{consoleSD?'System setup':'Startup menus'}</strong>
+        <span>{consoleSD?'Set up or update Luma3DS and GodMode9.':'Choose what opens when your flashcart starts.'}</span>
+        <small>{system?planStatus(system):consoleSD?'Guided setup':report.detected_kernels[0]||'Compatible menus'}</small>
+        <b>{consoleSD?'Review setup':'View menus'} <Icon name="arrow-right"/></b>
+      </button>
+    </div>
+    {#if auraResultMessage}<div class="notice success" role="status">{auraResultMessage}</div>{/if}
+    {#if auraResultError}<div class="notice danger" role="alert">{auraResultError}</div>{/if}
+  {:else}
   {#if checkError || status?.cfw_state==='installed_offline'}
     <p role="status">Couldn’t check releases. Showing files detected on this card.</p>
   {/if}
@@ -124,18 +173,7 @@
       <h3>{section.title}</h3>
       {#each section.rows as plan (plan.id)}
         <button class="software-row" aria-haspopup="dialog" disabled={auraBusy} onclick={()=>picked=plan.id}>
-          {#if plan.id==='finalize-refresh'}
-            <span class="mosaic" aria-hidden="true">
-              {#each apps.slice(0,4) as app}
-                {@const icon=iconFor(app)}
-                {#if icon}<img src={icon} alt=""/>{:else}<span>{app[0]}</span>{/if}
-              {/each}
-            </span>
-          {:else if plan.id==='aura-3ds-signature' && iconFor('Aura')}
-            <img class="native" src={iconFor('Aura')!} alt=""/>
-          {:else}
-            <img class="preview" src={plan.previewImage} alt=""/>
-          {/if}
+          <span class="preview"><SoftwareArt kind={plan.id==='finalize-refresh'?'apps':core(plan)?'system':'preview'} preview={plan.previewImage}/></span>
           <span class="body"><strong>{name(plan)}</strong><small>{description(plan)}</small></span>
           <span class="state" class:highlight={planStatus(plan)==='Update available'||planStatus(plan)==='Incomplete'}>{planStatus(plan)}</span>
           <Icon name="chevron-right" size={16}/>
@@ -150,8 +188,10 @@
       {#each alternatives as alt}<h4>{alt.title}</h4><p>{alt.summary} {alt.whenToConsider}</p>{/each}
     </details>
   {/if}
-  {#if !usb && report.detected_target!=='unknown'}
+  {/if}
+  {#if !hub && !usb && report.detected_target!=='unknown'}
     <button class="link" onclick={onFiles}><Icon name="wrench"/>Card tools in Files &amp; settings <Icon name="arrow-right" size={14}/></button>
+  {/if}
   {/if}
 </div>
 
@@ -160,22 +200,25 @@
     {@const suite=current.id==='finalize-refresh'}
     <div class="review">
       {#if suite}
-        <p>These apps are installed together through Finalizing Setup. You can review what’s already on the HOME Menu below.</p>
-        {#each apps as app}
-          {@const icon=iconFor(app)}
+        <p>This installs the six essentials together. To update just one app, choose Homebrew in Software.</p>
+        {#each essentials as [,app,help]}
           <div class="app">
-            {#if icon}<img src={icon} alt=""/>{:else}<Icon name="package" size={21}/>{/if}
-            <strong>{app}</strong><span>{detected.includes(app)?'Detected':'Not detected'}</span>
+            <span class="badge"><SoftwareArt kind={app} native={iconFor(app)}/></span>
+            <div class="body"><strong>{app}</strong><small>{help}</small></div>
+            <small>{detected.includes(app)?'Detected':'Not detected'}</small>
           </div>
         {/each}
         <p>The guide prepares the full bundle and a console backup. Finish in GodMode9 on the 3DS.</p>
         {#if report.legacy_clutter.length}<p class="notice warn">The plan also moves {report.legacy_clutter.length} older items into quarantine. Check the file list before applying it.</p>{/if}
       {:else if core(current)}
+        <p><strong>Luma3DS{version(report.luma_version)}</strong> lets the console run homebrew at startup.</p>
+        <p><strong>GodMode9{version(report.godmode9_version)}</strong> manages system files and creates recovery backups on the 3DS.</p>
         <p>{description(current)}</p>
         <p>Lens updates the startup files and GodMode9 together. The guide starts with a backup and ends with a console check.</p>
         {#if status?.cfw_state==='update_available'}<p class="notice info">{status.cfw_detail}</p>{/if}
         {#if current.id==='update-luma-keep-emunand'}<p>Your EmuNAND setup stays in place.</p>{/if}
       {:else if current.id==='aura-3ds-signature'}
+        <div class="intro"><span class="art"><SoftwareArt kind="launcher" native={iconFor('Aura')}/></span><div><strong>{description(current)}</strong><p>Choose a player, browse the library and keep separate progress in supported games.</p></div></div>
         <p>Copy Aura, its installer and the DS bridge from this Mac. Open Aura in Homebrew Launcher or finish the HOME Menu installation on the 3DS.</p>
         {#if status}<p>{status.aura_detail}</p>{/if}
       {:else if current.id==='aura-lite-signature'}
@@ -201,7 +244,7 @@
   {/if}
 </Modal>
 <style>
-  .software {max-width:980px;display:grid;gap:18px}
+  .software {max-width:980px;display:grid;grid-template-columns:minmax(0,1fr);gap:18px;container-type:inline-size}
   header,.software-row,.app,footer,.link {display:flex;align-items:center;gap:12px}
   header,footer {justify-content:space-between}
   h2,h3,h4,p {margin:0}
@@ -211,10 +254,28 @@
   .software-row {padding:12px 9px;width:100%;border-bottom:1px solid var(--rule);min-height:74px}
   .software-row:hover {background:var(--rail);border-radius:8px}
   .software-row:disabled {opacity:.55}
-  .preview,.native,.mosaic {width:64px;height:46px;object-fit:contain;flex:none;border-radius:8px}
-  .native {image-rendering:pixelated}
-  .mosaic {display:grid;grid-template-columns:repeat(2,21px);justify-content:center;gap:3px}
-  .mosaic span,.mosaic img {display:grid;place-items:center;width:21px;height:21px;border-radius:4px;background:var(--rail);font-weight:700;font-size:12px}
+  .choices {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(185px,100%),1fr));gap:14px}
+  .choice {display:flex;flex-direction:column;align-items:center;text-align:center;gap:6px;border-radius:17px;padding:18px 12px;color:#192521;background:var(--tint)}
+  .green {--tint:#ddf3e8;--action:#105941}
+  .purple {--tint:#eae7ff;--action:#4437a4}
+  .orange {--tint:#ffead8;--action:#963e15}
+  .choice:hover {box-shadow:inset 0 0 0 2px var(--action)}
+  .choice strong {font-size:clamp(17px,2.7cqw,22px);letter-spacing:-.04em}
+  .choice>span:not(.art) {font-size:14px;line-height:1.38;max-width:26ch}
+  .choice small {font-size:12px;color:var(--action);font-weight:600;margin:auto 0 7px;padding-top:5px}
+  .choice b {display:flex;align-items:center;justify-content:center;gap:8px;font-size:13px;font-weight:600;padding:9px 13px;background:var(--action);color:white;border-radius:9px}
+  .art {display:block;width:112px;height:80px;margin-bottom:6px;flex-shrink:0}
+  .preview {width:64px;height:46px;flex:none}
+  .intro {display:flex;background:var(--rail);padding:16px;border-radius:14px;align-items:center;gap:12px}
+  .badge {flex:none;width:38px;height:38px}
+  @container(max-width:585px){
+    .choices {grid-template-columns:1fr;gap:9px}
+    .choice {display:grid;grid-template-columns:72px 1fr auto;text-align:left;gap:3px 12px;padding:12px}
+    .choice>span:not(.art) {max-width:none;font-size:13px}
+    .choice .art {grid-row:1/4;width:72px;height:58px;margin:0}
+    .choice b {grid-column:3;grid-row:1/4}
+    .choice small {margin:0;padding:0}
+  }
   .body,.app strong {flex:1;min-width:0}
   .body strong {font-size:16px;letter-spacing:-.015em}
   .body small {display:block;margin-top:3px;font-size:13px;color:var(--note);line-height:1.35}
@@ -226,7 +287,6 @@
   summary {cursor:pointer;font-weight:600}
   h4,.mono {margin-top:8px}
   .review {display:grid;gap:12px}
-  .app img {height:24px;width:24px;border-radius:5px}
-  .app span,footer span {color:var(--text-muted);font-size:13px}
+  .app>small,footer span {color:var(--text-muted);font-size:13px}
   footer {border-top:1px solid var(--border-subtle);padding-top:14px}
 </style>

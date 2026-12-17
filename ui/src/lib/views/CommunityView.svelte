@@ -1,0 +1,196 @@
+<script lang="ts">
+  import {invoke} from '@tauri-apps/api/core';
+  import {onMount} from 'svelte';
+  import {community, categories, type Listing, type CommunityApp, type Release} from '../community';
+  import {formatBytes,type CardInventory,type CardReport} from '../types';
+  import {revealInFinder,isTauriRuntime} from '../api';
+  import SoftwareArt from '../ui/SoftwareArt.svelte';
+  import Button from '../ui/Button.svelte';
+  import Icon from '../ui/Icon.svelte';
+  import Modal from '../ui/Modal.svelte';
+
+  let {report,inventory,onChanged,busy=$bindable(false)}:{
+    report:CardReport; inventory:CardInventory|null; onChanged:()=>void; busy?:boolean;
+  }=$props();
+  let rows=$state.raw<Listing[]>([]);
+  let fetching=$state(false);
+  let banner=$state('');
+  let query=$state('');
+  let category=$state('');
+  let platform=$state('');
+  let installedOnly=$state(false);
+  let limit=$state(30);
+  let selected=$state<CommunityApp|null>(null);
+  let file=$state('');
+  let review=$state<Release|null>(null);
+  let error=$state('');
+  let success=$state('');
+  let backup=$state('');
+  let failed=$state<Record<string,boolean>>({});
+  const consoleSD=$derived(report.target==='nintendo_3ds');
+  const apps=$derived(community(rows,report,inventory));
+  const results=$derived(apps.filter(a=>(!installedOnly||a.local) && (!category||a.categories.includes(category)) &&
+    (!platform||a.systems.includes(platform)) && [a.title,a.author,a.description,a.repo,...a.copies].join(' ').toLowerCase().includes(query.trim().toLowerCase())));
+  const featured=$derived(!query.trim()&&!category&&!platform&&!installedOnly);
+  const groups=$derived([
+    {title:'Essentials',apps:featured?results.filter(a=>a.key>=0):[]},
+    {title:installedOnly?'On this card':featured?'Community catalog':'Results',apps:featured?results.filter(a=>a.key<0):results}
+  ].filter(g=>g.apps.length));
+  async function load(force=false){
+    fetching=true;banner='';
+    try{
+      if(!isTauriRuntime())throw Error('Open the Mac app to browse Universal-DB.');
+      const data=await invoke<{apps:Listing[],offline:boolean}>('community_apps',{force});
+      rows=data.apps;
+      if(data.offline)banner='Offline · Showing the last catalog saved on this Mac.';
+    }catch(e){banner=String(e)}
+    finally{fetching=false;}
+  }
+  onMount(()=>{void load()});
+  function reset(){category=platform=query='';installedOnly=false;limit=30}
+  function choose(a:CommunityApp){
+    selected=a;
+    file=a.files.find(f=>a.copies.some(p=>p.toLowerCase().endsWith('/'+f.toLowerCase())))||
+      a.files.find(f=>f.toLowerCase()===a.title.toLowerCase()+(a.home?'.cia':consoleSD?'.3dsx':'.nds'))||
+      a.files.find(f=>!a.home&&f.endsWith(consoleSD?'.3dsx':'.nds'))||
+      a.files.find(f=>a.home&&f.endsWith('.cia'))||a.files[0]||'';
+    error=success=backup='';review=null;
+  }
+  async function check(){
+    if(!selected||!file||busy)return;
+    busy=true;error=success=backup='';review=null;
+    try{review=await invoke<Release>('review_homebrew',{cardPath:report.card_path,slug:selected.slug,file})}
+    catch(e){error=String(e)}
+    finally{busy=false}
+  }
+  async function apply(){
+    if(!review||busy||review.same)return;
+    busy=true;error='';
+    try{
+      backup=await invoke<string|null>('apply_homebrew',{cardPath:report.card_path,token:review.token})||'';
+      success=file.endsWith('.cia')?'Installer copied and verified. Finish in FBI on the 3DS.':'Copied and verified on this card.';
+      onChanged();
+    }catch(e){error=String(e);review=null}
+    finally{busy=false}
+  }
+</script>
+
+{#snippet tile(a:CommunityApp)}
+  {#if a.icon && !failed[a.slug]}
+    <img src={a.icon} alt="" loading="lazy" referrerpolicy="no-referrer" onerror={()=>failed[a.slug]=true}/>
+  {:else if a.key>=0}
+    <SoftwareArt kind={a.title}/>
+  {:else}
+    <Icon name={a.categories.includes('game')?'gamepad':a.categories.includes('emulator')?'cpu':'package'} size={24}/>
+  {/if}
+{/snippet}
+
+<div class="catalog">
+  <header><h2>Homebrew</h2><Button variant="ghost" loading={fetching} onclick={()=>load(true)}><Icon name="refresh"/>Refresh catalog</Button></header>
+  <div class="filters">
+    <label><Icon name="search"/><input type="search" aria-label="Search homebrew" placeholder="Search apps or authors" bind:value={query} oninput={()=>limit=30}/></label>
+    {#if consoleSD}<select aria-label="Platform" bind:value={platform} onchange={()=>limit=30}><option value="">3DS &amp; DS</option><option>3DS</option><option>DS</option></select>{/if}
+    <select aria-label="Category" bind:value={category} onchange={()=>limit=30}><option value="">All categories</option>{#each Object.entries(categories) as [id,title]}<option value={id}>{title}</option>{/each}</select>
+    <button class="scope" aria-pressed={installedOnly} onclick={()=>{installedOnly=!installedOnly;limit=30}}>On this card</button>
+  </div>
+  {#if banner}<p role="status">{banner}</p>{/if}
+  {#if fetching}<p role="status">Loading the Universal-DB catalog…</p>{/if}
+  {#each groups as group}
+    <section>
+      <h3>{group.title} <small>{group.apps.length}</small></h3>
+      <div class="grid">
+        {#each group.apps.slice(0,limit) as a (a.slug)}
+          <button class="app" class:key={a.key>=0} onclick={()=>choose(a)} aria-haspopup="dialog">
+            <span class="icon">{@render tile(a)}</span>
+            <span class="copy"><strong>{a.title}</strong><small>{a.home?'HOME Menu':a.copies.length?'On card':a.systems.join(' · ')}{a.version?(a.local?' · Release ':' · ')+a.version:''}</small></span>
+            <span class="description">{a.description||categories[a.categories[0]]||'View details'}</span>
+          </button>
+        {/each}
+      </div>
+      {#if group.apps.length>limit}<Button onclick={()=>limit+=30}>Show more</Button>{/if}
+    </section>
+  {:else}
+    {#if !fetching}<p>No matching apps. <Button onclick={reset}>Clear filters</Button></p>{/if}
+  {/each}
+  <p class="credit">Data from Universal-DB · Versions shown are catalog releases. Check an app to compare its files.</p>
+</div>
+
+<Modal open={!!selected} locked={busy} title={selected?.title||'Homebrew'} onclose={()=>selected=null}>
+  {#if selected}
+    {@const a=selected}
+    <div class="detail">
+      <div class="hero"><span class="icon">{@render tile(a)}</span><div><strong>{a.title}</strong>
+        <p>{a.description}</p></div></div>
+      {#if a.home}<p><b>HOME Menu</b> · Detected on the card. Check the installed version on your 3DS.</p>{/if}
+      {#each a.copies as path}<p>On card · {path}</p>{/each}
+      {#if a.page}
+        <header><div><strong>{a.version?'Release '+a.version:'Community release'} · {a.systems.join(' / ')}</strong><p>{a.repo||a.author}</p></div>
+          <Button variant="ghost" disabled={busy} onclick={()=>invoke('community_page',{slug:a.slug}).catch(e=>error=String(e))}>Project details <Icon name="external-link"/></Button>
+        </header>
+      {/if}
+      {#if a.files.length}
+        <label class="format">Choose how to use this app
+          <select aria-label="Release file" bind:value={file} disabled={busy} onchange={()=>{review=null;error=success=backup=''}}>
+            {#each a.files as f}<option value={f}>{f.endsWith('.cia')?'HOME Menu installer':f.endsWith('.nds')?'DS menu':'Homebrew Launcher'} · {f}</option>{/each}
+          </select>
+        </label>
+        <p>{file.endsWith('.cia')?'Copies an installer to the card. Open it in FBI on the 3DS to install or update the HOME Menu app.':file.endsWith('.nds')?'Copies a DS app to the Homebrew folder. Open it from a compatible DS menu.':'Open this copy from Homebrew Launcher. A separate HOME Menu installation stays unchanged.'}</p>
+        <small>Only the selected file is copied. Check the project for any required data files.</small>
+        {#if review}
+          <div class="result">
+            <strong>{review.version} · {formatBytes(review.size)}</strong>
+            <p>{review.path}</p>
+            {#if !success}<p>{review.same?'This file already matches the release.':review.replacing?'The files differ. Lens will back up the existing file on this Mac before replacing it. The current version may be newer.':'This adds a new file to the card.'}</p>{/if}
+            <details><summary>{review.published_hash?'GitHub checksum matched':'No published checksum · Local SHA-256'}</summary>{review.sha}</details>
+          </div>
+        {/if}
+        {#if success}
+          <p class="notice success" role="status">{success}</p>
+          {#if backup}<Button onclick={()=>revealInFinder(backup).catch(e=>error=String(e))}>Show backup in Finder</Button>{/if}
+        {:else if !review}
+          <Button variant="primary" loading={busy} onclick={check}>{busy?'Checking release…':'Download to Mac & review'}</Button>
+        {:else if !review.same}
+          <Button variant="primary" loading={busy} onclick={apply}>{busy?'Copying…':review.replacing?'Back up & replace file':file.endsWith('.cia')?'Copy installer to card':'Copy app to card'}</Button>
+        {/if}
+      {:else if a.page}
+        <p>This release needs manual setup. See the project details for downloads and instructions.</p>
+      {:else if a.key>=0}<p>Refresh the catalog to check this app’s releases.</p>{/if}
+      {#if error}<p class="notice danger" role="alert">{error}</p>{/if}
+    </div>
+  {/if}
+</Modal>
+<style>
+  .catalog,.detail {display:grid;gap:16px;min-width:0}
+  header,.filters,label,.hero {display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+  header,.format {justify-content:space-between}
+  h2,h3,p {margin:0}
+  h2 {font-size:23px;letter-spacing:-.03em}
+  h3 {display:flex;align-items:center;gap:8px;font-size:16px;letter-spacing:-.015em}
+  h3 small {margin:0;border-radius:20px;line-height:20px;padding:0 7px;background:var(--rail);font-variant-numeric:tabular-nums}
+  button,input,select {font:inherit;color:inherit;cursor:pointer;background:none;border:0}
+  .filters,label,select,.scope {font-size:13px;font-weight:550}
+  .filters label,select,.scope {border:1px solid var(--rule);padding:0 10px;height:36px;border-radius:9px}
+  .filters label {flex:1;min-width:155px;flex-wrap:nowrap}
+  input {min-width:0;flex:1;cursor:text}
+  .scope[aria-pressed=true] {background:var(--accent-solid);color:var(--accent-on-solid)}
+  .grid {display:grid;grid-template-columns:repeat(auto-fill,minmax(min(223px,100%),1fr));gap:10px;margin:10px 0}
+  .app {display:grid;grid-template-columns:42px 1fr;gap:9px 11px;text-align:left;border:1px solid var(--rule);padding:14px;border-radius:14px;align-content:start}
+  .key {background:color-mix(in srgb,var(--accent) 5%,var(--paper));border-color:transparent}
+  .app:hover,.scope:hover {border-color:var(--accent)}
+  .icon {display:grid;width:42px;height:42px;border-radius:10px;place-items:center;overflow:hidden;background:var(--rail);color:var(--accent)}
+  .icon img {width:100%;height:100%;object-fit:contain}
+  .copy {min-width:0;align-self:center}
+  strong,small {display:block;overflow-wrap:anywhere}
+  strong {font-size:15px;letter-spacing:-.02em}
+  small,.credit {font-size:12px;color:var(--note);margin-top:3px}
+  .description {grid-column:1/-1;display:-webkit-box;line-clamp:2;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-size:13px;line-height:1.45;color:var(--note);overflow-wrap:anywhere}
+  .key .description {line-clamp:3;-webkit-line-clamp:3}
+  .detail {font-size:14px;line-height:1.45;overflow-wrap:anywhere}
+  .hero,.result {padding:16px;background:var(--rail);border-radius:13px}
+  .hero .icon {width:64px;height:64px}
+  .hero>div {flex:1}
+  .hero strong {font-size:20px}
+  .hero {gap:16px}
+  .format select {max-width:100%}
+  summary {cursor:pointer;font-size:13px;margin-top:8px;color:var(--accent)}
+</style>

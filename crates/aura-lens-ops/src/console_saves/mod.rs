@@ -53,16 +53,11 @@ fn classify(path: &str) -> Result<&'static str> {
         return Err("Invalid save path.".into());
     }
     match parts.as_slice() {
-        [
-            "Nintendo 3DS",
-            a,
-            b,
-            "title",
-            "00040000",
-            low,
-            "data",
-            "00000001.sav",
-        ] if hex(a, 32) && hex(b, 32) && hex(low, 8) => Ok("encrypted"),
+        ["Nintendo 3DS", a, b, "title", "00040000", low, "data", "00000001.sav"]
+            if hex(a, 32) && hex(b, 32) && hex(low, 8) =>
+        {
+            Ok("encrypted")
+        }
         ["_aura", "p", uid, "3ds", id]
             if is_strict_uid8_token(uid) && (hex(id, 8) || hex(id, 16)) =>
         {
@@ -335,6 +330,17 @@ impl Reader {
                     if files.len() == n {
                         return Err("The backup is empty or no longer available.".into());
                     }
+                    if classify(path)? == "profile" {
+                        let (parent, name) = path.rsplit_once('/').ok_or("Missing profile path")?;
+                        let sidecar = format!("{name}.meta.json");
+                        if let Some(meta) = self
+                            .list(parent)?
+                            .into_iter()
+                            .find(|e| !e.dir && e.name == sidecar)
+                        {
+                            files.insert(format!("{parent}/{sidecar}"), meta.size);
+                        }
+                    }
                 }
             }
         }
@@ -483,23 +489,29 @@ mod tests {
         let mut paths: Vec<_> = list.into_iter().map(|r| r.path).collect();
         let slot = "_aura/p/guest001/3ds/0004000000552200";
         put(root, &format!("{slot}/world/save.dat"), b"test");
+        put(root, &format!("{slot}.meta.json"), b"meta");
         put(root, "Games/Mario.sav", b"old");
         paths.extend([slot.into(), "Games/Mario.sav".into()]);
         let receipt = copy(Some(root), None, &paths, dest.path()).unwrap();
-        assert_eq!(receipt.files, 4);
-        assert_eq!(receipt.bytes, 25);
+        assert_eq!(receipt.files, 5);
+        assert_eq!(receipt.bytes, 29);
+        assert_eq!(
+            fs::read(Path::new(&receipt.folder).join(format!("{slot}.meta.json"))).unwrap(),
+            b"meta"
+        );
         for path in [&paths[0], &paths[1], &paths[3]] {
             assert_eq!(
                 fs::read(Path::new(&receipt.folder).join(path)).unwrap(),
                 fs::read(root.join(path)).unwrap()
             );
         }
-        assert!(
-            Path::new(&receipt.folder)
-                .join("Aura Lens checksums.json")
-                .is_file()
-        );
+        assert!(Path::new(&receipt.folder)
+            .join("Aura Lens checksums.json")
+            .is_file());
         assert!(copy(Some(root), None, &paths, root).is_err());
+        // A manifest alone must never pass as a complete profile backup.
+        fs::remove_file(root.join(format!("{slot}/world/save.dat"))).unwrap();
+        assert!(copy(Some(root), None, &[slot.into()], dest.path()).is_err());
     }
     #[test]
     fn remote_layout_includes_cartridge_backups_slots_and_ds_files() {
@@ -538,15 +550,13 @@ mod tests {
             let dest = tempdir().unwrap();
             std::os::unix::fs::symlink(dest.path(), card.path().join("Games")).unwrap();
             put(dest.path(), "test.sav", b"data");
-            assert!(
-                copy(
-                    Some(card.path()),
-                    None,
-                    &["Games/test.sav".into()],
-                    dest.path()
-                )
-                .is_err()
-            );
+            assert!(copy(
+                Some(card.path()),
+                None,
+                &["Games/test.sav".into()],
+                dest.path()
+            )
+            .is_err());
         }
     }
     #[test]

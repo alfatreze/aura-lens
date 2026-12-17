@@ -212,7 +212,8 @@ fn is_ds_launcher_rel(rel_lower: &str, file_lower: &str) -> bool {
                 | "boot.nds"
         );
     }
-    rel_lower.starts_with("moonshl2/")
+    rel_lower.starts_with("homebrew/")
+        || rel_lower.starts_with("moonshl2/")
         || rel_lower.starts_with("3ds/")
         || rel_lower == "_aura/aura_twl_bridge.nds"
 }
@@ -307,6 +308,18 @@ fn parse_luma_config_settings(text: &str) -> Vec<EditableSetting> {
             "autoboot_emunand",
             "Autoboot EmuNAND",
             "Off (0) boots directly into SysNAND (recommended). On (1) boots EmuNAND.",
+            SettingKind::Boolean,
+        ),
+        (
+            "show_system_settings_string",
+            "System label",
+            "Show which system is running in System Settings.",
+            SettingKind::Boolean,
+        ),
+        (
+            "enable_external_firm_and_modules",
+            "Custom system modules",
+            "Load additional system files at startup.",
             SettingKind::Boolean,
         ),
         (
@@ -793,7 +806,8 @@ pub fn browse_card(root: &Path) -> Result<CardInventory, CoreError> {
 
             if (rel_lower.starts_with("gm9/backups/") || rel_lower.starts_with("gm9/out/"))
                 && (file_lower.contains("sysnand") && ext_lower == "bin"
-                    || file_lower == "essential.exefs")
+                    || (file_lower.contains("essential") && ext_lower == "exefs")
+                    || (file_lower.contains("sysnand") && file_lower.ends_with(".bin.sha")))
             {
                 extras.push(ExtraFeatureItem {
                     name: name.clone(),

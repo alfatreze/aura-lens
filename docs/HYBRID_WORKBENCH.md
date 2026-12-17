@@ -29,15 +29,21 @@ Native card previews have a 12 MiB budget. For visible games, Lens can fetch lar
 
 ## Software
 
-Software shows one row per supported package. On a configured 3DS, review Aura, the Luma3DS and GodMode9 pair, and a Homebrew apps bundle. Open a row for its files and setup steps. The installed count covers recognizable HOME Menu titles, not installers or loose 3DSX files. A status check that cannot compare both system versions leaves the pair marked as detected. The flashcart list separates the current menu from alternatives, with hardware cautions kept visible. Firmware mode is limited to the USB hardware.
+Software opens with compact choices for Aura where supported, Homebrew and System setup (Startup menus on a flashcart). System setup keeps Luma3DS and GodMode9 updates separate from the individual applications. The full console setup guide still installs the standard suite together. USB bootloaders only display firmware options.
+
+Homebrew highlights six 3DS essentials. The [Universal-DB](https://github.com/Universal-Team/db) catalog is cached for an hour on this Mac, with offline fallback. It excludes firmware and exploit entries. On this card matches known HOME Menu identifiers and recognized files. A catalog release number does not establish the version installed on an encrypted title.
+
+Review downloads the selected file to this Mac from the latest GitHub release. The native backend checks size, format, any published SHA-256, and the destination. It compares the bytes and requires confirmation before writing. A different file could be older or newer. Lens saves a local backup before replacement. Direct copies support single .3dsx and .nds apps in the listed folders. Install a staged .cia through FBI on the console. For multipart releases and projects without a matching download, see the project instructions. Lens does not run installation scripts.
+
+The settings editor reads current values, keeps advanced startup controls separate and checks for external edits before saving. Expand a file group for purpose, handling advice and Finder actions. Finder selects an item without launching it.
 
 Files & settings → Card tools contains diagnostics, storage checks, cleanup preview, library artwork export and advanced recovery or model corrections. A repeated EmuNAND migration is deliberately kept away from everyday updates. The initial migration guide remains available when the detected setup needs it.
 
-Keep bundles as the unit of installation. Make optional components individually selectable only if they have independent compatibility checks, a known file set, a recovery path and tests against the supported device profiles. Avoid exposing individual loader files or generating arbitrary combinations of system components.
+Keep interdependent system components in tested bundles. Make optional components individually selectable only if they have independent compatibility checks, a known file set, a recovery path and tests against the supported device profiles. Avoid exposing individual loader files or generating arbitrary combinations of system components.
 
 ## Profiles
 
-Selecting a player changes the view only. Check the live and saved copies of a title, inspect DS saves, or expand the card-wide backup section. DS transfers default to copy. Live 3DS switching and restoration take place in Aura on the console.
+Selecting a player changes the view only. Check the live and saved copies of a title, inspect DS saves, or expand the card-wide backup section. DS transfers default to copy. Live 3DS switching and restoration take place in Aura on the console. Only a verified Aura v2 snapshot can be copied into an empty slot of a different player who does not own the live save. Moves archive the source after verification and are disabled for the live owner. Recovery journals or uncertain ownership block the transfer. Profile backups include matched DS files, stored 3DS snapshots and their manifests. Encrypted live saves with a unique match are included as console-bound archives. Unassigned files are available through Browse saves.
 
 In Edit profile, browse each of the ten picture sets using the menu or arrows. Preview a portrait and switch sets without picking another one. The preview should stay put. Cancel discards the draft. Upload photo supports JPG, PNG and WebP up to 8 MB and keeps a 192 px thumbnail. The Mac remembers themed sets and photos locally by card scope and player ID. The card stores its supported avatar slot and colour. Changing only the set at the same slot or uploading a photo leaves the card unchanged.
 

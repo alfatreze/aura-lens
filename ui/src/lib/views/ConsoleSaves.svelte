@@ -9,15 +9,15 @@
   import DisplayCover from '../ui/DisplayCover.svelte';
   import Icon from '../ui/Icon.svelte';
 
-  let {cardPath,items=[],profiles=null,busy=$bindable(false),disabled=false}:{
-    cardPath?:string;items?:LibraryItem[];profiles?:ProfilesInventory|null;busy?:boolean;disabled?:boolean;
+  let {cardPath,saves=$bindable(null),items=[],profiles=null,busy=$bindable(false),disabled=false}:{
+    cardPath?:string;saves?:Save[]|null;items?:LibraryItem[];profiles?:ProfilesInventory|null;busy?:boolean;disabled?:boolean;
   }=$props();
   let address=$state('');
   let connected=$state('');
   let open=$state(false);
   let loading=$state(false);
   let error=$state('');
-  let saves=$state<Save[]|null>(null);
+
   let selected=$state<string[]>([]);
   let search=$state('');
   let generation=0;

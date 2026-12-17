@@ -31,7 +31,7 @@ pub(crate) struct GithubAsset {
     pub(crate) digest: Option<String>,
 }
 
-fn asset_sha256_hex(asset: &GithubAsset) -> Option<String> {
+pub(crate) fn asset_sha256_hex(asset: &GithubAsset) -> Option<String> {
     let raw = asset.digest.as_deref()?.trim();
     let hex_part = raw.strip_prefix("sha256:").unwrap_or(raw).trim();
     if is_strict_hex64(hex_part) {

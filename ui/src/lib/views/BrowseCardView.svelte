@@ -7,6 +7,7 @@
     previewSaveRestore,
     pullScreenshotsToMac,
   } from '../api';
+  import CardFiles from './CardFiles.svelte';
   import CopySave from '../ui/CopySave.svelte';
   import Badge from '../ui/Badge.svelte';
   import Button from '../ui/Button.svelte';
@@ -16,9 +17,7 @@
   import {
     formatBytes,
     type CardInventory,
-    type ConfigFileEntry,
     type ConfigSaveReport,
-    type EditableSetting,
     type SaveBackupInventory,
     type SaveExportReport,
     type SaveRestorePreview,
@@ -60,15 +59,6 @@
 
   let searchQuery = $state('');
   let category = $state<Filter>('all');
-
-  let editorOpen = $state(false);
-  let activeConfig = $state<ConfigFileEntry | null>(null);
-  let draftSettings = $state<EditableSetting[]>([]);
-  let rawText = $state('');
-  let loadingConfig = $state(false);
-  let savingConfig = $state(false);
-  let configError = $state<string | null>(null);
-  let saveReport = $state<ConfigSaveReport | null>(null);
 
   let saveInventory = $state<SaveBackupInventory | null>(null);
   let previewOpen = $state(false);
@@ -149,89 +139,6 @@
     return `${cleanCard}/${rel}`;
   }
 
-  function applyIniSettingToText(text: string, key: string, value: string): string {
-    const lineEnding = text.includes('\r\n') ? '\r\n' : '\n';
-    const trailing = text.endsWith('\n');
-    const body = text.endsWith('\r\n')
-      ? text.slice(0, -2)
-      : text.endsWith('\n')
-        ? text.slice(0, -1)
-        : text;
-    const lines = body.split('\n');
-    let replaced = false;
-    const keyLower = key.toLowerCase();
-
-    const updated = lines.map((rawLine) => {
-      const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
-      const trimmed = line.trim();
-      if (
-        !replaced &&
-        trimmed &&
-        !trimmed.startsWith(';') &&
-        !trimmed.startsWith('#') &&
-        !trimmed.startsWith('[')
-      ) {
-        const eqIdx = line.indexOf('=');
-        if (eqIdx !== -1) {
-          const lhs = line.slice(0, eqIdx);
-          if (lhs.trim().toLowerCase() === keyLower) {
-            const afterEq = line.slice(eqIdx + 1);
-            const pad = afterEq.startsWith(' ') ? ' ' : '';
-            replaced = true;
-            return `${lhs}=${pad}${value}`;
-          }
-        }
-      }
-      return line;
-    });
-
-    if (!replaced) {
-      updated.push(`${key} = ${value}`);
-    }
-    let result = updated.join(lineEnding);
-    if (trailing && !result.endsWith(lineEnding)) {
-      result += lineEnding;
-    }
-    return result;
-  }
-
-  async function openConfigEditor(cfg: ConfigFileEntry) {
-    activeConfig = cfg;
-    draftSettings = cfg.settings.map((s) => ({ ...s }));
-    rawText = '';
-    configError = null;
-    saveReport = null;
-    editorOpen = true;
-    loadingConfig = true;
-    try {
-      rawText = await onReadConfig(cfg.rel_path);
-    } catch (e) {
-      configError = String(e);
-    } finally {
-      loadingConfig = false;
-    }
-  }
-
-  function updateSetting(key: string, value: string) {
-    draftSettings = draftSettings.map((s) => (s.key === key ? { ...s, value } : s));
-    rawText = applyIniSettingToText(rawText, key, value);
-    saveReport = null;
-  }
-
-  async function handleSaveConfig() {
-    if (!activeConfig) return;
-    savingConfig = true;
-    configError = null;
-    saveReport = null;
-    try {
-      saveReport = await onSaveConfig(activeConfig.rel_path, rawText);
-    } catch (e) {
-      configError = String(e);
-    } finally {
-      savingConfig = false;
-    }
-  }
-
   let selected = $state<LibraryItem | null>(null);
   let artworkOpen = $state(false);
   // Only user-supplied names are saved. No card paths or library scans are persisted.
@@ -277,10 +184,6 @@
   const extraSaves = $derived((inventory?.extras ?? []).filter(e => e.kind === 'save' && !excludeSaves?.has(e.rel_path) &&
     !saveInventory?.groups.some(group => group.snapshots.some(snap =>
       snap.rel_path === e.rel_path || snap.rel_path.startsWith(e.rel_path + '/') || e.rel_path.startsWith(snap.rel_path + '/')))));
-  const files = $derived([
-    ...(inventory?.homebrew ?? []).filter(a => ['gm9_script', 'firm_payload'].includes(a.kind)).map(a => ({...a, detail:a.note})),
-    ...(inventory?.extras ?? []).filter(e => e.kind !== 'save'),
-  ]);
 </script>
 
 {#snippet thumb(item: LibraryItem)}
@@ -417,43 +320,18 @@
 
 
     {:else}
-      <section>
-        <h2>Configuration files</h2>
-        <p class="intro">Edit supported settings or open the original files in Finder.</p>
-        <ul class="item-list">
-          {#each inventory.configs as cfg}
-            <li class="item-row"><Icon name="sliders"/><div class="item-main"><strong>{cfg.title}</strong>
-              <div class="item-path mono">{cfg.rel_path}</div></div>
-              {@render reveal(cfg.rel_path)}
-              <Button onclick={() => openConfigEditor(cfg)}>Edit</Button>
-            </li>
-          {:else}<li class="quiet">No supported settings files found.</li>{/each}
-        </ul>
-      </section>
-      {#if files.length}
-        <section>
-          <h2>Tools, backups and media</h2>
-          <ul class="item-list">
-            {#each files as file}
-              <li class="item-row"><Icon name="folder"/><div class="item-main"><strong>{file.name}</strong>
-                <div class="item-path">{file.detail}{file.size_bytes ? ' · ' + formatBytes(file.size_bytes) : ''}</div>
-                <div class="item-path mono">{file.rel_path}</div></div>
-                {@render reveal(file.rel_path)}
-              </li>
-            {/each}
-          </ul>
-        </section>
-      {/if}
+      <CardFiles {inventory} {onReadConfig} {onSaveConfig} {onReveal} {cardPath}/>
       {#if supplementalLoading}<p role="status">Checking for screenshots…</p>
       {:else if supplementalError}<p class="notice warn">{supplementalError}</p>{/if}
       {#if galleryReport && galleryReport.pairs.length > 0}
         <section >
           <div class="section-head">
-            <h3 class="tnum">Rosalina screenshots ({galleryReport.pairs.length} pairs)</h3>
+            <h3 class="tnum">Screenshots from Rosalina ({galleryReport.pairs.length})</h3>
             <Button variant="secondary" size="xs" loading={pullBusy} onclick={handlePullScreenshots}>
               Export all as PNG…
             </Button>
           </div>
+          <p>Save both screens as PNG images on your Mac. Originals stay on the card.</p>
           {#if pullError}
             <div class="notice danger" style="margin-bottom: 8px;">{pullError}</div>
           {/if}
@@ -580,109 +458,6 @@
   {/if}
 </Modal>
 
-<Modal
-  open={editorOpen}
-  title={activeConfig ? `Edit ${activeConfig.title} (${activeConfig.rel_path})` : 'Edit Config'}
-  onclose={() => (editorOpen = false)}
->
-  {#if loadingConfig}
-    <div class="activity-banner">
-      <Spinner size={15} />
-      <span>Reading configuration from card…</span>
-    </div>
-  {:else if activeConfig}
-    <div class="editor-stack">
-      {#if draftSettings.length > 0}
-        <div class="quick-settings">
-          <div class="eyebrow" style="margin-bottom: 6px;">Quick Settings</div>
-          {#each draftSettings as setting}
-            <div class="setting-row">
-              <div class="setting-copy">
-                <label class="setting-label" for={`cfg-${setting.key}`}>{setting.label}</label>
-                <div class="muted" style="font-size: 12px;">{setting.description}</div>
-              </div>
-              <div class="setting-ctrl">
-                {#if setting.kind.type === 'boolean'}
-                  <input
-                    id={`cfg-${setting.key}`}
-                    type="checkbox"
-                    checked={setting.value === '1'}
-                    onchange={(e) =>
-                      updateSetting(
-                        setting.key,
-                        (e.currentTarget as HTMLInputElement).checked ? '1' : '0',
-                      )}
-                  />
-                {:else if setting.kind.type === 'choice'}
-                  <select
-                    id={`cfg-${setting.key}`}
-                    value={setting.value}
-                    onchange={(e) =>
-                      updateSetting(setting.key, (e.currentTarget as HTMLSelectElement).value)}
-                  >
-                    {#each setting.kind.options as opt}
-                      <option value={opt}>{opt}</option>
-                    {/each}
-                    {#if !setting.kind.options.includes(setting.value)}
-                      <option value={setting.value}>{setting.value}</option>
-                    {/if}
-                  </select>
-                {:else}
-                  <input
-                    id={`cfg-${setting.key}`}
-                    type="text"
-                    value={setting.value}
-                    oninput={(e) =>
-                      updateSetting(setting.key, (e.currentTarget as HTMLInputElement).value)}
-                  />
-                {/if}
-              </div>
-            </div>
-          {/each}
-        </div>
-      {/if}
-
-      <details class="disclosure raw-details" open={draftSettings.length === 0}>
-        <summary>Raw config text ({activeConfig.rel_path})</summary>
-        <textarea
-          class="raw-editor mono"
-          rows={12}
-          aria-label="Raw configuration file text"
-          bind:value={rawText}
-        ></textarea>
-      </details>
-
-      {#if configError}
-        <div class="notice danger notice-row">
-          <span class="notice-icon"><Icon name="warning" size={15} /></span>
-          <span>{configError}</span>
-        </div>
-      {/if}
-
-      {#if saveReport}
-        <div class="notice success">
-          <strong>Saved &amp; verified ({formatBytes(saveReport.size_bytes)})</strong>
-          <div class="mono" style="font-size: 11.5px; margin-top: 3px;">
-            Backup saved to: {saveReport.backup_path}
-          </div>
-        </div>
-      {/if}
-
-      <div class="editor-actions">
-        <Button variant="secondary" size="sm" onclick={() => (editorOpen = false)}>
-          Close
-        </Button>
-        <Button variant="primary" size="sm" loading={savingConfig} onclick={handleSaveConfig}>
-          {#if !savingConfig}
-            <Icon name="shield-check" size={14} />
-          {/if}
-          {savingConfig ? 'Saving & verifying…' : 'Save & Verify to SD Card'}
-        </Button>
-      </div>
-    </div>
-  {/if}
-</Modal>
-
 <style>
   .collection {color:var(--ink)}
   .scope {display:flex;gap:2px;border-radius:10px;padding:3px;background:var(--rail)}
@@ -694,11 +469,11 @@
   h2,h3 {font-size:20px;letter-spacing:-.025em;margin:0;font-weight:680;line-height:1.25}
   .library-tools,.find,.art-action,.actions,.section-head,.item-row,.item-title-row {display:flex;align-items:center;gap:10px}
   .library-tools {gap:12px;flex-wrap:wrap;margin:0 0 24px}
-  .find,select,.art-action {box-sizing:border-box;font:inherit;font-size:14px;color:inherit;height:39px;border-radius:9px;padding:0 12px;border:1px solid var(--rule);background:var(--paper)}
+  .find,.art-action {box-sizing:border-box;font:inherit;font-size:14px;color:inherit;height:39px;border-radius:9px;padding:0 12px;border:1px solid var(--rule);background:var(--paper)}
   .find {flex:1;min-width:195px;color:var(--note);background:var(--bg-subtle)}
   .find input {appearance:none;background:transparent;width:100%;min-width:0;color:var(--ink);font:inherit;border:0;padding:0;outline:0;box-shadow:none}
   .find:focus-within,.book:focus-visible {outline:2px solid var(--accent);outline-offset:3px}
-  select,.art-action {cursor:pointer;font-weight:550}
+  .art-action {cursor:pointer;font-weight:550}
   .art-action {color:var(--accent);border-color:transparent}
   .art-action:hover {background:var(--bg-subtle)}
   .shelf,.item-list {list-style:none;padding:0;margin:0}
@@ -736,76 +511,5 @@
   .mini {width:40px;height:40px;object-fit:contain;border-radius:5px}
   .section-head {justify-content:space-between;margin-bottom:12px;flex-wrap:wrap}
   .row-icon {color:var(--accent)}
-  @media(max-width:1000px){.shelf {grid-template-columns:repeat(auto-fill,minmax(113px,1fr));gap:20px 16px}.library-tools {gap:7px}.find,select,.art-action {padding-inline:9px;font-size:13px}}
-  .editor-stack {
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
-  }
-
-  .quick-settings {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    padding: 10px 12px;
-    border-radius: 10px;
-    background: var(--bg-subtle);
-    border: 1px solid var(--border-subtle);
-  }
-
-  .setting-row {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 12px;
-    padding: 6px 0;
-    border-top: 1px solid var(--border-subtle);
-  }
-
-  .setting-row:first-of-type {
-    border-top: none;
-    padding-top: 0;
-  }
-
-  .setting-copy {
-    flex: 1;
-  }
-
-  .setting-label {
-    font-weight: 600;
-    font-size: 13px;
-    cursor: pointer;
-  }
-
-  .setting-ctrl {
-    flex-shrink: 0;
-  }
-
-  .raw-details {
-    border-top: none;
-    padding-top: 0;
-  }
-
-  .raw-details summary {
-    margin-bottom: 8px;
-  }
-
-  .raw-editor {
-    width: 100%;
-    min-height: 220px;
-    padding: 10px;
-    border-radius: 10px;
-    border: 1px solid var(--border);
-    background: var(--bg-input);
-    color: var(--text);
-    font-size: 12px;
-    line-height: 1.45;
-    resize: vertical;
-  }
-
-  .editor-actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: 8px;
-  }
+  @media(max-width:1000px){.shelf {grid-template-columns:repeat(auto-fill,minmax(113px,1fr));gap:20px 16px}.library-tools {gap:7px}.find,.art-action {padding-inline:9px;font-size:13px}}
 </style>

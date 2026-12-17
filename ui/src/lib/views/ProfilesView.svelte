@@ -1,4 +1,6 @@
 <script lang="ts">
+  import {invoke} from '@tauri-apps/api/core';
+  import type {Save} from '../consoleSaves';
   import { onDestroy } from 'svelte';
   import type { Snippet } from 'svelte';
   import { titleId, playStats, duration, portraitSets, readSet, writeSet, readPhoto, writePhoto, thumbnail, playerTitles, separateSaves } from '../players';
@@ -120,6 +122,33 @@
   let txFromUid8 = $state('owner001');
   let txToUid8 = $state('');
   let txMoveFile = $state(false);
+  let snapshot = $state('');
+  let txName = $state('');
+  let consoleFiles=$state<Save[]|null>(null);
+  const linkedArchives=$derived.by(()=>{
+    const linked=new Map<string,string>();
+    for(const title of titles){
+      if(!title.active || inventory?.active3dsOwners.filter(row=>titleId(row.titleIdHex)===title.id).length!==1)continue;
+      const files=consoleFiles?.filter(f=>f.kind==='encrypted' && f.title_id===title.id);
+      if(files?.length===1)linked.set(title.id,files[0].path);
+    }
+    return linked;
+  });
+  const backupPaths=$derived([...linkedArchives.values(),...ds.map(f=>f.path),...(selected?.ctr_3ds_title_ids??[]).map(id=>'_aura/p/'+selected!.profile.uid8+'/3ds/'+id)]);
+  const liveUid=$derived(inventory?.active3dsOwners.find(a=>titleId(a.titleIdHex)===snapshot.toUpperCase())?.ownerUid);
+  const eligible=$derived(inventory?.items.filter(i=>i.profile.uid8!==txFromUid8 && (!snapshot ||
+    (liveUid && i.profile.uid8!==liveUid && !i.ctr_3ds_title_ids.some(id=>titleId(id)===snapshot.toUpperCase()))))??[]);
+  async function sendSnapshot(){
+    if(!snapshot||blocked||!eligible.some(i=>i.profile.uid8===txToUid8))return;
+    busy=true;errorMsg=successMsg=null;
+    try{
+      await invoke('transfer_profile_snapshot',{cardPath,fromUid:txFromUid8,toUid:txToUid8,title:snapshot,moving:txMoveFile});
+      transferOpen=false;
+      successMsg=(txMoveFile?'Moved':'Copied')+' the verified snapshot to '+profileLabelForUid(txToUid8)+'. The live game is unchanged.';
+      await reloadProfiles();onChanged?.();
+    }catch(e){errorMsg=String(e)}
+    finally{await releaseBusyOrTrackUnresolved()}
+  }
 
 
   // Quarantined 3DS HOME Menu save assignment map (dirName -> uid8)
@@ -313,10 +342,12 @@
     finally { await releaseBusyOrTrackUnresolved(); }
   }
 
-  function startTransfer(game?: LibraryItem) {
+  function startTransfer(game?: LibraryItem, stored='') {
     if (!inventory || !selected || blocked) return;
     txFromUid8 = selected.profile.uid8;
-    txToUid8 = inventory.items.find(i => i.profile.uid8 !== txFromUid8)?.profile.uid8 ?? '';
+    snapshot=stored;
+    txName=game?.name||stored;
+    txToUid8=eligible[0]?.profile.uid8??'';
     txRomRelPath = game?.path ?? '';
     txGameCode = game?.code ?? '';
     txMoveFile = false;
@@ -455,7 +486,7 @@
       {#if !inventory}<Button onclick={reloadProfiles}>Try again</Button>{/if}
     </div>
   {/if}
-  {#if consoleCard}<ConsoleSaves {cardPath} {items} profiles={inventory} bind:busy disabled={blocked}/>{/if}
+  {#if consoleCard}<ConsoleSaves bind:saves={consoleFiles} {cardPath} {items} profiles={inventory} bind:busy disabled={blocked}/>{/if}
   {#if loading && !inventory}<div class="row"><Spinner/>Reading players…</div>{/if}
   {#if inventory}
     {#if inventory.pendingSwapJournal}
@@ -529,21 +560,37 @@
         {/key}
       </section>
       <section>
-        <h3>{selected.profile.displayName}’s saves</h3>
+        <div class="row"><h3 class="grow">{selected.profile.displayName}’s saves</h3>
+          {#if backupPaths.length>1}<CopySave source={{cardPath}} paths={backupPaths} encrypted={linkedArchives.size>0} bind:busy disabled={blocked||loadingCard} label={`Back up ${backupPaths.length} saves to Mac…`}/>{/if}
+        </div>
+        <details>
+          <summary>How profile saves work</summary>
+          <p>Back up to Mac keeps a separate copy. Copy gives another player their own progress. Move transfers the save after verification. The two profiles won’t sync.</p>
+          <p>For DS games the owner’s save usually sits beside the game. Aura gives other players their own save files on this card.</p>
+          {#if consoleCard}<p>3DS games have one live save per title. Start supported games through Aura so it can switch snapshots. Some titles share progress. A saved snapshot can be older than the live game.</p>
+          <p>Profile backups include matched DS saves, stored snapshots and encrypted archives linked to this player. Use Browse saves to find unassigned files. For portable copies of recent progress, use Checkpoint on the 3DS. Encrypted archives depend on the original system.</p>{/if}
+        </details>
         {#if loadingCard}<p role="status">Matching saves to games…</p>{/if}
         {#if error}<div class="notice warn">{error}<Button onclick={onChanged}>Try again</Button></div>{/if}
         {#if titles.length}<h4>Nintendo 3DS</h4>{/if}
         {#each titles as title}
           {@const item = items.find(i => i.id === title.id)}
+          {@const livePath = linkedArchives.get(title.id)}
           {@const stored = selected.ctr_3ds_title_ids.find(id => titleId(id) === title.id)}
           <div class="row save">
             <span class="cover">{#if item}<DisplayCover {item}/>{:else}<Icon name="save"/>{/if}</span>
             <div class="grow"><strong>{item?.name ?? '3DS save'}</strong><small>{item?.caption || title.id}</small></div>
             <span class="status">{title.active ? title.copy ? 'Live + saved copy' : 'Live on console' : 'Saved copy'}</span>
-            {#if stored}<CopySave source={{cardPath}} paths={['_aura/p/'+selected.profile.uid8+'/3ds/'+stored]} bind:busy disabled={blocked}/>{/if}
+            {#if stored}
+              <CopySave source={{cardPath}} paths={['_aura/p/'+selected.profile.uid8+'/3ds/'+stored]} label="Back up snapshot…" bind:busy disabled={blocked}/>
+              {#if stored.length===16 && profileCount>1}<Button disabled={blocked} onclick={()=>startTransfer(item,stored)}>Copy or move…</Button>{/if}
+            {/if}
+            {#if livePath}
+              <CopySave source={{cardPath}} paths={[livePath]} encrypted label={stored?"Archive live save…":"Archive to Mac…"} bind:busy disabled={blocked}/>
+            {/if}
           </div>
         {/each}
-        {#if titles.length}<p>Open Browse saves for encrypted copies. Use Aura or Checkpoint on the 3DS to back up live progress.</p>{/if}
+        {#if titles.length}<p>Archives are encrypted and tied to this console. Use Checkpoint on the 3DS for a portable backup. Only stored Aura snapshots can transfer between profiles.</p>{/if}
         {#if ds.length || selected.nds_save_count}<h4>Nintendo DS</h4>{/if}
         {#each ds as file}
           <div class="row save">
@@ -551,7 +598,7 @@
             <div class="grow"><strong>{file.game?.name ?? file.path.split('/').pop()}</strong><small>{file.path}</small></div>
             <CopySave source={{cardPath}} paths={[file.path]} bind:busy disabled={blocked || loadingCard}/>
             {#if file.game && profileCount > 1}
-              <Button disabled={blocked || loadingCard} onclick={() => startTransfer(file.game)}>Transfer…</Button>
+              <Button disabled={blocked || loadingCard} onclick={() => startTransfer(file.game)}>Copy or move…</Button>
             {/if}
           </div>
         {/each}
@@ -635,22 +682,35 @@
   {/if}
 </Modal>
 
-<Modal open={transferOpen} locked={busy} title="Transfer DS save" onclose={() => transferOpen = false}>
+<Modal open={transferOpen} locked={busy} title={snapshot?"Transfer 3DS snapshot":"Transfer DS save"} onclose={() => transferOpen = false}>
   {#if transferOpen && inventory}
     <div class="editor">
       <div class="row">
         <label class="grow">From<input disabled value={selected?.profile.displayName}/></label>
         <label class="grow">To<select bind:value={txToUid8}>
-          {#each inventory.items.filter(i => i.profile.uid8 !== txFromUid8) as i}<option value={i.profile.uid8}>{i.profile.displayName}</option>{/each}
+          {#each eligible as i}<option value={i.profile.uid8}>{i.profile.displayName}</option>{/each}
         </select></label>
       </div>
+      {#if txName}<strong>{txName}</strong>{/if}
+      {#if snapshot}
+        <p>Only the stored snapshot will be transferred. It may be older than the live save. The live game stays on the console.</p>
+        {#if !eligible.length}<p class="notice warn">No empty profile slot available. Check who owns the live save in Aura. Existing 3DS saves cannot be overwritten here.</p>{/if}
+      {:else}
+      <details open={!txName}><summary>Game details</summary>
       <label>DS game path on this card<input placeholder="Games/MyGame.nds" bind:value={txRomRelPath}/></label>
       <label>Game code<input placeholder="AMCE" maxlength="8" bind:value={txGameCode}/></label>
-      <label class="check"><input type="checkbox" bind:checked={txMoveFile}/> Move the save and remove the source after verification</label>
-      <p>{txMoveFile ? 'The original will be removed.' : 'The original will stay with this player.'} Any existing destination save will be archived before replacement.</p>
+      </details>
+      {/if}
+      <label class="check"><input type="radio" bind:group={txMoveFile} value={false}/> Copy · Keep the original with this player</label>
+      <label class="check"><input type="radio" bind:group={txMoveFile} value={true} disabled={!!snapshot&&liveUid===txFromUid8}/> Move · Remove from the source profile after verification</label>
+      {#if snapshot}
+        <p>{liveUid===txFromUid8?'The current live player’s snapshot can only be copied.':'A move retains an archived copy on the card.'}</p>
+      {:else}
+      <p>Lens archives any different save the receiving player already has before replacing it.</p>
+      {/if}
       {#if errorMsg}<div class="notice danger" role="alert">{errorMsg}</div>{/if}
       <footer class="row"><span class="grow"></span><Button disabled={busy} onclick={() => transferOpen = false}>Cancel</Button>
-        <Button variant={txMoveFile ? 'danger' : 'primary'} disabled={blocked || !txRomRelPath || !txGameCode || !txToUid8} onclick={handleTransferSave}>{txMoveFile ? 'Move save' : 'Copy save'}</Button>
+        <Button variant={txMoveFile ? 'danger' : 'primary'} disabled={blocked || (!snapshot&&(!txRomRelPath||!txGameCode)) || !txToUid8} onclick={snapshot?sendSnapshot:handleTransferSave}>{txMoveFile ? 'Move save' : 'Copy save'}</Button>
       </footer>
     </div>
   {/if}
@@ -690,7 +750,8 @@
   .person:hover,.choice:hover,.arrow:hover {border-color:var(--accent)}
   .person[aria-pressed=true],.choice[aria-pressed=true] {border-color:var(--accent);box-shadow:0 0 0 1px var(--accent);background:color-mix(in srgb,var(--accent) 8%,var(--paper))}
   .person[aria-pressed=true] small,.status {color:var(--accent);font-weight:600}
-  .save {border-bottom:1px solid var(--rule);padding:11px 0}
+  .save {flex-wrap:wrap;border-bottom:1px solid var(--rule);padding:11px 0}
+  .save .grow {min-width:125px}
   .save small {font:12px ui-monospace,Menlo,monospace}
   .cover {display:grid;place-items:center;width:44px;height:44px;border-radius:7px;flex-shrink:0;background:var(--rail)}
   .status {font-size:13px}
@@ -701,7 +762,7 @@
   .editor {gap:14px}
   .identity {padding:0 6px}
   label {display:grid;gap:6px;font-size:13px;font-weight:600}
-  input:not([type=checkbox],[hidden]),select {font:inherit;font-weight:500;min-width:0;border-radius:8px;color:inherit;background:var(--paper);border:1px solid var(--rule);padding:8px 10px;height:38px}
+  input:not([type=checkbox],[type=radio],[hidden]),select {font:inherit;font-weight:500;min-width:0;border-radius:8px;color:inherit;background:var(--paper);border:1px solid var(--rule);padding:8px 10px;height:38px}
   input[hidden] {display:none}
   .chooser {background:color-mix(in srgb,var(--rail) 67%,var(--paper));border-radius:16px;padding:14px 18px}
   .chooser .row {gap:6px}

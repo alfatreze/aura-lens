@@ -11,7 +11,7 @@ use aura_lens_core::{
     inspect_profiles as core_inspect_profiles, list_save_backups as core_list_save_backups,
     preview_save_restore as core_preview_save_restore, validate_editable_config_path,
 };
-use aura_lens_ops::console_saves;
+use aura_lens_ops::{console_saves, homebrew};
 use aura_lens_ops::artwork::{
     ArtCompileReport, ArtCompileRequest, SyncBoxArtReport, compile_dual_target_art,
     sync_sd_box_art as ops_sync_sd_box_art,
@@ -286,6 +286,49 @@ async fn inspect_card(
             "Timed out scanning '{path_for_err}' — the SD card reader may be stalled or unresponsive. Try unplugging and re-inserting the SD card, then click Re-scan."
         )),
     }
+}
+
+#[derive(Default)]
+struct PendingApp(Mutex<Option<homebrew::Review>>);
+
+#[tauri::command]
+async fn community_apps(app: AppHandle, force: bool) -> Result<homebrew::Catalog, String> {
+    homebrew::catalog(&app_cache_dir(&app)?, force).await
+}
+
+#[tauri::command]
+async fn community_page(app: AppHandle, slug: String) -> Result<(), String> {
+    homebrew::open_page(&app_cache_dir(&app)?, &slug)
+}
+
+#[tauri::command]
+async fn review_homebrew(
+    app: AppHandle, jobs: tauri::State<'_, ActiveVolumeJobs>, pending: tauri::State<'_, PendingApp>,
+    card_path: String, slug: String, file: String,
+) -> Result<serde_json::Value, String> {
+    let cache = app_cache_dir(&app)?;
+    let root = PathBuf::from(&card_path);
+    let review = run_tracked_async_job(&jobs, &card_path, "review_homebrew", None, async move {
+        tokio::time::timeout(Duration::from_secs(90), homebrew::prepare(&cache, &root, &slug, &file))
+            .await.map_err(|_| "Download timed out. Try again.")?
+    }).await?;
+    let result = serde_json::to_value(&review).map_err(|e| e.to_string())?;
+    *pending.0.lock().map_err(|_| "Release review unavailable")? = Some(review);
+    Ok(result)
+}
+
+#[tauri::command]
+async fn apply_homebrew(
+    app: AppHandle, jobs: tauri::State<'_, ActiveVolumeJobs>, pending: tauri::State<'_, PendingApp>,
+    card_path: String, token: String,
+) -> Result<Option<String>, String> {
+    let journal = app_journal_dir(&app)?;
+    let root = PathBuf::from(&card_path);
+    let review = pending.0.lock().map_err(|_| "Release review unavailable")?
+        .take().ok_or("Check the release again.")?;
+    run_tracked_blocking_job(&jobs, &card_path, "apply_homebrew", None, move || {
+        review.apply(&root, &token, &journal)
+    }).await
 }
 
 #[tauri::command]
@@ -1014,6 +1057,17 @@ async fn delete_profile(
 }
 
 #[tauri::command]
+async fn transfer_profile_snapshot(
+    jobs: tauri::State<'_, ActiveVolumeJobs>, card_path: String,
+    from_uid: String, to_uid: String, title: String, moving: bool,
+) -> Result<(), String> {
+    let root = PathBuf::from(&card_path);
+    run_tracked_blocking_job(&jobs, &card_path, "transfer_profile_snapshot", None, move || {
+        aura_lens_ops::snapshots::transfer(&root, &from_uid, &to_uid, &title, moving)
+    }).await
+}
+
+#[tauri::command]
 async fn transfer_profile_ds_save(
     jobs: tauri::State<'_, ActiveVolumeJobs>,
     card_path: String,
@@ -1081,12 +1135,14 @@ async fn reveal_in_finder(path: String) -> Result<(), String> {
 pub fn run() {
     tauri::Builder::default()
         .manage(ActiveVolumeJobs::default())
+        .manage(PendingApp::default())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             get_builtin_pack,
             get_builtin_packs,
             list_volumes,
             inspect_card,
+            community_apps, community_page, review_homebrew, apply_homebrew,
             check_3ds_software_status,
             check_upstream_releases,
             stage_local_uf2,
@@ -1134,6 +1190,7 @@ pub fn run() {
             create_profile,
             update_profile,
             delete_profile,
+            transfer_profile_snapshot,
             transfer_profile_ds_save,
             resolve_quarantined_save,
         ])

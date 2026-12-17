@@ -46,12 +46,15 @@ const output = await build({
   plugins: [svelte({ preprocess: { script({content,filename}) {
     if (filename.endsWith('/AirSyncView.svelte')) return {code:content + airFixture};
     if (filename.endsWith('/ProfilesView.svelte')) return {code:content + "inventory = (globalThis as any).__players; if ((globalThis as any).__edit) { openEditor(inventory!.items[0].profile); browsingSet = (globalThis as any).__setIndex ?? 0; }"};
+    if (filename.endsWith('/SoftwareView.svelte')) return {code:content + "page=(globalThis as any).__page||'main';"};
     if (filename.endsWith('/App.svelte')) return {code:content + fixture};
   } } }), {
     name: 'workbench-fixtures', enforce: 'pre',
     resolveId(id) { if (id === entry) return '\0' + entry; },
     load(id) {
       if (id === '\0' + entry) return [
+        "export {community} from '/src/lib/community.ts'",
+        "export {editValue, currentValue} from '/src/lib/cardFiles.ts'",
         "export {default as LibraryArtwork} from '/src/lib/views/LibraryArtwork.svelte'",
         "export {playStats, duration, portraitSets, playerTitles, separateSaves, readSet, writeSet} from '/src/lib/players.ts'",
         "export {inGroup, libraryItems} from '/src/lib/library.ts'",
@@ -69,7 +72,7 @@ const output = await build({
 const file = resolve('node_modules/.workbench-' + process.pid + '.mjs');
 await writeFile(file, output.output[0].code);
 try {
-  const { playStats, duration, portraitSets, playerTitles, separateSaves, readSet, writeSet, inspectProfiles, App, LibraryArtwork, inGroup, libraryItems, AirSync, receiverAddress, codeDigits, transferIssue, inspectCard, browseCard, listVolumes, preferredVolume, device, backupTask, runBackupCard, proposePlansForCard } = await import(pathToFileURL(file));
+  const { community, editValue, currentValue, playStats, duration, portraitSets, playerTitles, separateSaves, readSet, writeSet, inspectProfiles, App, LibraryArtwork, inGroup, libraryItems, AirSync, receiverAddress, codeDigits, transferIssue, inspectCard, browseCard, listVolumes, preferredVolume, device, backupTask, runBackupCard, proposePlansForCard } = await import(pathToFileURL(file));
   const volumes = await listVolumes();
   async function screen(name, view = 'overview', override = null, action = null, step = 0, completed = false) {
     const path = volumes.find(v => v.name === name).path;
@@ -186,16 +189,33 @@ try {
   const softScreen = view => render(App,{props:{card:{path:path('N3DS'),report:softwareReport,volumes},view}}).body
     .replace(/<!--.*?-->/gs,'').replace(/<dialog.*?<\/dialog>/gs,'');
   const software = softScreen('software');
-  assert.match(software,/On this card/);
-  assert.match(software,/Luma3DS v13.1 · GodMode9 v2.1/);
-  assert.match(software,/2 of 6 apps detected/);
-  assert.match(software,/Aura.*Homebrew Launcher/s);
-  assert.doesNotMatch(software,/Compare|Re-run Move|Card diagnostics|Export PNG|Preview cleanup/);
-  assert.equal((software.match(/class="software-row/g)??[]).length,3);
+  assert.match(software,/Aura.*Homebrew.*2 of 6 essentials detected.*System setup/s);
+  assert.doesNotMatch(software,/Compare|Re-run Move|Card diagnostics|Export PNG|Preview cleanup|GodMode9 v/);
+  assert.equal((software.match(/class="choice /g)??[]).length,3);
   assert.match(softScreen('files'),/Card tools.*Check storage/s);
+  assert.match(await screen('PICO','software'),/Homebrew.*Startup menus/s);
+  globalThis.__page='system';
+  assert.match(softScreen('software'),/Luma3DS v13.1 · GodMode9 v2.1.*Guided setup.*2 of 6 apps detected/s);
   assert.match(await screen('PICO','software'),/On this card.*Pico-Launcher.*Other startup menus.*AKMenu-Next/s);
   assert.match(await screen('N3DS','software'),/Guided setup/);
-  assert.match(await screen('N3DS', 'files'), /Configuration files.*Luma3DS Configuration.*GodMode9.firm/s);
+  globalThis.__page='apps';
+  assert.match(softScreen('software'),/Essentials.*Checkpoint.*restore game saves.*FTPD.*Universal-Updater.*Anemone3DS.*FBI.*Homebrew Launcher/s);
+  assert.doesNotMatch(softScreen('software'),/Luma3DS|GodMode9|Guided setup/);
+  delete globalThis.__page;
+  const demo={title:'Demo',slug:'demo',systems:['3DS','DS'],ids:[12345],files:['Demo.3dsx','Demo.nds'],categories:['utility']};
+  const empty={homebrew:[],games:[],installed_paths:{'00303900':'p'}};
+  assert.ok(community([demo],softwareReport,empty).find(a=>a.slug==='demo').home);
+  const flashApps=community([demo],{target:'dspico_sd'},{...empty,homebrew:[{kind:'ds_homebrew',rel_path:'Homebrew/Demo.nds',name:'Demo'}]});
+  assert.equal(flashApps.length,1);
+  assert.deepEqual(flashApps[0].files,['Demo.nds']);
+  assert.ok(flashApps[0].local&&!flashApps[0].home);
+  assert.match(await screen('N3DS', 'files'), /Settings.*Luma3DS settings.*Files on this card.*Recovery backups.*System memory backup.*GodMode9.firm/s);
+  assert.match(playerView,/How profile saves work.*Back up snapshot/s);
+  const ini='[boot]\r\nshow_nand = 1 ; keep this comment\r\n';
+  assert.equal(editValue(ini,'show_nand','0'),ini.replace('= 1','= 0'));
+  assert.equal(currentValue(ini,{key:'show_nand'}),'1');
+  assert.throws(()=>editValue(ini+ini,'show_nand','0'));
+  assert.throws(()=>editValue(ini,'unknown','1'));
   assert.doesNotMatch(consoleView, /Lumen Switcher/);
   assert.match(await screen('PICO'), /Startup/);
   for (const name of ['UNTITLED', 'ARCHIVE']) {
