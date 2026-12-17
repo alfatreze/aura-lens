@@ -40,7 +40,7 @@
   import Modal from './lib/ui/Modal.svelte';
   import Spinner from './lib/ui/Spinner.svelte';
   import Shortcuts from './lib/views/Shortcuts.svelte';
-  import { auraVersion, highlights, updateSummary, type LauncherFile } from './lib/auraUpdate';
+  import { auraVersion, updateSummary, type LauncherFile } from './lib/auraUpdate';
   import AuraChanges from './lib/ui/AuraChanges.svelte';
   import CardOverview from './lib/views/CardOverview.svelte';
   import BrowseCardView from './lib/views/BrowseCardView.svelte';
@@ -693,7 +693,7 @@
     try {
       await stageAura3dsToSd(selectedPath,report.root_token,launchers.map(f=>f.path+':'+f.status));
       await selectCard(selectedPath, targetOverride);
-      auraStageNotice = `Aura ${auraVersion} copied and verified. Install Aura.cia on the 3DS to update the HOME Menu app.`;
+      auraStageNotice = `Aura ${auraVersion} copied and verified. Open Aura on the 3DS. For a first install or a build before DEV 2, use FBI → SD → cias → Aura.cia.`;
 
     } catch (err) {
       auraStageError = err instanceof Error ? err.message : String(err);
@@ -811,7 +811,7 @@
           {#each pages as tab}
             {#if tab !== 'switcher' || canUseSwitcher}
               <button class:chosen={activeTab === tab} aria-current={activeTab === tab ? 'page' : undefined}
-                onclick={() => handleOpenBrowse(tab)}>{tabs[tab]}{#if tab==='software' && report.target==='nintendo_3ds' && auraUpdate.available}<span class="alert-count" aria-label="Aura update available">1</span>{/if}{#if tab === 'overview' && report.warnings.length && activeTab !== tab}<span class="alert-count" aria-label={report.warnings.length + ' alerts'}>{report.warnings.length}</span>{/if}</button>
+                onclick={() => handleOpenBrowse(tab)}>{tabs[tab]}{#if tab==='software' && report.target==='nintendo_3ds' && auraUpdate.attention}<span class="alert-count" aria-label="Aura update available">1</span>{/if}{#if tab === 'overview' && report.warnings.length && activeTab !== tab}<span class="alert-count" aria-label={report.warnings.length + ' alerts'}>{report.warnings.length}</span>{/if}</button>
             {/if}
           {/each}
         </nav>
@@ -884,10 +884,10 @@
       {/key}
     {:else if !selectedPlan && activeTab === 'overview' && canUseBrowse}
       {#key selectedPath}
-        {#if report.target==='nintendo_3ds' && auraUpdate.available}
+        {#if report.target==='nintendo_3ds' && auraUpdate.attention}
           <div class="aura-alert">
             <img src="/previews/aura-3ds.svg" alt="" />
-            <div><strong>Aura update available · {auraVersion}</strong><p>{highlights}</p></div>
+            <div><strong>Aura {auraUpdate.available?'update available':auraUpdate.label} · {auraVersion}</strong><p>{auraUpdate.detail}</p></div>
             <Button disabled={busy} onclick={()=>confirmAura=true}>Review update</Button>
           </div>
         {/if}
@@ -1021,7 +1021,7 @@
   <p>Copy Aura and its DS bridge to <strong>{targetName}</strong>?</p>
   <p class="mono">{selectedPath}</p>
   <p>Matching Aura files may be replaced. Keep a backup before you continue.</p>
-  <Button variant="primary" disabled={busy||checkingLaunchers||auraUpdate.blocked||launchers.some(f=>f.status==='unknown')||!launchers.length} onclick={stageAura}>Copy Aura to {targetName}</Button>
+  <Button variant="primary" disabled={busy||checkingLaunchers||auraUpdate.blocked||launchers.some(f=>f.status==='unknown')||!launchers.length} onclick={stageAura}>{auraUpdate.pending||auraUpdate.restart||auraUpdate.current?'Copy again to':'Copy Aura to'} {targetName}</Button>
 </Modal>
 
 <Modal open={packOpen} title="Tau Omega Target Pack Manifests (D-029)" onclose={() => (packOpen = false)}>

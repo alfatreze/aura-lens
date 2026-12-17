@@ -1,10 +1,11 @@
 <script lang="ts">
   import { tick } from 'svelte';
   import {pendingReceipt, acknowledgeReceipt, awaitReceipt} from '../receipt';
-  import { pickFolder, pickPushFile, previewTransfer, pushEffectPackTo3ds, pushFileTo3ds } from '../api';
+  import { auraVersion, auraBuild } from '../auraUpdate';
+  import { invoke, pickFolder, pickPushFile, previewTransfer, pushEffectPackTo3ds, pushFileTo3ds } from '../api';
   import { labels, validSecureKey, secureAddress, transferIssue } from '../transfer';
   import { formatBytes, type ProgressEvent, type PushReport, type TransferPreview } from '../types';
-  import {sharedAir,clearAir} from '../airSession';
+  import {sharedAir,clearAir,useAir} from '../airSession';
   import AirPairing from '../ui/AirPairing.svelte';
   import Icon from '../ui/Icon.svelte';
   import Shortcuts from './Shortcuts.svelte';
@@ -29,6 +30,23 @@
   let step = $state<Step>('choose');
   let heading = $state<HTMLElement>();
   let checking = $state(false);
+  const remoteBuild=$derived($sharedAir?.auraBuild);
+  let updateMessage=$state(''), updateError=$state(''), sendingUpdate=$state(false);
+  async function sendUpdate(){
+    const pair=useAir();
+    if(!pair||!pair.auraBuild||pair.auraBuild>=auraBuild||copying||checking||$pendingReceipt)return;
+    const dest=pair.host;
+    updateMessage=updateError='';
+    sendingUpdate=copying=true;
+    try{
+      await awaitReceipt('file',async()=>{
+        await invoke<void>('send_aura_update',{hostPort:dest,pairingCode:pair.key});
+        return true;
+      });
+      updateMessage='Delivered to '+dest+'. Close Air Sync on the 3DS and review the update in Aura.';
+    }catch(e){updateError=String(e)}
+    finally{sendingUpdate=copying=false}
+  }
   let fileError = $state('');
   let file = $state<(TransferPreview & { path: string; name: string }) | null>(null);
   let address = $state('');
@@ -144,7 +162,7 @@
       </div>
       <p>Sync players, manage homebrew or send files to your 3DS.</p>
       {#if $sharedAir}
-        <div class="quick"><span>{$sharedAir.info} · {$sharedAir.host}</span><button onclick={clearAir}>Clear shared key</button></div>
+        <div class="quick"><span>{$sharedAir.info} · {$sharedAir.host}</span><button disabled={copying} onclick={clearAir}>Clear shared key</button></div>
       {:else}
         <button class="link" disabled={copying||checking} aria-expanded={pairOpen} onclick={()=>{pairOpen=!pairOpen;pairKey=''}}><Icon name="wifi"/>{pairOpen?'Close pairing':'Pair once for multiple tasks'}</button>
         {#if pairOpen}
@@ -183,6 +201,23 @@
     {#if fileError}
       <div class="notice danger" role="alert">Couldn’t prepare this selection. {fileError}</div>
     {/if}
+    <section class="update-row">
+      <img src="/previews/aura-3ds.svg" width="48" height="48" alt=""/>
+      <div><strong>Aura {auraVersion}</strong>
+        <p>{!$sharedAir?'Pair to check the HOME Menu version.':
+          remoteBuild==null?'This receiver cannot report its version. Check Aura on the SD card.':
+          !remoteBuild?'Open Aura from the HOME Menu and pair again.':
+          remoteBuild===auraBuild?'Up to date on this 3DS.':
+          remoteBuild>auraBuild?'Your console has a newer build.':'Build '+remoteBuild+' is running. A signed update is available.'}</p>
+        {#if updateMessage}<p role="status">{updateMessage}</p>{/if}
+        {#if updateError}<p class="notice danger" role="alert">{updateError}</p>{/if}
+      </div>
+      {#if !$sharedAir || (remoteBuild && remoteBuild<auraBuild)}
+      <button disabled={checking||copying||!!$pendingReceipt} onclick={()=>{
+        if($sharedAir)void sendUpdate();else{pairOpen=true;heading?.focus()}
+      }}>{sendingUpdate?'Accept on 3DS…':$sharedAir?'Send update':'Pair to check'}</button>
+      {/if}
+    </section>
     <ProfileSync {volumes} air bind:busy={copying} disabled={checking} {onChanged}/>
     <ConsoleSaves bind:busy={copying}/>
     <div class="tip">
@@ -304,6 +339,10 @@
 {/if}
 
 <style>
+  .update-row{display:flex;align-items:center;gap:14px;padding:16px;border:1px solid var(--rule);border-radius:16px}
+  .update-row div{flex:1}
+  .update-row p{margin:4px 0 0;color:var(--note);font-size:14px}
+  .update-row button{color:var(--accent);font-weight:650}
   button {display:inline-flex;gap:10px;justify-content:center;align-items:center;font:inherit;background:none;border:0;color:inherit;padding:0;cursor:pointer;font-weight:600;min-height:42px}
   button:disabled {opacity:.55;cursor:default}
   h1,h2,p {margin:0}

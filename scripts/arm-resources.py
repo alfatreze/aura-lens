@@ -23,6 +23,7 @@ BRIDGE_SOURCES = {
 FILES = {
     "Aura.3dsx": (AURA, "Aura.3dsx"),
     "Aura.cia": (AURA, "Aura.cia"),
+    "Aura.aup": (AURA, "Aura.aup"),
     BRIDGE: (AURA, "twl-bridge/" + BRIDGE),
     "AuraProbe.nds": (AURA, "ds-probe/AuraProbe.nds"),
     "LAUNCHER.nds": (LITE, "LAUNCHER.nds"),
@@ -82,6 +83,9 @@ def refresh(manifest):
         })
         if name == BRIDGE:
             rows[-1].update(bridge_provenance(True))
+    if builds["Aura.aup"][512:] != builds["Aura.cia"]:
+        raise SystemExit("DEV update package does not match the CIA")
+    subprocess.run(["python3", AURA/"updater/package.py", "--verify"],cwd=AURA,check=True)
     for name, data in builds.items():
         path = PACKS / "ds" / name
         if path.is_symlink():

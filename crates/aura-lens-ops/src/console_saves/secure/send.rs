@@ -18,6 +18,7 @@ fn rejection(status: u8) -> Option<&'static str> {
         }
         4 => "Transfer declined or approval timed out on the 3DS.",
         5 => "Aura could not verify or store this file. Check the file and SD card.",
+        8 => "Open the HOME Menu version of Aura and check whether it already has this update.",
         6 => {
             "Aura has pending files. Finish the current effect pack or close Secure Air Sync and review pending CIA installs."
         }

@@ -9,7 +9,7 @@
   import Button from '../ui/Button.svelte';
   import Icon from '../ui/Icon.svelte';
   import SoftwareArt from '../ui/SoftwareArt.svelte';
-  import {auraVersion, fileLabels, highlights, updateSummary, type LauncherFile} from '../auraUpdate';
+  import {auraVersion, fileLabels, updateSummary, type LauncherFile} from '../auraUpdate';
   let {report,inventory,files,checkingLaunchers,plans,aura,system,status,checking,disabled,busy=$bindable(false),refreshStatus,revision,review,openSystem,onChanged}:{
     files:LauncherFile[];checkingLaunchers:boolean;report:CardReport; inventory:CardInventory|null; plans:ProposedPlan[]; aura?:ProposedPlan; system?:ProposedPlan;
     status:ThreeDsSoftwareStatus|null; checking:boolean; disabled:boolean;busy:boolean; revision:number;
@@ -106,7 +106,7 @@
       <button class="entry" aria-haspopup="dialog" disabled={locked||checkingLaunchers} onclick={reviewLauncher}>
         <img src={aura.previewImage} alt=""/>
         <span><strong>{consoleSD?'Aura':'Aura Lite'}</strong>
-          <small>{consoleSD?('Aura '+auraVersion+' · '+(update.available?highlights:'HOME Menu version unconfirmed.')):'Compared with the Lens bundle · Manage the launcher in Startup.'}</small></span>
+          <small>{consoleSD?('Aura '+auraVersion+' · '+update.detail):'Compared with the Lens bundle · Manage the launcher in Startup.'}</small></span>
         <b>{checkingLaunchers?'Checking…':update.label}</b>
       </button>
       {#if files.length}

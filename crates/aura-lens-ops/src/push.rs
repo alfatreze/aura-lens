@@ -19,6 +19,7 @@ pub enum PushKind {
     CoverBmp = 4,
     EffectJson = 5,
     EffectSprite = 6,
+    AuraUpdate = 7,
 }
 
 impl PushKind {
@@ -133,6 +134,12 @@ pub(crate) fn check_wire_file(kind: PushKind, name: &str, len: u64) -> Result<()
         return Err("Remove spaces at the start of the filename or before a dot.".into());
     }
     let (min, max, limit) = match kind {
+        PushKind::AuraUpdate => {
+            if name != "Aura.aup" {
+                return Err("Invalid update filename.".into());
+            }
+            (1024, (15 << 20) + 512, "15 MiB plus signature")
+        }
         PushKind::Cia => (32, PUSH_MAX_PAYLOAD_BYTES, "4 GiB minus one byte"),
         PushKind::NdsRom => (512, 512 << 20, "512 MiB"),
         PushKind::ThemeJson => (1, 1 << 20, "1 MiB"),
@@ -858,6 +865,21 @@ pub(crate) fn stage_locked(
     outcome
 }
 
+/// This command only sends the authenticated package pinned in this Lens build.
+pub fn send_aura_update(host: &str, key: &str, bundle: &Path) -> Result<(), String> {
+    let addr = normalize_host_port(host)?;
+    let bytes = crate::ds_support::bundled_file(bundle, "Aura.aup")?;
+    let digest = Sha256::digest(&bytes).into();
+    Channel::open(&addr, key)?.send_file(
+        PushKind::AuraUpdate,
+        "Aura.aup",
+        bytes.len() as u64,
+        &digest,
+        &bytes[..],
+        |_, _| {},
+    )
+}
+
 /// Atomically stages Aura.3dsx (`/3ds/Aura/Aura.3dsx`), Aura.cia (`/cias/Aura.cia`),
 /// and AURA_TWL_BRIDGE.nds (`/_aura/AURA_TWL_BRIDGE.nds`) to a 3DS SD card.
 pub fn stage_aura_3ds_to_sd(card_path: &Path, bundle: &Path) -> Result<AuraStageReport, String> {
@@ -869,6 +891,7 @@ pub fn stage_aura_3ds_to_sd(card_path: &Path, bundle: &Path) -> Result<AuraStage
     for (name, rel) in [
         ("Aura.3dsx", "3ds/Aura/Aura.3dsx"),
         ("Aura.cia", "cias/Aura.cia"),
+        ("Aura.aup", "_aura/update/card.aup"),
         ("AURA_TWL_BRIDGE.nds", "_aura/AURA_TWL_BRIDGE.nds"),
     ] {
         files.push((rel, crate::ds_support::bundled_file(bundle, name)?));
@@ -1003,8 +1026,7 @@ pub fn evaluate_aura_sd_status_from_paths(
     if outdated.is_empty() {
         (
             AuraUpdateState::UpToDate,
-            "The SD files match Lens. The HOME Menu installation is unconfirmed."
-                .into(),
+            "The SD files match Lens. The HOME Menu installation is unconfirmed.".into(),
             outdated,
             dsx_match,
             cia_match,
@@ -1013,7 +1035,10 @@ pub fn evaluate_aura_sd_status_from_paths(
     } else {
         (
             AuraUpdateState::UpdateAvailable,
-            format!("Review the Aura files on the SD card: {}.", outdated.join(", ")),
+            format!(
+                "Review the Aura files on the SD card: {}.",
+                outdated.join(", ")
+            ),
             outdated,
             dsx_match,
             cia_match,

@@ -18,10 +18,10 @@
     error=''; checking=true;
     try{
       if(!isTauriRuntime()){error='Open Lens on your Mac to verify this session.';return}
-      const [model,free]=await invoke<[string,number]>('verify_air',{address:dest,key:secret});
+      const [model,free,build]=await invoke<[string,number,number|null]>('verify_air',{address:dest,key:secret});
       if(!live||host!==dest||code!==secret||previous!==$sharedAir)return;
       const name=model==='new3ds'?'New 3DS family':model==='old3ds'?'Original 3DS family':'Nintendo 3DS';
-      shareAir(dest,secret,name+' · '+formatBytes(free)+' free at pairing');
+      shareAir(dest,secret,name+' · '+formatBytes(free)+' free at pairing',build);
     }catch{error='Couldn’t verify this session. Check the key and make sure Aura is ready.'}
     finally{checking=false}
   }

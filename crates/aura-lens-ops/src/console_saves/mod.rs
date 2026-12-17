@@ -461,10 +461,18 @@ fn reader(card: Option<&Path>, connection: Option<(&str, &str)>) -> Result<Reade
 }
 /// Verify the current receiver before sharing a temporary key across tools.
 /// Neither the key nor the endpoint is included in the reply.
-pub fn verify_air(address: &str, key: String) -> Result<(aura_lens_core::ConsoleModel, u64)> {
+pub fn verify_air(
+    address: &str,
+    key: String,
+) -> Result<(aura_lens_core::ConsoleModel, u64, Option<u16>)> {
     let secret = zeroize::Zeroizing::new(key);
     let channel = secure::Channel::open(address, &secret)?;
-    Ok((channel.model()?, channel.free_bytes()?))
+    // Older receivers may close on an unknown opcode. Query last so pairing still succeeds.
+    Ok((
+        channel.model()?,
+        channel.free_bytes()?,
+        channel.aura_build().ok(),
+    ))
 }
 
 pub fn scan(card: Option<&Path>, connection: Option<(&str, &str)>) -> Result<Vec<Save>> {

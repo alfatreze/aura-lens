@@ -1031,7 +1031,7 @@ function makeAura3dsSignaturePlan(
     uiStyle: 'Aura 3D Glass Prism',
     sdSupport: 'All FAT32 SD sizes',
     keyStrength,
-    tradeoffSummary: 'Stages /3ds/Aura/Aura.3dsx and /cias/Aura.cia directly with SHA-256 verification',
+    tradeoffSummary: 'Copies the signed update, Homebrew Launcher app, CIA installer and DS bridge to SD',
     capabilities: [
       { label: 'Glass Prism 3D UI', status: 'yes' },
       { label: '>300 Titles', status: 'yes' },
@@ -1048,7 +1048,7 @@ function makeAura3dsSignaturePlan(
         detail: 'Background worker-thread CIA installs with sleep lock, low-battery gate, read-only orphan audit & encrypted Air Sync.',
       },
     ],
-    whatsInstalled: ['/3ds/Aura/Aura.3dsx', '/cias/Aura.cia', '/_aura/AURA_TWL_BRIDGE.nds'],
+    whatsInstalled: ['/3ds/Aura/Aura.3dsx', '/cias/Aura.cia', '/_aura/update/card.aup', '/_aura/AURA_TWL_BRIDGE.nds'],
     pros: [
       'Stages both Homebrew Launcher (.3dsx) and HOME Menu (.cia) packages in one click',
       'Preserves all existing /Nintendo 3DS data, games, saves, and Luma3DS settings',

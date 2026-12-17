@@ -68,13 +68,13 @@
           <p role="alert">Lens couldn’t verify the included DS software. Reinstall Lens to prepare this SD. You can still change your launch preference.</p>
         {:else if !staged}
           <strong>Prepare the SD for direct play</strong>
-          <p>Updates Aura.3dsx, stages Aura.cia and the bridge. {status.boot?'Keeps your existing nds-bootstrap.':'Downloads nds-bootstrap.'} {status.runtime?'Keeps your save-size table.':'Downloads the TWiLight Menu++ save-size table (GPL-3.0).'} Games and saves stay untouched. If you already use a compatible Aura, save a Slot-1 preference without updating any software.</p>
+          <p>Updates Aura.3dsx, stages the signed update, Aura.cia and the bridge. {status.boot?'Keeps your existing nds-bootstrap.':'Downloads nds-bootstrap.'} {status.runtime?'Keeps your save-size table.':'Downloads the TWiLight Menu++ save-size table (GPL-3.0).'} Games and saves stay untouched. If you already use a compatible Aura, save a Slot-1 preference without updating any software.</p>
         {:else}
           <strong>One-time setup on the 3DS</strong>
           <ol>
             <li>Start GodMode9 and select <code>0:/_aura/AURA_TWL_BRIDGE.nds</code>. Under NDS image options, build a CIA.</li>
             <li>In FBI, install the bridge from <code>/gm9/out</code>. Check the title ID is <code>000480044841554C</code>.</li>
-            <li>Install <code>/cias/Aura.cia</code> for the HOME Menu, or use the updated Aura in Homebrew Launcher. Open Aura and select a DS game.</li>
+            <li>Open Aura and review the update. For the first install or builds before DEV 2, install <code>/cias/Aura.cia</code> with FBI. Then select a DS game.</li>
           </ol>
           <p>Upgrading from an older bridge? Rebuild and reinstall the CIA using the steps above. Lens can check the SD files only.</p>
         {/if}

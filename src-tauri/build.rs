@@ -57,6 +57,7 @@ fn verify_resources() -> String {
     for name in [
         "Aura.3dsx",
         "Aura.cia",
+        "Aura.aup",
         "AURA_TWL_BRIDGE.nds",
         "AuraProbe.nds",
         "LAUNCHER.nds",

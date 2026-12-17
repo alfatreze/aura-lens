@@ -5,17 +5,18 @@
 </script>
 <div class="changes">
   <strong>Aura {auraVersion} · {update.label}</strong>
-  <ul>
-    <li>Transfer games and homebrew over encrypted Air Sync with a new pairing key.</li>
-    <li>Share profile pictures and preferences with Aura Lite through Lens.</li>
-    <li>Launch DS games from Aura and choose between the console SD and an inserted card.</li>
-  </ul>
+  <p>{update.detail}</p>
+  {#if !update.current && !update.blocked && !update.recovery && !update.restart}
+    <ul>
+      <li>On DEV 2 or later, open Aura from the HOME Menu and approve the update. Keep the default Luma Homebrew Launcher installed.</li>
+      <li>For a first install or a build before DEV 2, use FBI → SD → cias → Aura.cia.</li>
+    </ul>
+  {/if}
   {#each files as file}
     <div><span>{file.label}</span><b>{fileLabels[file.status]}</b></div>
   {/each}
-  {#if update.blocked}<p>The installer on the card is newer. Keep it and check for a newer Lens build.</p>
-  {:else if update.uncertain}<p>Lens cannot confirm the version of every file. Back up any custom build before replacing it.</p>{/if}
-  <p>Copying updates the SD files. To update the HOME Menu app, install Aura.cia on your 3DS. The installed DS bridge also needs a separate update on the console.</p>
+  {#if update.uncertain}<p>Lens cannot confirm the version of every file. Back up any custom build before replacing it.</p>{/if}
+  <p>The Homebrew Launcher copy runs from SD. The DS bridge has its own installation step if it changes.</p>
 </div>
 <style>
   .changes{display:grid;gap:10px;font-size:14px;line-height:1.45}

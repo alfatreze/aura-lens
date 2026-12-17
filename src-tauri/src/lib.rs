@@ -2,9 +2,9 @@
 
 mod batches;
 mod ds;
-mod versions;
 mod release;
 mod support;
+mod versions;
 
 use aura_lens_core::{
     BootHotkey, CardReport, CatalogShellSpec, ConsoleCheckInput, ConsoleModel, DeviceTarget,
@@ -457,7 +457,7 @@ async fn verify_air(
     jobs: tauri::State<'_, ActiveVolumeJobs>,
     address: String,
     key: String,
-) -> Result<(aura_lens_core::ConsoleModel, u64), String> {
+) -> Result<(aura_lens_core::ConsoleModel, u64, Option<u16>), String> {
     run_tracked_blocking_job(&jobs, &air_key(&address), "air_sync", None, move || {
         console_saves::verify_air(&address, key)
     })
@@ -992,6 +992,21 @@ async fn switch_pico_loader(
         Some(20),
         move || ops_switch_active_pico_loader(Path::new(&card_for_work), &pack_id),
     )
+    .await
+}
+
+#[tauri::command]
+async fn send_aura_update(
+    jobs: tauri::State<'_, ActiveVolumeJobs>,
+    app: AppHandle,
+    host_port: String,
+    pairing_code: String,
+) -> Result<(), String> {
+    let bundle = ds_bundle(&app)?;
+    let key = zeroize::Zeroizing::new(pairing_code);
+    run_tracked_blocking_job(&jobs, &air_key(&host_port), "air_sync", None, move || {
+        push::send_aura_update(&host_port, &key, &bundle)
+    })
     .await
 }
 
@@ -1586,6 +1601,7 @@ pub fn run() {
             support::submit_support_report,
             support::delete_support_report,
             push_file_to_3ds,
+            send_aura_update,
             preview_transfer,
             validate_effect_pack,
             push_effect_pack_to_3ds,

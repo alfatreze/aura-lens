@@ -17,7 +17,7 @@ Third-Party Notices:
 Bundle inventory and checksums are in PROVENANCE.json. Component license
 texts and additional attributions are in notices/.
 
-- Aura.3dsx, Aura.cia, AURA_TWL_BRIDGE.nds and AuraProbe.nds are Aura
+- Aura.3dsx, Aura.cia, Aura.aup, AURA_TWL_BRIDGE.nds and AuraProbe.nds are Aura
   project builds. Aura and aura-core are Apache-2.0. SDK and third-party
   components include libctru, citro2d, citro3d, BlocksDS, libnds, libfat,
   quirc, cacert.pem, libcurl, mbedTLS, zlib and libpng. See notices/Aura.txt.

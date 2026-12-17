@@ -42,6 +42,7 @@
     "resources": {
       "../packs/ds/Aura.3dsx": "ds/Aura.3dsx",
       "../packs/ds/Aura.cia": "ds/Aura.cia",
+      "../packs/ds/Aura.aup": "ds/Aura.aup",
       "../packs/ds/AURA_TWL_BRIDGE.nds": "ds/AURA_TWL_BRIDGE.nds",
       "../packs/ds/AuraProbe.nds": "ds/AuraProbe.nds",
       "../packs/ds/LAUNCHER.nds": "ds/LAUNCHER.nds",

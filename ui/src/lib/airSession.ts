@@ -3,7 +3,7 @@ import { secureAddress, validSecureKey } from './transfer';
 
 const addressesKey = 'aura-lens:secure-addresses';
 const lifetime = 15 * 60 * 1000;
-type Session = { host:string; key:string; until:number; info:string };
+type Session = { host:string; key:string; until:number; info:string; auraBuild?:number|null };
 const session = writable<Session|null>(null);
 export const sharedAir = { subscribe: session.subscribe };
 let timeout:ReturnType<typeof setTimeout>|undefined;
@@ -23,11 +23,11 @@ export function useAir(address = '') {
   return !address || secureAddress(address) === saved.host ? saved : null;
 }
 
-export function shareAir(input:string, key:string,info='') {
+export function shareAir(input:string, key:string,info='',auraBuild?:number|null) {
   const host=secureAddress(input);
   if (!host || !validSecureKey(key)) return false;
   clearAir();
-  session.set({host,key,info,until:Date.now()+lifetime});
+  session.set({host,key,info,auraBuild,until:Date.now()+lifetime});
   timeout=setTimeout(clearAir,lifetime);
   return true;
 }

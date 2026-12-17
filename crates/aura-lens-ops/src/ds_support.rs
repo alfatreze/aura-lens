@@ -12,6 +12,7 @@ const ROUTE: &str = "_aura/ds/route.txt";
 const BOOT_SHA: &str = "39a3a5e62ea8d1f700c3735199424b1acdd0ccfcfcd31d61bc69984cb2e10b4c";
 const DB: &str = "_aura/ds/ROMList.h";
 const DSX: &str = "3ds/Aura/Aura.3dsx";
+const UPDATE: &str = "_aura/update/card.aup";
 const CIA: &str = "cias/Aura.cia";
 const BRIDGE: &str = "_aura/AURA_TWL_BRIDGE.nds";
 const BOOT: &str = "_nds/nds-bootstrap-release.nds";
@@ -175,6 +176,20 @@ pub fn inspect(root: &Path, bundle: &Path) -> Result<Status> {
     let bridge = get(BRIDGE, 8 << 20)?;
     let dsx = get(DSX, 16 << 20)?;
     let cia = get(CIA, 16 << 20)?;
+    let staged_update = get(UPDATE, 16 << 20)?;
+    let current_update = bundled_file(bundle, "Aura.aup").ok();
+    // Include the staged package in the review token and never replace a newer build.
+    let can_stage = current_update.as_ref().is_some_and(|new| {
+        let version = |data: &[u8]| {
+            if data.starts_with(b"AURADEV1") && data.len() >= 512 {
+                Some(u16::from_le_bytes([data[16], data[17]]))
+            } else {
+                None
+            }
+        };
+        staged_update.is_empty()
+            || (version(&staged_update).is_some() && version(&staged_update) <= version(new))
+    });
     let current_bridge = bundled_file(bundle, "AURA_TWL_BRIDGE.nds").ok();
     let current_dsx = bundled_file(bundle, "Aura.3dsx").ok();
     let current_cia = bundled_file(bundle, "Aura.cia").ok();
@@ -184,7 +199,10 @@ pub fn inspect(root: &Path, bundle: &Path) -> Result<Status> {
         runtime: sha256_hex(&db) == DB_SHA,
         bridge: is_bridge(&bridge) && current_bridge.as_ref() == Some(&bridge),
         aura: current_dsx.as_ref() == Some(&dsx) && current_cia.as_ref() == Some(&cia),
-        available: current_bridge.is_some() && current_dsx.is_some() && current_cia.is_some(),
+        available: can_stage
+            && current_bridge.is_some()
+            && current_dsx.is_some()
+            && current_cia.is_some(),
         cfw: !get("boot.firm", 16 << 20)?.is_empty(),
         token: sha256_hex(stamp.as_bytes()),
     })
@@ -281,7 +299,16 @@ fn aura_files(bundle: &Path) -> Result<Files> {
     if !is_bridge(&bridge) || !dsx.starts_with(b"3DSX") || cia.len() < 0x2020 {
         return Err("Check the bundled Aura build.".into());
     }
-    Ok(vec![(DSX, dsx), (CIA, cia), (BRIDGE, bridge)])
+    let signed = bundled_file(bundle, "Aura.aup")?;
+    if signed.get(512..) != Some(&cia[..]) {
+        return Err("The signed update and installer differ.".into());
+    }
+    Ok(vec![
+        (DSX, dsx),
+        (CIA, cia),
+        (BRIDGE, bridge),
+        (UPDATE, signed),
+    ])
 }
 
 async fn runtime(status: &Status, cache: &Path, bundle: &Path) -> Result<Files> {
@@ -332,6 +359,9 @@ fn commit(
     let before = inspect(root, bundle)?;
     if before.token != token || !before.cfw {
         return Err("The card changed or boot.firm is missing. Review setup again.".into());
+    }
+    if files.iter().any(|(path, _)| *path == UPDATE) && !before.available {
+        return Err("Check Lens and the signed update on this card before replacing Aura.".into());
     }
     files.push((ROUTE, route.bytes().to_vec()));
     push::stage_locked(root, files)?;
@@ -440,6 +470,7 @@ mod tests {
         for name in [
             "Aura.3dsx",
             "Aura.cia",
+            "Aura.aup",
             "AURA_TWL_BRIDGE.nds",
             "AuraProbe.nds",
             "LAUNCHER.nds",
@@ -458,6 +489,10 @@ mod tests {
         let before = inspect(d, b).unwrap();
         let after = commit(d, b, &before.token, Route::Ask, files).unwrap();
         assert!(after.available && after.aura && after.bridge);
+        assert_eq!(
+            fs::read(d.join("_aura/update/card.aup")).unwrap(),
+            bundled_file(b, "Aura.aup").unwrap()
+        );
         fs::remove_file(d.join(CIA)).unwrap();
         assert!(!inspect(d, b).unwrap().aura);
         let mut stale = fs::read(b.join("Aura.cia")).unwrap();
@@ -519,7 +554,7 @@ mod tests {
             aura_files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs/ds")).unwrap();
         assert_eq!(
             files.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
-            [DSX, CIA, BRIDGE]
+            [DSX, CIA, BRIDGE, UPDATE]
         );
     }
 

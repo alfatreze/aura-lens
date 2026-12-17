@@ -1,6 +1,6 @@
 <script lang="ts">
   import AuraChanges from '../ui/AuraChanges.svelte';
-  import {type LauncherFile, updateSummary, auraVersion, highlights} from '../auraUpdate';
+  import {type LauncherFile, updateSummary, auraVersion} from '../auraUpdate';
   import UpdateCentre from './UpdateCentre.svelte';
   import DsSupport from './DsSupport.svelte';
   import SoftwareArt from '../ui/SoftwareArt.svelte';
@@ -98,7 +98,7 @@
     if(p.id==='aura-3ds-signature'){
       if(checkingLaunchers)return 'Checking Aura…';
       if(update.available)return 'Update available · '+auraVersion;
-      if(update.blocked||update.uncertain)return update.label;
+      if(update.attention||update.current||update.blocked||update.uncertain)return update.label;
       if(update.matches)return 'SD files current · '+auraVersion;
       if(report.has_aura_cia_staged&&!installed(p))return 'Installer on card';
       return installed(p)?'Detected':'Review';
@@ -136,7 +136,7 @@
     {#key report.root_token}
       <UpdateCentre files={launchers} {checkingLaunchers} {report} {inventory} {plans} {aura} {system} {status} {checking}
         disabled={auraBusy} bind:busy {onChanged} revision={softwareStatusRefreshKey}
-        refreshStatus={()=>{refresh++;retryLaunchers()}} review={(id)=>{if(consoleSD && aura && id===aura.id && update.available)start(aura);else picked=id}} openSystem={()=>go(usb?'main':'system')}/>
+        refreshStatus={()=>{refresh++;retryLaunchers()}} review={(id)=>{if(consoleSD && aura && id===aura.id && update.attention)start(aura);else picked=id}} openSystem={()=>go(usb?'main':'system')}/>
     {/key}
     {#if auraResultMessage}<div class="notice success" role="status">{auraResultMessage}</div>{/if}
     {#if auraResultError}<div class="notice danger" role="alert">{auraResultError}</div>{/if}
@@ -156,12 +156,12 @@
   {#if hub}
     <div class="choices">
       {#if aura}
-        <button class="choice purple" disabled={auraBusy} aria-haspopup="dialog" onclick={()=>consoleSD && update.available ? start(aura!) : picked=aura!.id}>
+        <button class="choice purple" disabled={auraBusy} aria-haspopup="dialog" onclick={()=>consoleSD && update.attention ? start(aura!) : picked=aura!.id}>
           <span class="art"><SoftwareArt kind="launcher" native={iconFor('Aura')}/></span>
           <strong>{name(aura)}</strong>
-          <span>{consoleSD&&update.available?highlights:consoleSD?'Launch games, switch profiles and manage saves.':'Choose your DS launcher and startup menu.'}</span>
+          <span>{consoleSD&&update.attention?update.detail:consoleSD?'Launch games, switch profiles and manage saves.':'Choose your DS launcher and startup menu.'}</span>
           <small>{planStatus(aura)}</small>
-          <b>{consoleSD&&update.available?'Review update':'View launcher'} <Icon name="arrow-right"/></b>
+          <b>{consoleSD&&update.attention?'Review update':'View launcher'} <Icon name="arrow-right"/></b>
         </button>
       {/if}
       <button class="choice green" disabled={auraBusy} onclick={()=>go('apps')}>

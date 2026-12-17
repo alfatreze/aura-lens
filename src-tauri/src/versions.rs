@@ -19,12 +19,72 @@ struct Component {
     label: &'static str,
     path: String,
     status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native: Option<NativeStatus>,
+}
+
+#[derive(Serialize, Clone, Copy, Debug, PartialEq)]
+struct NativeStatus {
+    state: &'static str,
+    build: u16,
+    target: u16,
+}
+
+// A receipt is a local observation for this card, never permission to install.
+fn receipt(root: &Path) -> Option<NativeStatus> {
+    let path = resolve_confined_card_path(root, "_aura/update/status.txt").ok()?;
+    let m = fs::symlink_metadata(&path).ok()?;
+    if !m.is_file() || m.len() > 80 {
+        return None;
+    }
+    let mut line = String::new();
+    fs::File::open(path)
+        .ok()?
+        .take(81)
+        .read_to_string(&mut line)
+        .ok()?;
+    let fields: Vec<_> = line.strip_suffix('\n')?.split(' ').collect();
+    let ["AURADEV1", phase, from, to] = fields.as_slice() else {
+        return None;
+    };
+    let build = from.parse::<u16>().ok()?;
+    let target = to.parse::<u16>().ok()?;
+    if build == 0 || target < build {
+        return None;
+    }
+    let state = match *phase {
+        "running" if build == target => "running",
+        "restart" if target > build => "restart",
+        "installing" | "recovery" if target > build => "recovery",
+        _ => return None,
+    };
+    Some(NativeStatus {
+        state,
+        build,
+        target,
+    })
 }
 
 // A different file alone is never evidence of an upgrade. Only recognise
 // previous program files, never a card fingerprint, player ID or log.
 fn previous(name: &str, data: &[u8]) -> bool {
     const LEGACY: &[(&str, &str)] = &[
+        (
+            "Aura.3dsx",
+            "099152453ad783960b5d4514017a363df04e2976f23aaf0ab5ffd01dd3010c88",
+        ),
+        (
+            "Aura.cia",
+            "94ea0158535df0cf35b615d1e4ec4ff59685e4bab1b963afbfe850b99a3e4a01",
+        ),
+        (
+            "Aura.3dsx",
+            "1cef45b84aafb3fb1370aeebac04aff091f2412d49af11fd245865f01b68cead",
+        ),
+        (
+            "Aura.cia",
+            "e798c124f53af7189f569000cb1c2bdd397c552e5c2c240b77b1ebcb53f3881e",
+        ),
         (
             "Aura.3dsx",
             "e119169fe7abf7017648f41b7bf5651bd278fda9e9854a0221c7ee36d1b65784",
@@ -100,6 +160,14 @@ fn cia_build(data: &[u8]) -> Option<u16> {
 fn classify(name: &str, data: &[u8], expected: &[u8]) -> &'static str {
     if data == expected {
         return "same";
+    }
+    if name == "Aura.aup"
+        && data.starts_with(b"AURADEV1")
+        && data.len() > 512
+        && expected.len() > 512
+    {
+        let cmp = classify("Aura.cia", &data[512..], &expected[512..]);
+        return if cmp == "same" { "different" } else { cmp };
     }
     if previous(name, data) {
         return "older";
@@ -192,6 +260,7 @@ fn inspect(root: &Path, bundle: &Path, token: &str) -> Result<Versions, String> 
                     "Aura.3dsx",
                 ),
                 ("Aura · CIA installer", "cias/Aura.cia", "Aura.cia"),
+                ("Signed update", "_aura/update/card.aup", "Aura.aup"),
                 (
                     "DS bridge · SD copy",
                     "_aura/AURA_TWL_BRIDGE.nds",
@@ -213,6 +282,11 @@ fn inspect(root: &Path, bundle: &Path, token: &str) -> Result<Versions, String> 
                     label,
                     path: path.into(),
                     status,
+                    native: if name == "Aura.cia" {
+                        receipt(root)
+                    } else {
+                        None
+                    },
                 });
             }
         }
@@ -225,6 +299,7 @@ fn inspect(root: &Path, bundle: &Path, token: &str) -> Result<Versions, String> 
                 }
                 files.push(Component {
                     label: "Aura Lite",
+                    native: None,
                     path,
                     status,
                 });
@@ -242,6 +317,16 @@ pub(super) fn check_before_copy(
     reviewed: &[String],
 ) -> Result<(), String> {
     let current = inspect(root, bundle, token)?;
+    let build =
+        cia_build(&bundled_file(bundle, "Aura.cia")?).ok_or("Invalid bundled Aura version.")?;
+    if current
+        .files
+        .iter()
+        .filter_map(|f| f.native)
+        .any(|n| n.target > build)
+    {
+        return Err("Your console reported a newer Aura build. Update Lens first.".into());
+    }
     if current.files.iter().any(|f| f.status == "newer") {
         return Err(
             "A newer Aura installer is on the card. Keep it and check Lens releases.".into(),
@@ -289,14 +374,14 @@ mod tests {
     fn aura_title_build_is_specific_and_ordered() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../packs/ds");
         let expected = bundled_file(&root, "Aura.cia").unwrap();
-        assert_eq!(cia_build(&expected), Some(1));
+        assert_eq!(cia_build(&expected), Some(3));
         let mut sample = expected.clone();
         let offset = [0, 8, 12]
             .into_iter()
             .map(|n| (u32::from_le_bytes(sample[n..n + 4].try_into().unwrap()) as usize + 63) & !63)
             .sum::<usize>()
             + 0x140;
-        for (build, status) in [(0u16, "older"), (2, "newer"), (1, "same")] {
+        for (build, status) in [(0u16, "older"), (4, "newer"), (3, "same")] {
             sample[offset + 0x9c..offset + 0x9e].copy_from_slice(&build.to_be_bytes());
             assert_eq!(classify("Aura.cia", &sample, &expected), status);
         }
@@ -307,7 +392,7 @@ mod tests {
         assert_eq!(cia_build(&[255; 64]), None);
         assert_eq!(classify("Aura.3dsx", b"custom", &expected), "different");
         let dsx = bundled_file(&root, "Aura.3dsx").unwrap();
-        let label: Vec<_> = "Aura 0.4.0-dev.1 |"
+        let label: Vec<_> = "Aura 0.4.0-dev.3 |"
             .encode_utf16()
             .flat_map(u16::to_le_bytes)
             .collect();
@@ -329,6 +414,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn update_receipts_are_bounded_and_fail_closed() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let dir = root.join("_aura/update");
+        fs::create_dir_all(&dir).unwrap();
+        for (row, want) in [
+            ("running 2 2", Some("running")),
+            ("restart 2 3", Some("restart")),
+            ("installing 2 3", Some("recovery")),
+            ("running 1 2", None),
+            ("running 0 0", None),
+            ("recovery 3 2", None),
+            ("running 1 1 extra", None),
+        ] {
+            fs::write(dir.join("status.txt"), format!("AURADEV1 {row}\n")).unwrap();
+            assert_eq!(receipt(root).map(|r| r.state), want);
+        }
+    }
     #[test]
     fn checks_actual_bytes_and_refuses_links() {
         let t = tempfile::tempdir().unwrap();

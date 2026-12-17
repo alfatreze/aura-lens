@@ -1247,7 +1247,7 @@ mod tests {
         dir: &Path,
         out: &mut Vec<(String, PathBuf)>,
     ) {
-        const BINARY_EXTS: &[&str] = &["nds", "bin", "cia", "3dsx", "firm", "uf2"];
+        const BINARY_EXTS: &[&str] = &["nds", "bin", "cia", "aup", "3dsx", "firm", "uf2"];
         let entries = fs::read_dir(dir).expect("packs directory must be readable");
         for entry in entries.flatten() {
             let path = entry.path();

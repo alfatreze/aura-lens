@@ -276,6 +276,11 @@ impl Channel {
             _ => Err(BAD.into()),
         }
     }
+    pub(crate) fn aura_build(&self) -> Result<u16> {
+        let reply = self.0.borrow_mut().request(11, "", &[])?;
+        let build = u64::from_be_bytes(reply.try_into().map_err(|_| BAD)?);
+        u16::try_from(build).map_err(|_| BAD.into())
+    }
     pub(super) fn model(&self) -> Result<aura_lens_core::ConsoleModel> {
         use aura_lens_core::ConsoleModel::*;
         match self.0.borrow_mut().request(9, "", &[])?.as_slice() {
@@ -352,6 +357,7 @@ mod tests {
         let secret = decode(&key.to_lowercase().replace(' ', "-")).unwrap();
         assert_eq!(&*secret, &std::array::from_fn::<u8, 16, _>(|i| i as u8));
         let link = Channel::authenticate(socket(), &*secret).unwrap();
+        assert_eq!(link.aura_build().unwrap(), 2);
         assert!(link.read("boot.firm", 65535).is_err());
         assert!(link.stage("boot.firm.lens-part", b"denied").is_err());
         assert!(link.stage("3ds/../Demo.3dsx.lens-part", b"denied").is_err());
