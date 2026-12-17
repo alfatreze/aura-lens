@@ -2,6 +2,7 @@
 
 mod batches;
 mod ds;
+mod support;
 
 use aura_lens_core::{
     BootHotkey, CardReport, CatalogShellSpec, ConsoleCheckInput, ConsoleModel,
@@ -152,7 +153,7 @@ fn mark_volume_job_timed_out(state: &tauri::State<'_, ActiveVolumeJobs>, card_pa
 async fn run_tracked_blocking_job<T, F>(
     state: &tauri::State<'_, ActiveVolumeJobs>,
     card_path: &str,
-    operation: &str,
+    operation: &'static str,
     timeout_secs: Option<u64>,
     work: F,
 ) -> Result<T, String>
@@ -160,12 +161,16 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, String> + Send + 'static,
 {
-    let guard = acquire_volume_job(state, card_path, operation)?;
+    let started = std::time::Instant::now();
+    let guard = match acquire_volume_job(state, card_path, operation) {
+        Ok(guard) => guard,
+        Err(e) => return support::finish(operation, started, Err(e)),
+    };
     let mut task = tauri::async_runtime::spawn_blocking(move || {
         let _guard = guard;
         work()
     });
-    match timeout_secs {
+    let result = match timeout_secs {
         Some(secs) => match tokio::time::timeout(Duration::from_secs(secs), &mut task).await {
             Ok(Ok(res)) => res,
             Ok(Err(e)) => Err(format!("{operation} task panicked: {e}")),
@@ -180,13 +185,14 @@ where
             Ok(res) => res,
             Err(e) => Err(format!("{operation} task panicked: {e}")),
         },
-    }
+    };
+    support::finish(operation, started, result)
 }
 
 async fn run_tracked_async_job<T, Fut>(
     state: &tauri::State<'_, ActiveVolumeJobs>,
     card_path: &str,
-    operation: &str,
+    operation: &'static str,
     timeout_secs: Option<u64>,
     fut: Fut,
 ) -> Result<T, String>
@@ -194,12 +200,16 @@ where
     T: Send + 'static,
     Fut: Future<Output = Result<T, String>> + Send + 'static,
 {
-    let guard = acquire_volume_job(state, card_path, operation)?;
+    let started = std::time::Instant::now();
+    let guard = match acquire_volume_job(state, card_path, operation) {
+        Ok(guard) => guard,
+        Err(e) => return support::finish(operation, started, Err(e)),
+    };
     let mut task = tauri::async_runtime::spawn(async move {
         let _guard = guard;
         fut.await
     });
-    match timeout_secs {
+    let result = match timeout_secs {
         Some(secs) => match tokio::time::timeout(Duration::from_secs(secs), &mut task).await {
             Ok(Ok(res)) => res,
             Ok(Err(e)) => Err(format!("{operation} task panicked: {e}")),
@@ -214,7 +224,8 @@ where
             Ok(res) => res,
             Err(e) => Err(format!("{operation} task panicked: {e}")),
         },
-    }
+    };
+    support::finish(operation, started, result)
 }
 
 #[tauri::command]
@@ -763,6 +774,7 @@ async fn push_file_to_3ds(
     pairing_code: String,
     file_path: String,
 ) -> Result<PushReport, String> {
+    let started = std::time::Instant::now();
     let task = tauri::async_runtime::spawn_blocking(move || {
         push::push_file_to_3ds(
             &host_port,
@@ -787,11 +799,12 @@ async fn push_file_to_3ds(
             },
         )
     });
-    match tokio::time::timeout(Duration::from_secs(180), task).await {
+    let result = match tokio::time::timeout(Duration::from_secs(180), task).await {
         Ok(Ok(res)) => res,
         Ok(Err(e)) => Err(format!("Push task panicked: {e}")),
         Err(_) => Err("Timed out pushing file to Aura on 3DS.".into()),
-    }
+    };
+    support::finish("air_sync", started, result)
 }
 
 #[tauri::command]
@@ -813,6 +826,7 @@ async fn push_effect_pack_to_3ds(
     pairing_code: String,
     effect_path: String,
 ) -> Result<Vec<PushReport>, String> {
+    let started = std::time::Instant::now();
     let task = tauri::async_runtime::spawn_blocking(move || {
         push::push_effect_pack_v2(
             &host_port,
@@ -837,23 +851,26 @@ async fn push_effect_pack_to_3ds(
             },
         )
     });
-    match tokio::time::timeout(Duration::from_secs(180), task).await {
+    let result = match tokio::time::timeout(Duration::from_secs(180), task).await {
         Ok(Ok(res)) => res,
         Ok(Err(e)) => Err(format!("Effect pack push panicked: {e}")),
         Err(_) => Err("Timed out pushing Backdrop FX pack to Aura on 3DS.".into()),
-    }
+    };
+    support::finish("air_sync_effect", started, result)
 }
 
 #[tauri::command]
 async fn discover_3ds_receivers() -> Result<Vec<Discovered3ds>, String> {
+    let started = std::time::Instant::now();
     let task = tauri::async_runtime::spawn_blocking(|| {
         push::discover_3ds_receivers(Duration::from_millis(1200))
     });
-    match tokio::time::timeout(Duration::from_secs(5), task).await {
+    let result = match tokio::time::timeout(Duration::from_secs(5), task).await {
         Ok(Ok(res)) => res,
         Ok(Err(e)) => Err(format!("UDP discovery panicked: {e}")),
         Err(_) => Err("Timed out scanning LAN for Aura 3DS receivers.".into()),
-    }
+    };
+    support::finish("air_sync_discovery", started, result)
 }
 
 #[tauri::command]
@@ -1208,6 +1225,7 @@ pub fn run() {
             switch_pico_loader,
             batches::review_games, batches::transfer_game,
             ds::ds_status, ds::ds_setup,
+            support::support_snapshot, support::save_support_file,
             push_file_to_3ds,
             preview_transfer,
             validate_effect_pack,

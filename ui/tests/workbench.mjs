@@ -70,6 +70,8 @@ const output = await build({
     load(id) {
       if (id === '\0' + entry) return [
         "export {guide,dsCombo,sources,standardConsole} from '/src/lib/shortcuts.ts'",
+        "export {default as Support} from '/src/lib/views/Support.svelte'",
+        "export {decodeProbe,probeAdvice} from '/src/lib/support.ts'",
         "export {combine} from '/src/lib/profileSync.ts'",
         "export {gameInfo} from '/src/lib/gameDetails.ts'",
         "export {community,compatible} from '/src/lib/community.ts'",
@@ -93,7 +95,12 @@ const output = await build({
 const file = resolve('node_modules/.workbench-' + process.pid + '.mjs');
 await writeFile(file, output.output[0].code);
 try {
-  const { GameTransfers,makeQueue,moveRow,summary,eligibleCards,guide:shortcutsGuide, dsCombo, sources, standardConsole, combine, gameInfo, compatible, community, editValue, currentValue, playStats, duration, portraitSets, playerTitles, separateSaves, readSet, writeSet, inspectProfiles, App, LibraryArtwork, inGroup, libraryItems, AirSync, receiverAddress, codeDigits, transferIssue, inspectCard, browseCard, listVolumes, preferredVolume, device, backupTask, runBackupCard, proposePlansForCard } = await import(pathToFileURL(file));
+  const { Support,decodeProbe,probeAdvice,GameTransfers,makeQueue,moveRow,summary,eligibleCards,guide:shortcutsGuide, dsCombo, sources, standardConsole, combine, gameInfo, compatible, community, editValue, currentValue, playStats, duration, portraitSets, playerTitles, separateSaves, readSet, writeSet, inspectProfiles, App, LibraryArtwork, inGroup, libraryItems, AirSync, receiverAddress, codeDigits, transferIssue, inspectCard, browseCard, listVolumes, preferredVolume, device, backupTask, runBackupCard, proposePlansForCard } = await import(pathToFileURL(file));
+  assert.equal(decodeProbe('D1-3FE-64').distinct,true);
+  assert.equal(decodeProbe('d13ff63').source,'bridge');
+  assert.equal(decodeProbe('D1-3FE-63'),null);
+  assert.equal(decodeProbe('D1-3FE-64 /Users/Alice'),null);
+  assert.match(probeAdvice(decodeProbe('D1-253-3B')),/No Slot-1 driver/);
   const volumes = await listVolumes();
   async function screen(name, view = 'overview', override = null, action = null, step = 0, completed = false) {
     const path = volumes.find(v => v.name === name).path;
@@ -185,6 +192,12 @@ try {
   assert.equal(actions.state().showShelf, true);
   assert.equal(actions.state().report, null);
   const overview = await screen('N3DS');
+  const supportPanel=render(Support,{props:{close:()=>{},path:'/Volumes/Private',channel:true,screen:'profiles'}}).body;
+  assert.match(supportPanel,/Report a problem.*Test dual-card access.*Preview report/s);
+  assert.doesNotMatch(supportPanel,/Volumes|Private|checked[^>]*> Selected card/);
+  const offlinePanel=render(Support,{props:{close:()=>{},path:null,channel:false,screen:'overview'}}).body;
+  assert.match(offlinePanel,/Preview report/);
+  assert.doesNotMatch(offlinePanel,/Selected card type|Test dual-card access/);
   assert.match(overview, /On this card.*Open library.*Profiles.*System software/s);
   assert.doesNotMatch(overview, /Filter library/);
   const consoleView = await screen('N3DS','browse');

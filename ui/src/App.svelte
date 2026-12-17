@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Support from './lib/views/Support.svelte';
   import { onMount } from 'svelte';
   import {
     browseCard,
@@ -84,6 +85,7 @@
   let browseError = $state<string | null>(null);
 
   let batchView=$state<GameTransfers>();
+  let support=$state<{path:string|null;screen:string}|null>(null);
   let batchOpen=$state(false),queuedGames=$state(0);
   function openGames(destination:string|null=null,drop:string[]=[]){
     if(!busy&&!selectedPlan&&!choosingSetup&&!transferGuided&&!packOpen&&!confirmAura)batchView?.show(destination,drop);
@@ -655,6 +657,10 @@
         onclick={() => activeTab = 'push3ds'}><Icon name="wifi"/> Air Sync</button>
       <button class="utility" disabled={busy} onclick={()=>openGames(selectedVolume?.path)}><Icon name="swap"/> Transfers {#if queuedGames}<span class="alert-count">{queuedGames}</span>{/if}</button>
       <div class="spacer"></div>
+      <button class="utility" disabled={busy} onclick={()=>support={
+        path:selectedVolume && !['unknown','dspico_uf2'].includes(selectedVolume.detected_target)?selectedVolume.path:null,
+        screen:activeTab
+      }}><Icon name="info"/> Help &amp; diagnostics</button>
       <button class="utility" onclick={handleOpenPack}><Icon name="package"/> Pack manifests</button>
     </aside>
   {/if}
@@ -893,6 +899,9 @@
   </main>
 </div>
 
+{#if support}
+  <Support path={support.path} screen={support.screen} channel={devApp} close={()=>support=null}/>
+{/if}
 <GameTransfers bind:this={batchView} {volumes} bind:visible={batchOpen} bind:waiting={queuedGames} bind:history={transferHistory}
   refresh={()=>refreshVolumes(false)}
   onChanged={path=>{void refreshVolumes(false);if(path===selectedPath)void loadInventory(path)}}/>

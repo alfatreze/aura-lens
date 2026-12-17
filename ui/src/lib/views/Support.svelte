@@ -1,0 +1,138 @@
+<script lang="ts">
+  import {invoke} from '@tauri-apps/api/core';
+  import {decodeProbe,probeAdvice,type Snapshot} from '../support';
+  import Button from '../ui/Button.svelte';
+  import Modal from '../ui/Modal.svelte';
+  import Icon from '../ui/Icon.svelte';
+
+  let {close,path,channel,screen}:{close:()=>void;path:string|null;channel:boolean;screen:string}=$props();
+  let step=$state<'details'|'test'|'review'>('details');
+  import {untrack} from 'svelte';
+  const topics:Record<string,string>={browse:'Library',profiles:'Profiles & saves',software:'Software',push3ds:'Air Sync',overview:'Card detection',switcher:'Startup'};
+  let category=$state(untrack(()=>topics[screen]??'Other')),frequency=$state('Unknown'),notes=$state('');
+  let history=$state(true),card=$state(false),loading=$state(false);
+  let codes=$state(['','']),message=$state(''),error=$state(''),json=$state('');
+  const tests=$derived(codes.map(decodeProbe));
+  const invalid=$derived(codes.some((c,i)=>c.trim()&&!tests[i]));
+  function go(to:typeof step){
+    step=to;message='';error='';
+  }
+  async function review(){
+    if(loading||invalid)return;
+    loading=true;error='';
+    try{
+      const data=await invoke<Snapshot>('support_snapshot',{path:card?path:null,history});
+      json=JSON.stringify({schema:'aura.support.v1',screen,category,frequency,
+        ...(notes.trim()?{user_description:notes.trim()}:{}),
+        ...data,storage_tests:tests.filter(Boolean)},null,2);
+      go('review');
+    }catch(e){error=String(e)}finally{loading=false}
+  }
+  async function save(probe:boolean){
+    loading=true;error='';message='';
+    try{
+      if(await invoke<boolean>('save_support_file',{report:probe?null:json}))
+        message=probe?'Test app saved. Eject the card before using it.':'Report saved locally. Attach it to your support request when ready.';
+    }catch(e){error=String(e)}finally{loading=false}
+  }
+</script>
+
+<Modal open locked={loading} title={step==='test'?'Test dual-card access':step==='review'?'Review report':'Help & diagnostics'} onclose={close}>
+  <div class="support" inert={loading}>
+    {#if step==='details'}
+      <h2>Report a problem</h2>
+      <p>Prepare a local report for support. Nothing is sent automatically.</p>
+      <div class="pair">
+        <label>What went wrong?
+          <select bind:value={category}>
+            {#each ['DS games','Card detection','Air Sync','Transfers','Profiles & saves','Software','Library','Startup','Other'] as option}<option>{option}</option>{/each}
+          </select>
+        </label>
+        <label>How often?
+          <select bind:value={frequency}>
+            {#each ['Unknown','Once','Sometimes','Every time'] as option}<option>{option}</option>{/each}
+          </select>
+        </label>
+      </div>
+      <label>What happened? <span>Optional</span>
+        <textarea rows="4" maxlength="1600" bind:value={notes} placeholder="What did you do? What did you expect? What happened instead?"></textarea>
+      </label>
+      <small>Your description is included as written. Leave out names, PINs, network addresses and file paths.</small>
+      <section>
+        <strong>Include in the report</strong>
+        <p>Lens version, platform, screen and your answers</p>
+        <label class="check"><input type="checkbox" bind:checked={history}/> Recent operations, timing and results from this session</label>
+        {#if path}
+          <label class="check"><input type="checkbox" bind:checked={card}/> Selected card type, setup checks and recognized log events</label>
+        {/if}
+        <small>Automatic checks exclude raw logs, game names, account IDs, profiles and saves.</small>
+      </section>
+      {#if channel}
+        <button class="test" onclick={()=>go('test')} disabled={loading}>
+          <img alt="" src="/devices/flashcart.svg" width="36" height="40"/>
+          <span><strong>Test dual-card access</strong><small>{tests.filter(Boolean).length?tests.filter(Boolean).length+' test results included':'Optional · DSpico and console SD'}</small></span>
+          <Icon name="arrow-right"/>
+        </button>
+      {/if}
+      <footer><Button variant="primary" loading={loading} disabled={invalid} onclick={review}>Preview report</Button></footer>
+    {:else if step==='test'}
+      <h2>Can both cards be read?</h2>
+      <p>Compare two ways of starting the same read-only check on a 3DS. Keep both cards inserted during each test.</p>
+      <section>
+        <strong>1 · Start from the flashcart</strong>
+        <p>Save AuraProbe.nds to the flashcart, then launch it from Aura Lite or your DS menu. Use DSi mode if available.</p>
+        <div><Button disabled={loading} onclick={()=>save(true)}><Icon name="download"/> Save AuraProbe.nds…</Button></div>
+        {#if message}<p role="status">{message}</p>{/if}
+      </section>
+      <section>
+        <strong>2 · Start from the console</strong>
+        <p>Open the updated Aura TWL Bridge from the HOME Menu while holding X. If you have an older bridge, prepare the SD again in Software and reinstall the updated bridge first.</p>
+      </section>
+      <small>Saving the test app adds one file. The check itself only reads boot files. It never writes to either card. Press START to exit.</small>
+      {#each codes as _,i}
+        {@const result=tests[i]}
+        <label>Test code {i+1} <span>Optional</span>
+          <input type="text" placeholder="D1-XXX-XX" bind:value={codes[i]} maxlength="9" spellcheck="false" autocomplete="off"/>
+        </label>
+        {#if result}
+          <section>
+            <strong>{result.source==='bridge'?'Bridge':'Standalone'} · {result.mode} · {result.driver}</strong>
+            <p>{probeAdvice(result)}</p>
+          </section>
+        {:else if codes[i].trim()}
+          <small role="alert">Check the code or clear this field.</small>
+        {/if}
+      {/each}
+      <footer><Button disabled={invalid||loading} onclick={()=>go('details')}>Back to report</Button></footer>
+    {:else}
+      <p>This is the entire file. Check your description before sharing it with support.</p>
+      <textarea class="preview" aria-label="Full report" readonly value={json}></textarea>
+      {#if message}<p role="status">{message}</p>{/if}
+      <footer>
+        <Button disabled={loading} onclick={()=>go('details')}>Edit report</Button>
+        <Button variant="primary" loading={loading} onclick={()=>save(false)}>Save report…</Button>
+      </footer>
+    {/if}
+    {#if error}<p role="alert">{error}</p>{/if}
+  </div>
+</Modal>
+
+<style>
+  .support,section{display:grid;gap:12px;line-height:1.45;font-size:14px;min-width:0}
+  h2,p{margin:0}h2{font-size:21px;letter-spacing:-.03em}
+  section,.test{padding:14px;border:1px solid var(--rule);border-radius:14px;gap:8px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .check,.test,footer{display:flex;align-items:center;gap:10px}
+  .test{font:inherit;text-align:left;background:var(--rail);color:inherit;cursor:pointer}
+  .test span{flex:1}
+  label{font-weight:600}.check{font-weight:400;cursor:pointer}
+  small,label span,p{color:var(--text-muted);font-weight:400}
+  small{display:block;font-size:13px}
+  select,textarea,input[type=text]{display:block;margin-top:5px;width:100%;font:inherit;font-weight:400;border-radius:9px;border:1px solid var(--rule);background:var(--paper);color:inherit;padding:9px}
+  input[type=text]{text-transform:uppercase;font-family:monospace}
+  textarea{resize:vertical}
+  footer{justify-content:flex-end}
+  .preview{background:var(--rail);height:44vh;max-height:48vh;min-width:0;white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto;border-radius:12px;padding:12px;margin:0;font:12px/1.5 monospace}
+  [role=status]{color:var(--accent)}
+  [role=alert]{color:var(--danger, #ba582d)}
+</style>
