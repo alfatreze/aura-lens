@@ -59,6 +59,8 @@ Keep interdependent system components in tested bundles. Make optional component
 
 ## Update Centre
 
+Overview and Software check the selected 3DS SD against the verified Lens bundle without waiting for the network. A recognized earlier build shows **Review update** with the version and release highlights. The same check drives Update Centre. An unrecognized file requires review. A newer Aura CIA blocks replacement. Aura 0.4.0-dev.1 is the first numbered preview with CIA title build 1. Its Homebrew Launcher description includes the release version. A match confirms only the files on the card. Install the CIA on the console to update the HOME Menu copy and follow the bridge guide separately.
+
 Open Software to review the connected card. A different file may be older or customised. Review its origin and destination before replacing it. The centre opens each component’s existing review flow. The installed homebrew list requires a completed scan and a compatible target. Lens releases are available independently of a mounted card. Checking a channel requires a build configured with a trusted feed and verification key. A previous signed package requires a separate rollback choice. Downloading leaves the running app in place.
 
 ## Profiles

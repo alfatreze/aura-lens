@@ -1100,6 +1100,8 @@ async fn stage_aura_3ds_to_sd(
     app: AppHandle,
     jobs: tauri::State<'_, ActiveVolumeJobs>,
     card_path: String,
+    token: String,
+    reviewed: Vec<String>,
 ) -> Result<AuraStageReport, String> {
     let card_for_work = card_path.clone();
     run_tracked_blocking_job(
@@ -1107,7 +1109,12 @@ async fn stage_aura_3ds_to_sd(
         &card_path,
         "stage_aura_3ds_to_sd",
         Some(20),
-        move || push::stage_aura_3ds_to_sd(Path::new(&card_for_work), &ds_bundle(&app)?),
+        move || {
+            let root = Path::new(&card_for_work);
+            let bundle = ds_bundle(&app)?;
+            versions::check_before_copy(root, &bundle, &token, &reviewed)?;
+            push::stage_aura_3ds_to_sd(root, &bundle)
+        },
     )
     .await
 }

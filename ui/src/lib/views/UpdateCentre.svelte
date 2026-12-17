@@ -9,10 +9,9 @@
   import Button from '../ui/Button.svelte';
   import Icon from '../ui/Icon.svelte';
   import SoftwareArt from '../ui/SoftwareArt.svelte';
-  type FileRow={label:string;path:string;status:'same'|'different'|'missing'|'unknown'};
-  const labels={same:'Matches bundle',different:'Files differ',missing:'Missing',unknown:'Unknown'};
-  let {report,inventory,plans,aura,system,status,checking,disabled,busy=$bindable(false),refreshStatus,revision,review,openSystem,onChanged}:{
-    report:CardReport; inventory:CardInventory|null; plans:ProposedPlan[]; aura?:ProposedPlan; system?:ProposedPlan;
+  import {auraVersion, fileLabels, highlights, updateSummary, type LauncherFile} from '../auraUpdate';
+  let {report,inventory,files,checkingLaunchers,plans,aura,system,status,checking,disabled,busy=$bindable(false),refreshStatus,revision,review,openSystem,onChanged}:{
+    files:LauncherFile[];checkingLaunchers:boolean;report:CardReport; inventory:CardInventory|null; plans:ProposedPlan[]; aura?:ProposedPlan; system?:ProposedPlan;
     status:ThreeDsSoftwareStatus|null; checking:boolean; disabled:boolean;busy:boolean; revision:number;
     refreshStatus:()=>void;review:(id:string)=>void;openSystem:()=>void;onChanged:()=>void;
   }=$props();
@@ -20,7 +19,6 @@
   const consoleSD=$derived(report.target==='nintendo_3ds');
   const menus=$derived(plans.filter(p=>p.kernelKey&&p.isInstalled));
   let version=$state('');
-  let files=$state.raw<FileRow[]>([]);
   let rows=$state.raw<Listing[]>([]);
   let presence=$state.raw<Presence|null>(null);
   let readingCard=$state(false);
@@ -31,11 +29,7 @@
   let failed=$state<Record<string,boolean>>({});
   let detail=$state.raw<{app:CommunityApp;presence:Presence|null;onclose:()=>void}|null>(null);
   let changed=false;
-  const summary=$derived(files.some(f=>f.status==='different')?'Files differ':
-    !files.length?'Comparison unavailable':
-    files.every(f=>f.status==='missing')?'Files missing':
-    files.some(f=>f.status==='missing')?'Some files missing':
-    files.every(f=>f.status==='same')?'Matches bundle':'Comparison incomplete');
+  const update=$derived(updateSummary(files));
   function openApp(slug:string){
     if(locked||progress||detail)return;
     const matches=installed.filter(a=>a.slug===slug);
@@ -46,7 +40,7 @@
     }};
   }
   function reviewLauncher(){
-    if(!locked&&!readingCard&&aura)review(aura.id);
+    if(!locked&&!checkingLaunchers&&aura)review(aura.id);
   }
   function reviewSystem(){
     if(locked||readingCard||checking)return;
@@ -70,17 +64,11 @@
     revision;
     if(usb||!isTauriRuntime())return;
     let stale=false;
-    readingCard=progress=true;unavailable=offline=false;rows=[];files=[];presence=null;limit=12;
+    readingCard=progress=true;unavailable=offline=false;rows=[];presence=null;limit=12;
     const catalog=invoke<{apps:Listing[];offline:boolean}>('community_apps',{force})
       .then(data=>{if(!stale){rows=data.apps;offline=data.offline}})
       .catch(()=>{if(!stale)unavailable=true});
     async function readCard(){
-      if(token){
-        try{
-          const result=await invoke<{files:FileRow[]}>('launcher_versions',{cardPath,token});
-          if(!stale)files=result.files;
-        }catch{/* Leave the comparison unavailable. */}
-      }
       if(stale)return;
       try{
         const scan=await invoke<Presence>('homebrew_presence',{cardPath,linkKey:null,wifi:null});
@@ -115,17 +103,17 @@
       <img src={dev?'/app-icon-dev.png':'/app-icon.png'} alt=""/><span><strong>Aura Lens{dev?' DEV':''}</strong><small>On this Mac{version?' · v'+version:''}</small></span><b>Releases</b>
     </button>
     {#if aura}
-      <button class="entry" aria-haspopup="dialog" disabled={locked||readingCard} onclick={reviewLauncher}>
+      <button class="entry" aria-haspopup="dialog" disabled={locked||checkingLaunchers} onclick={reviewLauncher}>
         <img src={aura.previewImage} alt=""/>
         <span><strong>{consoleSD?'Aura':'Aura Lite'}</strong>
-          <small>{consoleSD?'Compared with the Lens bundle · Check the HOME Menu version on your 3DS.':'Compared with the Lens bundle · Manage the launcher in Startup.'}</small></span>
-        <b>{readingCard?'Checking…':summary}</b>
+          <small>{consoleSD?('Aura '+auraVersion+' · '+(update.available?highlights:'HOME Menu version unconfirmed.')):'Compared with the Lens bundle · Manage the launcher in Startup.'}</small></span>
+        <b>{checkingLaunchers?'Checking…':update.label}</b>
       </button>
       {#if files.length}
         <details>
           <summary>Launcher files · {files.length}</summary>
           {#each files as file}
-            <div class="file"><span>{file.label}<small>{file.path}</small></span><b>{labels[file.status]}</b></div>
+            <div class="file"><span>{file.label}<small>{file.path}</small></span><b>{fileLabels[file.status]}</b></div>
           {/each}
           {#if files.some(f=>f.status==='different')}
             <small>A different file may be newer or customized. Review before replacing.</small>

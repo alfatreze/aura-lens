@@ -480,7 +480,7 @@ export async function detectLocalAura3dsBuild(): Promise<[string | null, string 
   return invoke<[string | null, string | null] | null>('detect_local_aura_3ds_build');
 }
 
-export async function stageAura3dsToSd(cardPath: string): Promise<AuraStageReport> {
+export async function stageAura3dsToSd(cardPath: string, token: string, reviewed: string[]): Promise<AuraStageReport> {
   if (!isTauriRuntime()) {
     return {
       card_path: cardPath,
@@ -490,7 +490,7 @@ export async function stageAura3dsToSd(cardPath: string): Promise<AuraStageRepor
       sha256_verified: true,
     };
   }
-  return invoke<AuraStageReport>('stage_aura_3ds_to_sd', { cardPath });
+  return invoke<AuraStageReport>('stage_aura_3ds_to_sd', { cardPath, token, reviewed });
 }
 
 export async function inspectCardHealth(cardPath: string): Promise<CardHealthReport> {

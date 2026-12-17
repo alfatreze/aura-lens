@@ -12,6 +12,7 @@ const fixture = `
   volumes = card.volumes;
   selectedPath = card.path;
   report = card.report;
+  launchers = (globalThis as any).__updates?.files ?? [];
   inventory = card.inventory ?? null;
   targetOverride = override;
   activeTab = view;
@@ -112,7 +113,7 @@ const output = await build({
     if (filename.endsWith('/UpdateCentre.svelte')) return {code:content + `
       const test=(globalThis as any).__updates;
       if(test){
-        presence=test.presence??null;rows=test.rows??[];files=test.files??[];
+        presence=test.presence??null;rows=test.rows??[];
         if(test.slug)openApp(test.slug);
         test.centre={reviewLauncher,reviewSystem,showReleases,openApp,read:()=>detail};
       }
@@ -492,8 +493,17 @@ try {
     updates.status=null;
     updates.files=[{label:'Installer',path:'cias/Aura.cia',status:'different'}];
     const differs=reopen();
-    assert.match(differs,/Files differ.*Installer.*cias\/Aura.cia/s);
+    assert.match(differs,/Review version.*Installer.*cias\/Aura.cia/s);
     assert.doesNotMatch(differs,/Update available|Up to date/);
+    updates.files=[{label:'Aura',path:'3ds/Aura/Aura.3dsx',status:'older'}];
+    assert.match(reopen(),/Encrypted Air Sync.*Update available.*Earlier build/s);
+    globalThis.__page='main';
+    assert.match(softScreen('overview'),/Aura update available.*0.4.0-dev.1.*Encrypted Air Sync.*Review update/s);
+    assert.match(reopen(),/Encrypted Air Sync.*Update available.*Review update/s);
+    updates.files.push({label:'Installer',path:'cias/Aura.cia',status:'newer'});
+    assert.doesNotMatch(softScreen('overview'),/Aura update available/);
+    assert.match(reopen(),/Newer installer on card/);
+    globalThis.__page='updates';
     updates.files=[{label:'Aura',path:'3ds/Aura/Aura.3dsx',status:'same'}];
     assert.match(reopen(),/Matches bundle/);
     updates.files=[];

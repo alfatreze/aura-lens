@@ -1003,7 +1003,7 @@ pub fn evaluate_aura_sd_status_from_paths(
     if outdated.is_empty() {
         (
             AuraUpdateState::UpToDate,
-            "Latest Aura build on your Mac is already staged on this card (SHA-256 verified)."
+            "The SD files match Lens. The HOME Menu installation is unconfirmed."
                 .into(),
             outdated,
             dsx_match,
@@ -1013,7 +1013,7 @@ pub fn evaluate_aura_sd_status_from_paths(
     } else {
         (
             AuraUpdateState::UpdateAvailable,
-            format!("Newer local Aura build ready: {}.", outdated.join(", ")),
+            format!("Review the Aura files on the SD card: {}.", outdated.join(", ")),
             outdated,
             dsx_match,
             cia_match,

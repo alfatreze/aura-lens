@@ -17,6 +17,7 @@
     getActiveVolumeJob,
     getBuiltinPacks,
     inspectCard,
+    invoke,
     isTauriRuntime,
     listVolumes,
     onProgress,
@@ -39,6 +40,8 @@
   import Modal from './lib/ui/Modal.svelte';
   import Spinner from './lib/ui/Spinner.svelte';
   import Shortcuts from './lib/views/Shortcuts.svelte';
+  import { auraVersion, highlights, updateSummary, type LauncherFile } from './lib/auraUpdate';
+  import AuraChanges from './lib/ui/AuraChanges.svelte';
   import CardOverview from './lib/views/CardOverview.svelte';
   import BrowseCardView from './lib/views/BrowseCardView.svelte';
   import GuidedFlowView from './lib/views/GuidedFlowView.svelte';
@@ -185,6 +188,22 @@
   let inventoryRequest = 0;
   let confirmAura = $state(false);
   let ejected = $state(false);
+  let launchers=$state.raw<LauncherFile[]>([]);
+  let checkingLaunchers=$state(false);
+  const auraUpdate=$derived(updateSummary(launchers));
+  $effect(()=>{
+    const cardPath=report?.card_path, token=report?.root_token;
+    softwareStatusRefreshKey;
+    launchers=[]; checkingLaunchers=false;confirmAura=false;
+    if(!cardPath || !token || !canUseBrowse || ejected || !isTauriRuntime())return;
+    let stale=false;
+    checkingLaunchers=true;
+    invoke<{files:LauncherFile[]}>('launcher_versions',{cardPath,token})
+      .then(data=>{if(!stale)launchers=data.files})
+      .catch(()=>{if(!stale)launchers=[]})
+      .finally(()=>{if(!stale)checkingLaunchers=false});
+    return ()=>{stale=true};
+  });
   let guideScope = $state<string>();
 
   function dismissVolume() {
@@ -667,16 +686,15 @@
   });
   async function stageAura() {
     confirmAura = false;
-    if (!selectedPath || report?.detected_target !== 'nintendo_3ds' || busy) return;
+    if (!selectedPath || report?.detected_target !== 'nintendo_3ds' || !report.root_token || busy) return;
     auraStageBusy = true;
     auraStageNotice = null;
     auraStageError = null;
     try {
-      const res = await stageAura3dsToSd(selectedPath);
-      const parts = [res.staged_3dsx_rel, res.staged_cia_rel, res.staged_twl_bridge_rel].filter(Boolean);
-      auraStageNotice = `Staged ${parts.join(', ')} (SHA-256 verified) — launch via Homebrew Launcher or install CIA on 3DS.`;
+      await stageAura3dsToSd(selectedPath,report.root_token,launchers.map(f=>f.path+':'+f.status));
       await selectCard(selectedPath, targetOverride);
-      softwareStatusRefreshKey += 1;
+      auraStageNotice = `Aura ${auraVersion} copied and verified. Install Aura.cia on the 3DS to update the HOME Menu app.`;
+
     } catch (err) {
       auraStageError = err instanceof Error ? err.message : String(err);
     } finally {
@@ -793,7 +811,7 @@
           {#each pages as tab}
             {#if tab !== 'switcher' || canUseSwitcher}
               <button class:chosen={activeTab === tab} aria-current={activeTab === tab ? 'page' : undefined}
-                onclick={() => handleOpenBrowse(tab)}>{tabs[tab]}{#if tab === 'overview' && report.warnings.length && activeTab !== tab}<span class="alert-count" aria-label={report.warnings.length + ' alerts'}>{report.warnings.length}</span>{/if}</button>
+                onclick={() => handleOpenBrowse(tab)}>{tabs[tab]}{#if tab==='software' && report.target==='nintendo_3ds' && auraUpdate.available}<span class="alert-count" aria-label="Aura update available">1</span>{/if}{#if tab === 'overview' && report.warnings.length && activeTab !== tab}<span class="alert-count" aria-label={report.warnings.length + ' alerts'}>{report.warnings.length}</span>{/if}</button>
             {/if}
           {/each}
         </nav>
@@ -866,6 +884,15 @@
       {/key}
     {:else if !selectedPlan && activeTab === 'overview' && canUseBrowse}
       {#key selectedPath}
+        {#if report.target==='nintendo_3ds' && auraUpdate.available}
+          <div class="aura-alert">
+            <img src="/previews/aura-3ds.svg" alt="" />
+            <div><strong>Aura update available · {auraVersion}</strong><p>{highlights}</p></div>
+            <Button disabled={busy} onclick={()=>confirmAura=true}>Review update</Button>
+          </div>
+        {/if}
+        {#if auraStageNotice}<p class="notice success" role="status">{auraStageNotice}</p>{/if}
+        {#if auraStageError}<p class="notice danger" role="alert">{auraStageError}</p>{/if}
         <CardOverview {report} {inventory} {scope} error={browseError} onOpen={handleOpenBrowse}
           onBackup={() => handleSelectPlan(backupTask)} onRefresh={() => selectedPath && loadInventory(selectedPath)} />
       {/key}
@@ -907,7 +934,8 @@
       <SoftwareView bind:busy={toolsBusy} onChanged={() => selectedPath && loadInventory(selectedPath)}
         {report}
         {inventory}
-        {softwareStatusRefreshKey}
+        {softwareStatusRefreshKey} {launchers} {checkingLaunchers}
+        retryLaunchers={()=>softwareStatusRefreshKey++}
         auraBusy={auraStageBusy}
         auraResultMessage={auraStageNotice}
         auraResultError={auraStageError}
@@ -989,10 +1017,11 @@
   refresh={()=>refreshVolumes(false)}
   onChanged={path=>{void refreshVolumes(false);if(path===selectedPath)void loadInventory(path)}}/>
 <Modal open={confirmAura} title="Review Aura files" onclose={() => confirmAura = false}>
-  <p>Stage Aura and its DS bridge on <strong>{targetName}</strong>?</p>
+  <AuraChanges files={launchers}/>
+  <p>Copy Aura and its DS bridge to <strong>{targetName}</strong>?</p>
   <p class="mono">{selectedPath}</p>
   <p>Matching Aura files may be replaced. Keep a backup before you continue.</p>
-  <Button variant="primary" onclick={stageAura}>Stage Aura on {targetName}</Button>
+  <Button variant="primary" disabled={busy||checkingLaunchers||auraUpdate.blocked||launchers.some(f=>f.status==='unknown')||!launchers.length} onclick={stageAura}>Copy Aura to {targetName}</Button>
 </Modal>
 
 <Modal open={packOpen} title="Tau Omega Target Pack Manifests (D-029)" onclose={() => (packOpen = false)}>
@@ -1018,6 +1047,11 @@
 </Modal>
 
 <style>
+  .aura-alert{display:flex;align-items:center;gap:16px;flex-wrap:wrap;background:var(--paper);border:1px solid var(--rule);border-left:4px solid var(--accent);border-radius:14px;margin:0 0 18px;padding:16px}
+  .aura-alert div{flex:1;min-width:210px}
+  .aura-alert img{width:64px;height:54px;object-fit:contain}
+  .aura-alert p{font-size:14px;line-height:1.45;color:var(--note);margin:4px 0 0}
+
   .shell {
     --ink:#192321; --paper:#fffefa; --rail:#ebeee9; --rule:#dfe5df; --note:#53635f;
     --purple:#4337aa; --orange:#9a3d14;

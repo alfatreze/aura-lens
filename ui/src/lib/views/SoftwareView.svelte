@@ -1,4 +1,6 @@
 <script lang="ts">
+  import AuraChanges from '../ui/AuraChanges.svelte';
+  import {type LauncherFile, updateSummary, auraVersion, highlights} from '../auraUpdate';
   import UpdateCentre from './UpdateCentre.svelte';
   import DsSupport from './DsSupport.svelte';
   import SoftwareArt from '../ui/SoftwareArt.svelte';
@@ -12,7 +14,8 @@
   import Icon from '../ui/Icon.svelte';
   import Modal from '../ui/Modal.svelte';
 
-  let { report, inventory, busy=$bindable(false),onChanged, softwareStatusRefreshKey, auraBusy, auraResultMessage, auraResultError, onSelectPlan, onAuraAction, onFiles }: {
+  let { report, inventory, launchers, checkingLaunchers, retryLaunchers, busy=$bindable(false),onChanged, softwareStatusRefreshKey, auraBusy, auraResultMessage, auraResultError, onSelectPlan, onAuraAction, onFiles }: {
+    launchers:LauncherFile[]; checkingLaunchers:boolean; retryLaunchers:()=>void;
     busy?:boolean;onChanged:()=>void;report:CardReport; inventory:CardInventory|null; softwareStatusRefreshKey:number; auraBusy:boolean;
     auraResultMessage:string|null; auraResultError:string|null;
     onSelectPlan:(plan:ProposedPlan)=>void;
@@ -20,6 +23,7 @@
     onFiles:()=>void;
   }=$props();
 
+  const update=$derived(updateSummary(launchers));
   let status=$state<ThreeDsSoftwareStatus|null>(null);
   let checking=$state(false);
   let checkError=$state(false);
@@ -92,8 +96,10 @@
     }
     if(p.id==='finalize-refresh')return report.has_finalize_script?'Finish on 3DS':'Review guide';
     if(p.id==='aura-3ds-signature'){
-      if(status?.aura_outdated_files.length)return 'Files differ';
-      if(status?.aura_3dsx_matches && status.aura_cia_matches && status.aura_twl_bridge_matches)return 'Files match';
+      if(checkingLaunchers)return 'Checking Aura…';
+      if(update.available)return 'Update available · '+auraVersion;
+      if(update.blocked||update.uncertain)return update.label;
+      if(update.matches)return 'SD files current · '+auraVersion;
       if(report.has_aura_cia_staged&&!installed(p))return 'Installer on card';
       return installed(p)?'Detected':'Review';
     }
@@ -128,9 +134,9 @@
   {/if}
   {#if page==='updates'}
     {#key report.root_token}
-      <UpdateCentre {report} {inventory} {plans} {aura} {system} {status} {checking}
+      <UpdateCentre files={launchers} {checkingLaunchers} {report} {inventory} {plans} {aura} {system} {status} {checking}
         disabled={auraBusy} bind:busy {onChanged} revision={softwareStatusRefreshKey}
-        refreshStatus={()=>refresh++} review={(id)=>picked=id} openSystem={()=>go(usb?'main':'system')}/>
+        refreshStatus={()=>{refresh++;retryLaunchers()}} review={(id)=>{if(consoleSD && aura && id===aura.id && update.available)start(aura);else picked=id}} openSystem={()=>go(usb?'main':'system')}/>
     {/key}
     {#if auraResultMessage}<div class="notice success" role="status">{auraResultMessage}</div>{/if}
     {#if auraResultError}<div class="notice danger" role="alert">{auraResultError}</div>{/if}
@@ -150,12 +156,12 @@
   {#if hub}
     <div class="choices">
       {#if aura}
-        <button class="choice purple" disabled={auraBusy} aria-haspopup="dialog" onclick={()=>picked=aura!.id}>
+        <button class="choice purple" disabled={auraBusy} aria-haspopup="dialog" onclick={()=>consoleSD && update.available ? start(aura!) : picked=aura!.id}>
           <span class="art"><SoftwareArt kind="launcher" native={iconFor('Aura')}/></span>
           <strong>{name(aura)}</strong>
-          <span>{consoleSD?'Launch games, switch profiles and manage saves.':'Choose your DS launcher and startup menu.'}</span>
+          <span>{consoleSD&&update.available?highlights:consoleSD?'Launch games, switch profiles and manage saves.':'Choose your DS launcher and startup menu.'}</span>
           <small>{planStatus(aura)}</small>
-          <b>View launcher <Icon name="arrow-right"/></b>
+          <b>{consoleSD&&update.available?'Review update':'View launcher'} <Icon name="arrow-right"/></b>
         </button>
       {/if}
       <button class="choice green" disabled={auraBusy} onclick={()=>go('apps')}>
@@ -237,11 +243,9 @@
         {#if status?.cfw_state==='update_available'}<p class="notice info">{status.cfw_detail}</p>{/if}
         {#if current.id==='update-luma-keep-emunand'}<p>Your EmuNAND setup stays in place.</p>{/if}
       {:else if current.id==='aura-3ds-signature'}
-        <div class="intro"><span class="art"><SoftwareArt kind="launcher" native={iconFor('Aura')}/></span><div><strong>{description(current)}</strong><p>Choose a player, browse the library and keep separate progress in supported games.</p></div></div>
-        <p>Copy Aura, its installer and the DS bridge from this Mac. Open Aura in Homebrew Launcher or finish the HOME Menu installation on the 3DS.</p>
-        {#if status?.aura_outdated_files.length}
-          <p>These files differ from the Lens bundle and could be newer or customized. Review them before replacing them.</p>
-          <p class="mono">{status.aura_outdated_files.join(' · ')}</p>
+        <AuraChanges files={launchers}/>
+        {#if (!launchers.length || launchers.some(f=>f.status==='unknown')) && !checkingLaunchers}
+          <Button onclick={retryLaunchers}>Check card again</Button>
         {/if}
       {:else if current.id==='aura-lite-signature'}
         <p>Use Lumen in Startup to manage Aura Lite and choose which menu opens on your DS.</p>
@@ -258,8 +262,8 @@
       {/if}
       <footer>
         <span>{current.estimatedTime}</span>
-        <Button variant="primary" disabled={auraBusy} onclick={()=>start(current)}>
-          {current.auraAction==='open_switcher_aura_lite'?'Open Startup':current.auraAction==='stage_aura_3ds'?'Review Aura files':suite?'Review full setup':'Open guide'}
+        <Button variant="primary" disabled={auraBusy || (current.auraAction==='stage_aura_3ds' && (checkingLaunchers || update.blocked || launchers.some(f=>f.status==='unknown') || !launchers.length))} onclick={()=>start(current)}>
+          {current.auraAction==='open_switcher_aura_lite'?'Open Startup':current.auraAction==='stage_aura_3ds'?'Continue to copy':suite?'Review full setup':'Open guide'}
         </Button>
       </footer>
     </div>

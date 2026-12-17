@@ -984,9 +984,9 @@ function makeAura3dsSignaturePlan(
   let signatureBadge = 'Aura Preferred · 3DS';
   let ctaLabel = 'Install Aura';
   let subtitle =
-    'Native stereoscopic 3D launcher, cover-tinted Glass Prism Hero, worker-thread CIA installer & paired Push v2.';
+    'Native stereoscopic 3D launcher, cover-tinted Glass Prism Hero, worker-thread CIA installer & encrypted Air Sync.';
   let keyStrength =
-    'Bypass 300-title limit + hardware SMDH icons + Push v2 & pinned QR installer';
+    'Bypass 300-title limit + hardware SMDH icons + Air Sync & pinned QR installer';
 
   if (effectiveState === 'up_to_date') {
     signatureBadge = 'Aura · Up to Date';
@@ -995,10 +995,10 @@ function makeAura3dsSignaturePlan(
       softwareStatus?.aura_detail ??
       'Latest Aura build is already staged on this 3DS SD card (SHA-256 verified).';
   } else if (effectiveState === 'update_available') {
-    signatureBadge = 'Aura · Update Ready';
-    ctaLabel = 'Update Aura';
+    signatureBadge = 'Aura · Review files';
+    ctaLabel = 'Review Aura';
     subtitle =
-      softwareStatus?.aura_detail ?? 'A newer Aura build is ready on your Mac.';
+      softwareStatus?.aura_detail ?? 'Compare the Aura files on the card with this Lens build.';
     if (softwareStatus?.aura_outdated_files.length) {
       keyStrength = `Updates ${softwareStatus.aura_outdated_files.join(', ')} directly with SHA-256 verification`;
     }
@@ -1045,7 +1045,7 @@ function makeAura3dsSignaturePlan(
       },
       {
         title: 'Calm & Safe Built-In Installer',
-        detail: 'Background worker-thread CIA installs with sleep lock, low-battery gate, read-only orphan audit & paired Push v2.',
+        detail: 'Background worker-thread CIA installs with sleep lock, low-battery gate, read-only orphan audit & encrypted Air Sync.',
       },
     ],
     whatsInstalled: ['/3ds/Aura/Aura.3dsx', '/cias/Aura.cia', '/_aura/AURA_TWL_BRIDGE.nds'],
