@@ -27,6 +27,12 @@ The native scan matches installed title folders against the Aura v3 index. It re
 
 Native card previews have a 12 MiB budget. For visible games, Lens can fetch larger display covers from GameTDB using the platform and game code. The app caches validated images under downloads/display-covers-v1 in its Mac cache directory. Failed lookups fall back to the card. Only Manage covers writes artwork to the card. Files & settings shows previews for up to 12 recent Rosalina screenshots and lists all pairs.
 
+### Title artwork and details
+
+The main shelf labels titles by name. Codes remain searchable and visible in details. For matched CTR-N games, Lens tries the game artwork on the corresponding Wikipedia page before falling back to the card icon or a standard cover. Choose an alternate display mode under Cover on this Mac. The setting is per product code. It does not write to the card.
+
+Game details use the catalog serial or a DS header code. Public lookups use game identifiers and catalog titles. The Mac cache holds successful responses for 30 days. Sources include Wikipedia with a link and CC BY-SA attribution, 3DSDBAPI for matching eShop data, Nintendo Life, Libretro and Universal-DB. Coverage varies by game, region and edition. Lookups never include player names, local filenames or save contents.
+
 ## Software
 
 Software opens with compact choices for Aura where supported, Homebrew and System setup (Startup menus on a flashcart). System setup keeps Luma3DS and GodMode9 updates separate from the individual applications. The full console setup guide still installs the standard suite together. USB bootloaders only display firmware options.
@@ -34,6 +40,10 @@ Software opens with compact choices for Aura where supported, Homebrew and Syste
 Homebrew highlights six 3DS essentials. The [Universal-DB](https://github.com/Universal-Team/db) catalog is cached for an hour on this Mac, with offline fallback. It excludes firmware and exploit entries. On this card matches known HOME Menu identifiers and recognized files. A catalog release number does not establish the version installed on an encrypted title.
 
 Review downloads the selected file to this Mac from the latest GitHub release. The native backend checks size, format, any published SHA-256, and the destination. It compares the bytes and requires confirmation before writing. A different file could be older or newer. Lens saves a local backup before replacement. Direct copies support single .3dsx and .nds apps in the listed folders. Install a staged .cia through FBI on the console. For multipart releases and projects without a matching download, see the project instructions. Lens does not run installation scripts.
+
+The Homebrew store loads 30 more entries as you approach the end. Installed combines identified HOME Menu content and runnable files. A staged CIA is labelled separately. The Homebrew Launcher entry distinguishes the shortcut from the boot.3dsx menu. Finding the boot file alone cannot prove which menu it runs.
+
+Use the platform filter to narrow the results. Universal-DB labels DS and 3DS. Lens applies additional restrictions from model-specific filenames, descriptions and known projects. Some projects publish incomplete requirements. Review the project before installing. Choose the actual generation if it cannot be detected. Model-specific downloads are blocked while the generation is unknown, and the native installer checks compatibility independently of the filter.
 
 The settings editor reads current values, keeps advanced startup controls separate and checks for external edits before saving. Expand a file group for purpose, handling advice and Finder actions. Finder selects an item without launching it.
 
@@ -51,9 +61,19 @@ Aura history is read per profile from playtime.json, with legacy text fallback. 
 
 Browse saves lists encrypted Nintendo 3DS archives across all data folders, including games without a player record. A recorded owner is only shown for a unique match. These files are system-specific. Use Checkpoint on the console for a portable or cartridge backup. Copy to Mac creates a new directory, preserves relative paths and records SHA-256 checksums after re-reading the output. The console and card are read-only during this operation.
 
+### Sync profiles
+
+Open Sync profiles in Profiles or Air Sync. Connect the Aura Lite flashcart through a reader. For Aura, choose the 3DS SD card or run FTPD on the console. Match the same player explicitly. Keep separate settings or copy one name, portrait and colour to both. A new player is a guest without a PIN. Existing PINs, owner flags, active players and system preferences stay local.
+
+Lens combines the current history with the other player’s last sync on this Mac. Linking another player replaces the old link. Unlink removes the combined view without touching either history. Matching includes the profile ID and name, the console data folder identity and the flashcart mount path. Renaming a player or mounting under a different name can require linking again. Histories that had already been duplicated outside Lens may include overlapping activity.
+
+To copy progress, enable Compare DS saves. Lens checks the DS headers on both cards and skips ambiguous games. It compares standard .sav files for the owner and canonical profile saves for guests. Each game starts on Skip. You choose the direction for each copy. Review before continuing. Live 3DS and encrypted saves, legacy slots and game files are excluded. Stats are viewable in Lens and never written over the launchers’ own counters.
+
 ## Air Sync
 
-Copy saves from a 3DS uses a user-entered private IPv4 address and port for anonymous FTPD on trusted Wi-Fi. Lens reads the console storage over unencrypted FTP. Close FTPD when finished. Sources include Checkpoint saves, Aura slots and profile copies, encrypted title saves and DS saves under rom, roms and Games. A disconnected transfer must be retried. There is no remote write or automatic restore.
+Copy saves from a 3DS uses a user-entered private IPv4 address and port for anonymous FTPD on trusted Wi-Fi. Lens reads the console storage over unencrypted FTP. Close FTPD when finished. Sources include Checkpoint saves, Aura slots and profile copies, encrypted title saves and DS saves under rom, roms and Games. A disconnected transfer must be retried. This backup tool stays read-only.
+
+Homebrew and Sync profiles can write to the 3DS through FTPD after a separate review. Use a trusted network. FTPD is anonymous and unencrypted, including the profile manifest and PIN combinations. Close games first, keep FTPD open throughout, then close it. Lens checks the selected console identity again and verifies each staged file, with previous copies in the Mac app data journals/sync folder. A batch can partially complete if interrupted. In that case check the backup and any .lens-part or .lens-bak files before comparing again. There is no unattended sync.
 
 Air Sync also sends files from this Mac to a Nintendo 3DS. A mounted card is optional and is never the wireless destination. The initial choices open the system picker. Canceling keeps the workbench open. Local checks cover supported types, file size, wire filenames and effect assets.
 

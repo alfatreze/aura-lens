@@ -2,11 +2,12 @@
 //! the repository release, with no UniStore scripts, arbitrary destinations or URLs from IPC.
 use crate::{
     atomic_fs,
+    console_saves::linked::{Device, backup_dir},
     executor::{VolumeWriteGuard, resolve_confined_card_path},
     github,
     push::extract_cia_title_id,
 };
-use aura_lens_core::{DeviceTarget, inspect_card, sha256_hex};
+use aura_lens_core::{ConsoleModel, DeviceTarget, inspect_card, sha256_hex};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
@@ -21,8 +22,12 @@ pub struct App {
     title: String,
     author: String,
     description: String,
+    screenshots: Vec<String>,
+    banner: String,
     icon: String,
     systems: Vec<String>,
+    requirements: std::collections::BTreeMap<String, String>,
+    hardware: String,
     categories: Vec<String>,
     ids: Vec<u64>,
     version: String,
@@ -57,6 +62,77 @@ fn valid_file(name: &str) -> bool {
                 | "sysupdater.cia"
         )
 }
+// Universal-DB groups both console generations under 3DS. Only strong evidence
+// can narrow a release. A faster mode or a recommended model is not a requirement.
+fn requirement(slug: &str, description: &str, file: &str) -> String {
+    if file.ends_with(".nds") {
+        return "ds".into();
+    }
+    let compact = |s: &str| {
+        s.to_ascii_lowercase()
+            .replace([' ', '-', '_', '*'], "")
+            .replace("nintendo", "")
+    };
+    let name = file.to_ascii_lowercase();
+    let tags = name
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .collect::<Vec<_>>();
+    if ["old3ds", "o3ds", "old2ds", "o2ds"]
+        .iter()
+        .any(|k| tags.contains(k))
+        || compact(&name).contains("old3ds")
+    {
+        return "old".into();
+    }
+    if ["new3ds", "n3ds", "new2ds", "n2ds"]
+        .iter()
+        .any(|k| tags.contains(k))
+        || compact(&name).contains("new3ds")
+    {
+        return "new".into();
+    }
+    let text = compact(description);
+    if matches!(
+        slug,
+        "sonic-1--2"
+            | "sonic-mania"
+            | "tssm-dehydrated"
+            | "sonic-robo-blast-2"
+            | "minecraft3d"
+            | "sliderpong"
+            | "tor3ds"
+            | "aahead-unofficial-telegram"
+            | "descry"
+            | "moonlight-streaming-client"
+            | "n3ds-weather"
+    ) || [
+        "requiresanew3ds",
+        "requiresnew3ds",
+        "new3dsisrequired",
+        "new3dsonly",
+        "n3dsonly",
+        "new3dsexclusive",
+        "onlyworksonnew3ds",
+    ]
+    .iter()
+    .any(|s| text.contains(s))
+    {
+        return "new".into();
+    }
+    if text.contains("old3dsonly") || text.contains("o3dsonly") {
+        return "old".into();
+    }
+    "3ds".into()
+}
+fn compatible(rule: &str, console: bool, model: ConsoleModel) -> bool {
+    match rule {
+        "ds" => true,
+        "3ds" => console,
+        "new" => console && model == ConsoleModel::New3ds,
+        "old" => console && model == ConsoleModel::Old3ds,
+        _ => false,
+    }
+}
 fn parse(bytes: &[u8]) -> Result<Vec<App>, String> {
     let rows: Vec<Value> =
         serde_json::from_slice(bytes).map_err(|_| "Unexpected catalog format")?;
@@ -90,15 +166,32 @@ fn parse(bytes: &[u8]) -> Result<Vec<App>, String> {
             if systems.is_empty() {
                 return None;
             }
-            let repo = text("github");
+            let repo = match text("github").as_str() {
+                "mariohackandglitch/homebrew_launcher_dummy" => {
+                    "PabloMK7/homebrew_launcher_dummy".to_owned()
+                }
+                other => other.to_owned(),
+            };
             let valid = repo.split('/').count() == 2 && repo.split('/').all(safe);
-            let files = row["downloads"]
+            let files: Vec<String> = row["downloads"]
                 .as_object()
                 .into_iter()
                 .flat_map(|m| m.keys())
                 .filter(|f| valid && valid_file(f))
                 .cloned()
                 .collect();
+            let desc = format!(
+                "{} {} {} {}",
+                text("title"),
+                text("description"),
+                text("long_description"),
+                text("preinstall_message")
+            );
+            let requirements = files
+                .iter()
+                .map(|f| (f.clone(), requirement(&slug, &desc, f)))
+                .collect();
+            let hardware = requirement(&slug, &desc, "");
             let ids = row["unique_ids"]
                 .as_array()
                 .into_iter()
@@ -112,7 +205,28 @@ fn parse(bytes: &[u8]) -> Result<Vec<App>, String> {
                 systems[0].to_lowercase(),
                 slug
             );
+            let media = |url: &str| {
+                (url.starts_with("https://db.universal-team.net/assets/")
+                    || url.starts_with("https://raw.githubusercontent.com/"))
+                    && url.len() < 512
+            };
+            let screenshots = row["screenshots"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|s| s["url"].as_str())
+                .filter(|url| media(url))
+                .take(10)
+                .map(str::to_string)
+                .collect();
+            let banner = text("image");
             Some(App {
+                screenshots,
+                banner: if media(&banner) {
+                    banner
+                } else {
+                    String::new()
+                },
                 slug,
                 title: text("title"),
                 author: text("author"),
@@ -127,6 +241,8 @@ fn parse(bytes: &[u8]) -> Result<Vec<App>, String> {
                 },
                 repo: if valid { repo } else { String::new() },
                 systems,
+                requirements,
+                hardware,
                 categories,
                 files,
                 ids,
@@ -222,6 +338,8 @@ pub struct Review {
     original: Option<String>,
     #[serde(skip)]
     target: DeviceTarget,
+    #[serde(skip)]
+    wireless: Option<(String, String)>,
 }
 fn target(root: &Path) -> Result<DeviceTarget, String> {
     let t = inspect_card(root).map_err(|e| e.message)?.detected_target;
@@ -231,6 +349,17 @@ fn target(root: &Path) -> Result<DeviceTarget, String> {
     Ok(t)
 }
 fn destination(root: &Path, file: &str, slug: &str, console: bool) -> Result<String, String> {
+    if !valid_file(file) || !safe(slug) {
+        return Err("Unsupported filename".into());
+    }
+    let paths = candidates(file, slug, console)?;
+    pick_path(paths, |p| {
+        resolve_confined_card_path(root, p)?
+            .try_exists()
+            .map_err(|e| e.to_string())
+    })
+}
+fn candidates(file: &str, slug: &str, console: bool) -> Result<Vec<String>, String> {
     if !valid_file(file) || !safe(slug) {
         return Err("Unsupported filename".into());
     }
@@ -244,13 +373,15 @@ fn destination(root: &Path, file: &str, slug: &str, console: bool) -> Result<Str
         ],
         _ => return Err("This format does not match the card.".into()),
     };
+    Ok(paths)
+}
+fn pick_path(
+    paths: Vec<String>,
+    mut exists: impl FnMut(&str) -> Result<bool, String>,
+) -> Result<String, String> {
     let mut found = None;
     for p in &paths {
-        if resolve_confined_card_path(root, p)?
-            .try_exists()
-            .map_err(|e| e.to_string())?
-            && found.replace(p.clone()).is_some()
-        {
+        if exists(p)? && found.replace(p.clone()).is_some() {
             return Err("Multiple copies found. Check the folders before updating.".into());
         }
     }
@@ -266,14 +397,51 @@ fn existing(path: &Path) -> Result<Option<Vec<u8>>, String> {
     }
     fs::read(path).map(Some).map_err(|e| e.to_string())
 }
-pub async fn prepare(cache: &Path, root: &Path, slug: &str, file: &str) -> Result<Review, String> {
+pub async fn prepare(
+    cache: &Path,
+    root: &Path,
+    slug: &str,
+    file: &str,
+    model: ConsoleModel,
+    wifi: Option<String>,
+    expected_id: Option<String>,
+) -> Result<Review, String> {
     let app = lookup(cache, slug)?;
     let family = if file.ends_with(".nds") { "DS" } else { "3DS" };
     if !app.systems.iter().any(|s| s == family) || !app.files.iter().any(|f| f == file) {
         return Err("No matching release file.".into());
     }
-    let t = target(root)?;
-    let path = destination(root, file, slug, t == DeviceTarget::Nintendo3ds)?;
+    let mut remote = None;
+    let (t, path, wireless) = if let Some(address) = wifi {
+        let mut d = Device::connect(&address)?;
+        let id = d.console_id()?;
+        if expected_id.as_deref() != Some(&sha256_hex(id.as_bytes())) {
+            return Err("Different 3DS detected. Reconnect in Air Sync.".into());
+        }
+        let dest = pick_path(candidates(file, slug, true)?, |p| d.exists(p))?;
+        remote = Some(d);
+        (DeviceTarget::Nintendo3ds, dest, Some((address, id)))
+    } else {
+        let t = target(root)?;
+        if t == DeviceTarget::Nintendo3ds {
+            let detected = inspect_card(root).map_err(|e| e.message)?.model;
+            if detected != ConsoleModel::Unknown && model != detected {
+                return Err("The selected model conflicts with the SD card.".into());
+            }
+        }
+        (
+            t,
+            destination(root, file, slug, t == DeviceTarget::Nintendo3ds)?,
+            None,
+        )
+    };
+    if !app
+        .requirements
+        .get(file)
+        .is_some_and(|rule| compatible(rule, t == DeviceTarget::Nintendo3ds, model))
+    {
+        return Err("This download is not compatible with the selected model. Check the console generation.".into());
+    }
     let client = github::build_client()?;
     let release = github::fetch_latest_release(&client, &app.repo).await?;
     let asset = release
@@ -326,7 +494,12 @@ pub async fn prepare(cache: &Path, root: &Path, slug: &str, file: &str) -> Resul
     if !valid {
         return Err("The downloaded file doesn’t match this app or format.".into());
     }
-    let original = existing(&resolve_confined_card_path(root, &path)?)?.map(|b| sha256_hex(&b));
+    let original = if let Some(mut d) = remote {
+        d.get(&path, LIMIT)?
+    } else {
+        existing(&resolve_confined_card_path(root, &path)?)?
+    }
+    .map(|b| sha256_hex(&b));
     if original.is_some() && !file.ends_with(".cia") {
         let catalog = fs::read(cache.join("community.json")).map_err(|e| e.to_string())?;
         if parse(&catalog)?.iter().any(|other| {
@@ -336,13 +509,14 @@ pub async fn prepare(cache: &Path, root: &Path, slug: &str, file: &str) -> Resul
         }
     }
     let sha = artifact.sha256;
-    let token = sha256_hex(format!("{root:?}|{path}|{sha}|{original:?}").as_bytes());
+    let token = sha256_hex(format!("{root:?}|{path}|{sha}|{original:?}|{wireless:?}").as_bytes());
     Ok(Review {
         same: original.as_ref() == Some(&sha),
         replacing: original.is_some(),
         published_hash: digest.is_some(),
         root: root.into(),
         target: t,
+        wireless,
         repo: app.repo,
         source,
         original,
@@ -357,6 +531,29 @@ impl Review {
     pub fn apply(self, root: &Path, token: &str, journal: &Path) -> Result<Option<String>, String> {
         if token != self.token || root != self.root || self.same {
             return Err("Review the release again.".into());
+        }
+        if let Some((address, id)) = &self.wireless {
+            let mut device = Device::connect(address)?;
+            if device.console_id()? != *id {
+                return Err("Different console. Reconnect to FTPD.".into());
+            }
+            let bytes = github::verify_cached_artifact_file(
+                &self.source,
+                Some(self.size),
+                Some(&self.sha),
+            )?;
+            let dir = backup_dir(journal)?;
+            device
+                .replace(&self.path, self.original.as_deref(), &bytes, &dir)
+                .map_err(|e| {
+                    format!(
+                        "{e} Check the transfer before retrying. Backup folder: {}",
+                        dir.display()
+                    )
+                })?;
+            return Ok(self
+                .original
+                .map(|_| dir.join(self.path).display().to_string()));
         }
         let _guard = VolumeWriteGuard::acquire(root)?;
         if target(root)? != self.target {
@@ -397,6 +594,91 @@ impl Review {
         })?;
         Ok(backup)
     }
+}
+
+#[derive(Serialize)]
+pub struct Presence {
+    id: String,
+    installed: Vec<u64>,
+    files: Vec<String>,
+    menu: bool,
+}
+pub fn presence(path: &Path, wifi: Option<String>) -> Result<Presence, String> {
+    let console = wifi.is_some() || target(path)? == DeviceTarget::Nintendo3ds;
+    let mut device = if let Some(addr) = wifi {
+        Device::connect(&addr)?
+    } else {
+        Device::Local(path.into())
+    };
+    let mut out = Presence {
+        id: String::new(),
+        installed: vec![],
+        files: vec![],
+        menu: false,
+    };
+    if console {
+        let ids = device.console_id()?;
+        out.id = sha256_hex(ids.as_bytes());
+        out.menu = device
+            .get("boot.3dsx", LIMIT)?
+            .is_some_and(|b| b.starts_with(b"3DSX"));
+        for id in ids.split('.') {
+            let base = format!("Nintendo 3DS/{id}");
+            for child in device
+                .list(&base)?
+                .into_iter()
+                .filter(|e| {
+                    e.dir && e.name.len() == 32 && e.name.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+                .take(8)
+            {
+                let title = format!("{base}/{}/title/00040000", child.name);
+                for t in device
+                    .list(&title)?
+                    .into_iter()
+                    .filter(|e| {
+                        e.dir && e.name.len() == 8 && e.name.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
+                    .take(2048)
+                {
+                    let code = u64::from_str_radix(&t.name, 16).unwrap_or_default();
+                    if code > 0
+                        && device
+                            .list(&format!("{title}/{}/content", t.name))?
+                            .iter()
+                            .any(|e| !e.dir && e.size > 0 && e.name.ends_with(".app"))
+                    {
+                        out.installed.push(code);
+                    }
+                }
+            }
+        }
+    }
+    for base in ["3ds", "Homebrew", "cias", "cia"] {
+        if !console && base != "Homebrew" {
+            continue;
+        }
+        let mut folders = vec![base.to_owned()];
+        while let Some(dir) = folders.pop() {
+            for e in device.list(&dir)? {
+                if e.name.starts_with('.') {
+                    continue;
+                }
+                let name = format!("{dir}/{}", e.name);
+                if e.dir && dir == base && folders.len() < 512 {
+                    folders.push(name)
+                } else if !e.dir
+                    && e.size > 0
+                    && [".3dsx", ".nds", ".cia"]
+                        .iter()
+                        .any(|ext| name.to_lowercase().ends_with(ext))
+                {
+                    out.files.push(name)
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -465,6 +747,7 @@ mod tests {
         let plan = || Review {
             root: root.into(),
             target: DeviceTarget::Nintendo3ds,
+            wireless: None,
             token: "ok".into(),
             path: "3ds/demo/demo.3dsx".into(),
             version: "v1".into(),
@@ -489,5 +772,41 @@ mod tests {
         let backup = plan().apply(root, "ok", journal.path()).unwrap().unwrap();
         assert_eq!(fs::read(backup).unwrap(), before);
         assert_eq!(fs::read(dest).unwrap(), after);
+    }
+}
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::*;
+    #[test]
+    fn rejects_model_specific_builds_on_unknown_or_wrong_hardware() {
+        let entries=parse(br#"[{"slug":"demo","title":"Test","description":"New 3DS only","systems":["3DS"],"github":"Demo/One","downloads":{"Demo.3dsx":{}}}]"#).unwrap();
+        assert_eq!(entries[0].requirements["Demo.3dsx"], "new");
+        assert_eq!(
+            requirement("demo", "New 3DS recommended", "test.cia"),
+            "3ds"
+        );
+        assert_eq!(requirement("demo", "", "test-o3ds.3dsx"), "old");
+        assert!(!compatible("new", true, ConsoleModel::Old3ds));
+        assert!(!compatible("new", true, ConsoleModel::Unknown));
+        assert!(compatible("new", true, ConsoleModel::New3ds));
+        assert!(!compatible("old", true, ConsoleModel::New3ds));
+        assert!(!compatible("3ds", false, ConsoleModel::New3ds));
+        assert!(compatible("ds", false, ConsoleModel::Unknown));
+    }
+    #[test]
+    fn distinguishes_installed_content_from_save_folders_and_installers() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let path=root.join("Nintendo 3DS/0123456789abcdef0123456789abcdef/0123456789abcdef0123456789abcdef/title/00040000");
+        fs::create_dir_all(path.join("00012300/content")).unwrap();
+        fs::create_dir_all(path.join("00045600/data")).unwrap();
+        fs::create_dir_all(root.join("cias")).unwrap();
+        fs::write(root.join("boot.firm"), b"Luma3DS v13.5").unwrap();
+        fs::write(root.join("cias/app.cia"), b"installer").unwrap();
+        fs::write(path.join("00012300/content/file.app"), b"installed").unwrap();
+        let p = presence(root, None).unwrap();
+        assert_eq!(p.installed, [0x12300]);
+        assert_eq!(p.files, ["cias/app.cia"]);
     }
 }

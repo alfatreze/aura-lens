@@ -4,12 +4,17 @@
   import { labels, codeDigits, receiverAddress, transferIssue } from '../transfer';
   import { formatBytes, type Discovered3ds, type ProgressEvent, type PushReport, type TransferPreview } from '../types';
   import Icon from '../ui/Icon.svelte';
+  import ProfileSync from './ProfileSync.svelte';
+  import CommunityView from './CommunityView.svelte';
+  import SoftwareArt from '../ui/SoftwareArt.svelte';
+  import type {VolumeInfo} from '../types';
   import ConsoleSaves from './ConsoleSaves.svelte';
   import Spinner from '../ui/Spinner.svelte';
 
   type Step = 'choose' | 'console' | 'review' | 'sending' | 'failed' | 'complete';
-  let { copying = $bindable(false), guided = $bindable(false), history = $bindable([]), progress = $bindable(null) }: {
-    copying?:boolean;
+  let store=$state(false);
+  let {volumes=[],onChanged, copying = $bindable(false), guided = $bindable(false), history = $bindable([]), progress = $bindable(null) }: {
+    volumes?:VolumeInfo[]; onChanged?:()=>void; copying?:boolean;
     guided?: boolean;
     history?: PushReport[];
     progress?: ProgressEvent | null;
@@ -154,13 +159,23 @@
   {/if}
 {/snippet}
 
-{#if step === 'choose'}
+{#if store}
+  <div class="workbench view-enter">
+    <button class="back" disabled={copying} onclick={()=>store=false}><Icon name="arrow-left"/> Air Sync</button>
+    <CommunityView wireless inventory={null} bind:busy={copying} onChanged={()=>{}}/>
+  </div>
+{:else if step === 'choose'}
   <div class="workbench view-enter">
     <header>
       <h1 tabindex="-1" bind:this={heading}>Air Sync</h1>
-      <p>Send files to your 3DS or copy saves to this Mac over Wi-Fi.</p>
+      <p>Sync players, manage homebrew or send files to your 3DS.</p>
     </header>
     <section aria-label="What would you like to send?" class="shelf" aria-busy={checking}>
+      <button class="store" disabled={checking||copying} onclick={()=>store=true}>
+        <span class="software"><SoftwareArt kind="apps"/></span>
+        <strong>Homebrew</strong><span>Install or update community apps</span><small>3DS over FTPD</small>
+        <b>Browse apps <Icon name="arrow-right"/></b>
+      </button>
       <button disabled={checking} onclick={() => choose(false)}>
         <img src="/devices/send-file.svg" alt="" />
         <strong>Single file</strong>
@@ -180,6 +195,7 @@
     {#if fileError}
       <div class="notice danger" role="alert">Couldn’t prepare this selection. {fileError}</div>
     {/if}
+    <ProfileSync {volumes} air bind:busy={copying} disabled={checking} {onChanged}/>
     <ConsoleSaves bind:busy={copying}/>
     <div class="tip">
       <img src="/devices/console.svg" alt="" />
@@ -348,10 +364,14 @@
   details {overflow-wrap:anywhere}
   .workbench {color:var(--ink);max-width:980px;margin-inline:auto}
   .workbench header p {color:var(--accent);margin-top:8px;font-weight:600}
-  .shelf {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:clamp(14px,2vw,24px);margin:clamp(22px,4vh,42px) 0}
+  .shelf {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:clamp(14px,2vw,24px);margin:clamp(22px,4vh,42px) 0}
   .shelf button {background:#ddf3e8;color:#182722;flex-direction:column;border-radius:20px;gap:5px;padding:clamp(18px,3.8vh,40px) 15px;justify-content:start;--action:#105941}
   .shelf button+button {background:#eae7ff;--action:#4337aa}
-  .shelf img {height:clamp(105px,19vh,174px);max-width:95%;margin-bottom:10px}
+  .shelf button:nth-child(3){background:#ffe9d6;--action:#994313}
+  .shelf .software{display:grid;place-items:center;width:130px;margin-bottom:10px}
+  .shelf .software :global(svg){max-height:100%;max-width:100%}
+  .back{margin-bottom:24px;color:var(--note)}
+  .shelf img,.shelf .software {height:clamp(90px,13vh,126px);max-width:95%;margin-bottom:10px}
   .shelf strong {font-size:clamp(22px,2.25vw,30px);letter-spacing:-.04em}
   .shelf span {font-weight:450;font-size:15px;line-height:1.4;margin-bottom:3px}
   .shelf small {color:#465650;font-size:12px;margin-bottom:clamp(14px,2.5vh,28px)}

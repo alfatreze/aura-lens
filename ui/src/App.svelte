@@ -701,7 +701,7 @@
     {/if}
     {#if ejectMessage && !selectedPlan && activeTab !== 'push3ds'}<p role="status" class="notice info">{ejectMessage}</p>{/if}
     {#if !selectedPlan && activeTab === 'push3ds'}
-      <AirSyncView bind:copying={profileBusy} bind:guided={transferGuided} bind:history={transferHistory} bind:progress />
+      <AirSyncView {volumes} onChanged={() => selectedPath && loadInventory(selectedPath)} bind:copying={profileBusy} bind:guided={transferGuided} bind:history={transferHistory} bind:progress />
     {:else if inspectError}
       <div class="notice danger" style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
         <div class="notice-row">
@@ -765,7 +765,7 @@
       {/key}
     {:else if !selectedPlan && activeTab === 'profiles' && canUseBrowse}
       {#key selectedPath}
-        <ProfilesView consoleCard={report.target === 'nintendo_3ds'} cardPath={selectedPath!} card={inventory} {scope} bind:busy={profileBusy}
+        <ProfilesView {volumes} consoleCard={report.target === 'nintendo_3ds'} cardPath={selectedPath!} card={inventory} {scope} bind:busy={profileBusy}
           onChanged={() => selectedPath && loadInventory(selectedPath)}
           error={browseError} loadingCard={browsing}>
           {#snippet archive(excludeSaves)}

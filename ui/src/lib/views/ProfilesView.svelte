@@ -1,4 +1,7 @@
 <script lang="ts">
+  import ProfileSync from './ProfileSync.svelte';
+  import {combine,linkFor,unlink} from '../profileSync';
+  import type {VolumeInfo} from '../types';
   import {invoke} from '@tauri-apps/api/core';
   import type {Save} from '../consoleSaves';
   import { onDestroy } from 'svelte';
@@ -33,6 +36,7 @@
   } from '../types';
 
   interface Props {
+    volumes?:VolumeInfo[];
     consoleCard:boolean;
     cardPath: string;
     card: CardInventory | null;
@@ -44,7 +48,7 @@
     onChanged?: () => void;
   }
 
-  let { consoleCard, cardPath, card, scope, archive, busy = $bindable(false), error, loadingCard, onChanged }: Props = $props();
+  let { volumes=[], consoleCard, cardPath, card, scope, archive, busy = $bindable(false), error, loadingCard, onChanged }: Props = $props();
 
   const AVATAR_SWATCHES: Array<{ id: number; rgb: RgbColorDoc; label: string }> = [
     { id: 0, rgb: { r: 255, g: 141, b: 184 }, label: 'Sakura Rose' },
@@ -105,7 +109,14 @@
   const items = $derived(displayItems(card));
   const selected = $derived(inventory?.items.find(i => i.profile.uid8 === selectedUid) ??
     inventory?.items.find(i => i.profile.uid8 === inventory?.manifest.activeUid) ?? inventory?.items[0]);
-  const stats = $derived(playStats(selected,items));
+  let linkedRevision=$state(0);
+  let thisCardOnly=$state(false);
+  const link=$derived.by(()=>{void linkedRevision;return selected?linkFor(scope,selected.profile.uid8,selected.profile.displayName):undefined});
+  const stats = $derived(playStats(selected&&link&&!thisCardOnly?{...selected,
+    minutes_only:selected.minutes_only||link.player.minutes_only,
+    playtime:combine(selected.playtime??[],link.player.playtime,items,link.aliases)}:selected,items));
+  function refreshLinked(){linkedRevision++;pictureRevision++;thisCardOnly=false;void reloadProfiles();onChanged?.()}
+
   const saves = $derived(separateSaves(card, inventory, items));
   const ds = $derived(saves.byPlayer.get(selected?.profile.uid8 ?? '') ?? []);
   const titles = $derived(selected && inventory ? playerTitles(selected,inventory) : []);
@@ -475,9 +486,10 @@
 <div class="players view-enter">
   <header class="row">
     <div><h2>Profiles</h2><p>Select a player to see their saves. Switch players on the console.</p></div>
+    <div class="row"><ProfileSync {volumes} path={cardPath} {consoleCard} uid={selected?.profile.uid8} bind:busy disabled={blocked||!inventory} onChanged={refreshLinked}/>
     <Button variant="primary" disabled={!canCreateMore || blocked || !inventory} onclick={() => openEditor()}>
       {canCreateMore ? 'New player' : '8 players maximum'}
-    </Button>
+    </Button></div>
   </header>
   {#if unresolvedJob}<div class="notice warn" role="status">Waiting for {unresolvedJob.operation} to finish. Keep the card connected.</div>{/if}
   {#if successMsg}<div class="notice success" role="status">{successMsg}</div>{/if}
@@ -520,7 +532,7 @@
     <div class="people">
       {#each inventory.items as item (item.profile.uid8)}
         {@const player = item.profile}
-        <button class="person" aria-pressed={selected === item} onclick={() => selectedUid = player.uid8}>
+        <button class="person" aria-pressed={selected === item} onclick={() => {selectedUid = player.uid8;thisCardOnly=false}}>
           {#key pictureRevision}
             <PlayerFace id={player.avatarId} set={readSet(scope,player.uid8)} photo={readPhoto(scope,player.uid8)} size={58}/>
           {/key}
@@ -537,6 +549,15 @@
           <Button disabled={blocked} onclick={() => openEditor(selected?.profile)}>Edit profile</Button>
         </div>
         {#key selected.profile.uid8}
+          {#if link}
+            <div class="row paired">
+              <div class="grow"><strong>{thisCardOnly?'This card':'Aura + Aura Lite'}</strong>
+                <small>Linked to {link.player.name} · Last synced {new Date(link.time).toLocaleString()}</small>
+              </div>
+              <Button size="sm" onclick={()=>thisCardOnly=!thisCardOnly}>{thisCardOnly?'Combined':'This card'}</Button>
+              <Button size="sm" variant="ghost" onclick={()=>{unlink(scope,selected!.profile.uid8);linkedRevision++;thisCardOnly=false}}>Unlink</Button>
+            </div>
+          {/if}
           {#if stats.games.length}
             <div class="metrics">
               <div><small>Play time</small><strong>{duration(stats.minutes)}</strong></div>
@@ -544,7 +565,7 @@
               <div><small>Titles played</small><strong>{stats.games.length}</strong></div>
             </div>
             <details open={stats.games.length <= 3}>
-              <summary>Play history in Aura</summary>
+              <summary>{link&&!thisCardOnly?'Combined play history':'Play history in Aura'}</summary>
               {#each stats.games as row}
                 <div class="row save">
                   <span class="cover">{#if row.game}<DisplayCover item={row.game}/>{:else}<Icon name="gamepad"/>{/if}</span>
@@ -737,7 +758,8 @@
   .players,.editor {display:grid;gap:20px;min-width:0;font-size:14px;overflow-wrap:anywhere}
   .players {padding-bottom:30px}
   .row,.person,.empty,.check {display:flex;align-items:center;gap:12px}
-  header {justify-content:space-between}
+  header {justify-content:space-between;flex-wrap:wrap}
+  .paired{margin-top:14px;flex-wrap:wrap}
   h2,h3,h4 {margin:0;letter-spacing:-.025em}
   h2 {font-size:22px}
   h3 {font-size:19px}

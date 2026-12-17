@@ -3,6 +3,7 @@
 mod atomic_fs;
 pub mod artwork;
 pub mod console_saves;
+pub mod details;
 pub mod display_art;
 pub mod executor;
 pub mod github;

@@ -1,5 +1,7 @@
 //! Read-only 3DS and DS saves. A save is never evidence of a particular player's ownership.
 mod ftpd;
+pub(crate) mod linked;
+pub mod sync;
 use crate::{executor::resolve_confined_card_path, library::index_rows};
 use aura_lens_core::{
     is_incomplete_snapshot_dir_name, is_os_metadata_junk, profiles::is_strict_uid8_token,
@@ -18,10 +20,11 @@ type Result<T> = std::result::Result<T, String>;
 const MAX_FILE: u64 = 128 * 1024 * 1024;
 const MAX_BATCH: u64 = 1024 * 1024 * 1024;
 const MAX_ENTRIES: usize = 4096;
-struct Entry {
-    name: String,
-    dir: bool,
-    size: u64,
+#[derive(Clone)]
+pub(crate) struct Entry {
+    pub(crate) name: String,
+    pub(crate) dir: bool,
+    pub(crate) size: u64,
 }
 trait Store {
     fn list(&mut self, path: &str) -> Result<Vec<Entry>>;

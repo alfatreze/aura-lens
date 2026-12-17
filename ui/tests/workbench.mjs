@@ -53,7 +53,9 @@ const output = await build({
     resolveId(id) { if (id === entry) return '\0' + entry; },
     load(id) {
       if (id === '\0' + entry) return [
-        "export {community} from '/src/lib/community.ts'",
+        "export {combine} from '/src/lib/profileSync.ts'",
+        "export {gameInfo} from '/src/lib/gameDetails.ts'",
+        "export {community,compatible} from '/src/lib/community.ts'",
         "export {editValue, currentValue} from '/src/lib/cardFiles.ts'",
         "export {default as LibraryArtwork} from '/src/lib/views/LibraryArtwork.svelte'",
         "export {playStats, duration, portraitSets, playerTitles, separateSaves, readSet, writeSet} from '/src/lib/players.ts'",
@@ -72,7 +74,7 @@ const output = await build({
 const file = resolve('node_modules/.workbench-' + process.pid + '.mjs');
 await writeFile(file, output.output[0].code);
 try {
-  const { community, editValue, currentValue, playStats, duration, portraitSets, playerTitles, separateSaves, readSet, writeSet, inspectProfiles, App, LibraryArtwork, inGroup, libraryItems, AirSync, receiverAddress, codeDigits, transferIssue, inspectCard, browseCard, listVolumes, preferredVolume, device, backupTask, runBackupCard, proposePlansForCard } = await import(pathToFileURL(file));
+  const { combine, gameInfo, compatible, community, editValue, currentValue, playStats, duration, portraitSets, playerTitles, separateSaves, readSet, writeSet, inspectProfiles, App, LibraryArtwork, inGroup, libraryItems, AirSync, receiverAddress, codeDigits, transferIssue, inspectCard, browseCard, listVolumes, preferredVolume, device, backupTask, runBackupCard, proposePlansForCard } = await import(pathToFileURL(file));
   const volumes = await listVolumes();
   async function screen(name, view = 'overview', override = null, action = null, step = 0, completed = false) {
     const path = volumes.find(v => v.name === name).path;
@@ -209,6 +211,23 @@ try {
   assert.equal(flashApps.length,1);
   assert.deepEqual(flashApps[0].files,['Demo.nds']);
   assert.ok(flashApps[0].local&&!flashApps[0].home);
+  const staged=community([{...demo,files:['Demo.cia']}],softwareReport,empty,{files:['cias/demo-Demo.cia'],installed:[],menu:true});
+  assert.equal(staged.find(a=>a.slug==='demo').installers.length,1);
+  assert.equal(staged.find(a=>a.slug==='demo').local,false);
+  assert.ok(staged.find(a=>a.slug==='homebrew_launcher_dummy').boot);
+  assert.equal(compatible('new','unknown'),false);
+  assert.equal(compatible('new','old3ds'),false);
+  assert.equal(compatible('3ds','ds'),false);
+  assert.equal(compatible('new','new3ds'),true);
+  const left=[{id:'AMCE',playMinutes:35,playCount:2}],right=[{id:'amce',playMinutes:28,playCount:3}];
+  const merged=[{id:'AMCE',playMinutes:63,playCount:5}];
+  assert.deepEqual(combine(left,right),merged);
+  assert.deepEqual(combine(left,right),merged);
+  assert.deepEqual(combine([{...left[0],id:'sdmc:/Games/Kart.nds'}],right,[{code:'AMCE',platform:'NDS',path:'Games/Kart.nds'}]),merged);
+  assert.equal(combine(left,[{...right[0],id:'AMCP'}]).length,2);
+  assert.equal(gameInfo(null,{catalogName:'Animal Crossing: New Leaf'}).facts.find(([k])=>k==='Director')[1],'Isao Moro, Aya Kyogoku');
+  assert.equal(gameInfo({info:'<tr><th>Platform</th><td>Nintendo Switch</td></tr><tr><th>Director</th><td>Other</td></tr>'},{platform:'NDS'}).facts.length,0);
+  assert.match(playerView,/Sync profiles/);
   assert.match(await screen('N3DS', 'files'), /Settings.*Luma3DS settings.*Files on this card.*Recovery backups.*System memory backup.*GodMode9.firm/s);
   assert.match(playerView,/How profile saves work.*Back up snapshot/s);
   const ini='[boot]\r\nshow_nand = 1 ; keep this comment\r\n';

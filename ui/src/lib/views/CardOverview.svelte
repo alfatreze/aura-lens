@@ -80,7 +80,6 @@
             <button class="book" title={item.name} onclick={() => onOpen('browse', item.path)}>
               <span class="art"><DisplayCover {item}/></span>
               <strong>{item.name}</strong>
-              <small>{item.caption}</small>
             </button>
           {/each}
         </div>

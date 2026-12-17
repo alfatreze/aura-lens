@@ -1,7 +1,8 @@
 <script lang="ts">
   import {invoke} from '@tauri-apps/api/core';
   import {onMount} from 'svelte';
-  import {community, categories, type Listing, type CommunityApp, type Release} from '../community';
+  import Gallery from "../ui/Gallery.svelte";
+  import {compatible,platformName,requirement,type Presence,community, categories, type Listing, type CommunityApp, type Release} from '../community';
   import {formatBytes,type CardInventory,type CardReport} from '../types';
   import {revealInFinder,isTauriRuntime} from '../api';
   import SoftwareArt from '../ui/SoftwareArt.svelte';
@@ -9,8 +10,8 @@
   import Icon from '../ui/Icon.svelte';
   import Modal from '../ui/Modal.svelte';
 
-  let {report,inventory,onChanged,busy=$bindable(false)}:{
-    report:CardReport; inventory:CardInventory|null; onChanged:()=>void; busy?:boolean;
+  let {report,inventory,wireless=false,onChanged,busy=$bindable(false)}:{
+    wireless?:boolean;report?:CardReport; inventory:CardInventory|null; onChanged:()=>void; busy?:boolean;
   }=$props();
   let rows=$state.raw<Listing[]>([]);
   let fetching=$state(false);
@@ -20,6 +21,18 @@
   let platform=$state('');
   let installedOnly=$state(false);
   let limit=$state(30);
+  function lazy(node:HTMLElement){
+    // Recreate the observer with each batch so tall windows can fill more than one batch.
+    let active=true;
+    const observer=new IntersectionObserver(entries=>{
+      if(!active||!entries.some(e=>e.isIntersecting))return;
+      active=false;
+      observer.disconnect();
+      limit+=30;
+    },{rootMargin:'0px 0px 480px 0px'});
+    observer.observe(node);
+    return {destroy(){active=false;observer.disconnect()}};
+  }
   let selected=$state<CommunityApp|null>(null);
   let file=$state('');
   let review=$state<Release|null>(null);
@@ -27,10 +40,29 @@
   let success=$state('');
   let backup=$state('');
   let failed=$state<Record<string,boolean>>({});
-  const consoleSD=$derived(report.target==='nintendo_3ds');
-  const apps=$derived(community(rows,report,inventory));
+  let presence=$state.raw<Presence|null>(null);
+  let address=$state('');
+  let connection=$state('');
+  let detecting=$state(false);
+  let deviceError=$state('');
+  let declared=$state('unknown');
+  const consoleSD=$derived(wireless||report?.target==='nintendo_3ds');
+  const detected=$derived(report?.model??'unknown');
+  const model=$derived(!consoleSD?'ds':detected==='unknown'?declared:detected);
+  const target=$derived({cardPath:wireless?'ftpd:'+connection:report?.card_path||'',wifi:wireless?connection:null});
+  const ready=$derived(!wireless||!!connection&&!!presence);
+  const rule=$derived(selected&&file?requirement(selected,file):'');
+  async function inspect(){
+    if(detecting||!isTauriRuntime())return;
+    if(wireless){connection=address.trim();presence=null}
+    detecting=true;deviceError='';
+    try{presence=await invoke<Presence>('homebrew_presence',target)}
+    catch(e){deviceError='Could not verify installed apps. '+String(e);presence=null}
+    finally{detecting=false}
+  }
+  const apps=$derived(community(rows,report??{target:'nintendo_3ds',installed_modern_titles:[]},inventory,presence));
   const results=$derived(apps.filter(a=>(!installedOnly||a.local) && (!category||a.categories.includes(category)) &&
-    (!platform||a.systems.includes(platform)) && [a.title,a.author,a.description,a.repo,...a.copies].join(' ').toLowerCase().includes(query.trim().toLowerCase())));
+    (!platform||(platform==='new3ds'?a.rules.includes('new'):platform==='3ds'?a.rules.some(r=>r==='3ds'||r==='old'):platform==='ds'?a.rules.includes('ds'):a.rules.some(r=>compatible(r,model)))) && [a.title,a.searchExtra,a.author,a.description,a.repo,...a.copies].join(' ').toLowerCase().includes(query.trim().toLowerCase())));
   const featured=$derived(!query.trim()&&!category&&!platform&&!installedOnly);
   const groups=$derived([
     {title:'Essentials',apps:featured?results.filter(a=>a.key>=0):[]},
@@ -46,20 +78,21 @@
     }catch(e){banner=String(e)}
     finally{fetching=false;}
   }
-  onMount(()=>{void load()});
+  onMount(()=>{void load();if(!wireless)void inspect()});
   function reset(){category=platform=query='';installedOnly=false;limit=30}
   function choose(a:CommunityApp){
     selected=a;
-    file=a.files.find(f=>a.copies.some(p=>p.toLowerCase().endsWith('/'+f.toLowerCase())))||
-      a.files.find(f=>f.toLowerCase()===a.title.toLowerCase()+(a.home?'.cia':consoleSD?'.3dsx':'.nds'))||
-      a.files.find(f=>!a.home&&f.endsWith(consoleSD?'.3dsx':'.nds'))||
-      a.files.find(f=>a.home&&f.endsWith('.cia'))||a.files[0]||'';
+    const available=a.files.filter(f=>compatible(requirement(a,f),model));
+    file=available.find(f=>a.copies.some(p=>p.toLowerCase().endsWith('/'+f.toLowerCase())))||
+      available.find(f=>f.toLowerCase()===a.title.toLowerCase()+(a.home?'.cia':consoleSD?'.3dsx':'.nds'))||
+      available.find(f=>!a.home&&f.endsWith(consoleSD?'.3dsx':'.nds'))||
+      available.find(f=>a.home&&f.endsWith('.cia'))||available[0]||a.files[0]||'';
     error=success=backup='';review=null;
   }
   async function check(){
-    if(!selected||!file||busy)return;
+    if(!selected||!file||busy||!compatible(rule,model)||!ready)return;
     busy=true;error=success=backup='';review=null;
-    try{review=await invoke<Release>('review_homebrew',{cardPath:report.card_path,slug:selected.slug,file})}
+    try{review=await invoke<Release>('review_homebrew',{...target,slug:selected.slug,file,model:model==='ds'?'unknown':model,expectedId:presence?.id??null})}
     catch(e){error=String(e)}
     finally{busy=false}
   }
@@ -67,9 +100,9 @@
     if(!review||busy||review.same)return;
     busy=true;error='';
     try{
-      backup=await invoke<string|null>('apply_homebrew',{cardPath:report.card_path,token:review.token})||'';
+      backup=await invoke<string|null>('apply_homebrew',{cardPath:target.cardPath,token:review.token})||'';
       success=file.endsWith('.cia')?'Installer copied and verified. Finish in FBI on the 3DS.':'Copied and verified on this card.';
-      onChanged();
+      onChanged();void inspect();
     }catch(e){error=String(e);review=null}
     finally{busy=false}
   }
@@ -87,11 +120,35 @@
 
 <div class="catalog">
   <header><h2>Homebrew</h2><Button variant="ghost" loading={fetching} onclick={()=>load(true)}><Icon name="refresh"/>Refresh catalog</Button></header>
+  {#if wireless}
+    <div class="receiver">
+      <strong>3DS over Wi-Fi</strong>
+      {#if ready}
+        <p>Connected to {connection} · Keep FTPD open until the transfer finishes.</p>
+        <Button size="sm" onclick={()=>{connection='';address='';presence=null;declared='unknown';installedOnly=false}}>Disconnect</Button>
+      {:else}
+        <p>Open FTPD on your 3DS and enter the address it shows. Use trusted Wi-Fi only. FTPD transfers are unencrypted.</p>
+        <div class="filters"><label><input disabled={detecting} bind:value={address} aria-label="FTPD address" placeholder="192.168.1.20:5000"/></label>
+        <Button loading={detecting} disabled={!address.trim()||detecting} onclick={inspect}>{detecting?'Checking apps…':'Connect'}</Button></div>
+      {/if}
+    </div>
+  {/if}
+  {#if consoleSD&&detected==='unknown'}
+    <div class="model"><span>Target model</span>
+      <select aria-label="Target console model" bind:value={declared}>
+        <option value="unknown">Unknown · Block model-specific apps</option>
+        <option value="old3ds">Original 3DS / 3DS XL / 2DS</option>
+        <option value="new3ds">New 3DS / New 3DS XL / New 2DS XL</option>
+      </select>
+    </div>
+  {:else if consoleSD}<p>Target · {detected==='new3ds'?'New 3DS':'Original 3DS'}</p>{/if}
+  {#if deviceError}<p class="notice warn" role="alert">{deviceError}</p>{/if}
+  {#if detecting&&!wireless}<p role="status">Checking installed titles…</p>{/if}
   <div class="filters">
     <label><Icon name="search"/><input type="search" aria-label="Search homebrew" placeholder="Search apps or authors" bind:value={query} oninput={()=>limit=30}/></label>
-    {#if consoleSD}<select aria-label="Platform" bind:value={platform} onchange={()=>limit=30}><option value="">3DS &amp; DS</option><option>3DS</option><option>DS</option></select>{/if}
+    {#if consoleSD}<select aria-label="Platform" bind:value={platform} onchange={()=>limit=30}><option value="">All platforms</option><option value="compatible">Compatible</option><option value="ds">DS</option><option value="3ds">3DS</option><option value="new3ds">New 3DS only</option></select>{/if}
     <select aria-label="Category" bind:value={category} onchange={()=>limit=30}><option value="">All categories</option>{#each Object.entries(categories) as [id,title]}<option value={id}>{title}</option>{/each}</select>
-    <button class="scope" aria-pressed={installedOnly} onclick={()=>{installedOnly=!installedOnly;limit=30}}>On this card</button>
+    <button disabled={!ready} class="scope" aria-pressed={installedOnly} onclick={()=>{installedOnly=!installedOnly;limit=30}}>Installed ({apps.filter(a=>a.local).length})</button>
   </div>
   {#if banner}<p role="status">{banner}</p>{/if}
   {#if fetching}<p role="status">Loading the Universal-DB catalog…</p>{/if}
@@ -102,12 +159,16 @@
         {#each group.apps.slice(0,limit) as a (a.slug)}
           <button class="app" class:key={a.key>=0} onclick={()=>choose(a)} aria-haspopup="dialog">
             <span class="icon">{@render tile(a)}</span>
-            <span class="copy"><strong>{a.title}</strong><small>{a.home?'HOME Menu':a.copies.length?'On card':a.systems.join(' · ')}{a.version?(a.local?' · Release ':' · ')+a.version:''}</small></span>
+            <span class="copy"><strong>{a.title}</strong><small>{a.rules.map(platformName).join(' · ')}</small></span>
+            {#if a.local}<span class="badge">✓ {a.home?'Installed · HOME Menu':a.boot?'Menu file present':'On card · '+(a.copies[0]?.toLowerCase().endsWith('.nds')?'DS':'3DSX')}</span>
+            {:else if a.installers.length}<span class="badge pending">Installer on card</span>{/if}
             <span class="description">{a.description||categories[a.categories[0]]||'View details'}</span>
           </button>
         {/each}
       </div>
-      {#if group.apps.length>limit}<Button onclick={()=>limit+=30}>Show more</Button>{/if}
+      {#if group.apps.length>limit}
+        {#key limit}<div class="next" use:lazy aria-hidden="true"></div>{/key}
+      {/if}
     </section>
   {:else}
     {#if !fetching}<p>No matching apps. <Button onclick={reset}>Clear filters</Button></p>{/if}
@@ -121,13 +182,24 @@
     <div class="detail">
       <div class="hero"><span class="icon">{@render tile(a)}</span><div><strong>{a.title}</strong>
         <p>{a.description}</p></div></div>
+      {#if a.slug==='homebrew_launcher_dummy'}
+        <div class="result">
+          <strong>Homebrew Menu · 3ds-hbmenu</strong>
+          <p>{a.boot?'boot.3dsx found':presence?'boot.3dsx not detected':'Requires boot.3dsx'} · The menu on the SD card lists and runs .3dsx apps. Another menu can also use this filename.</p>
+          {#if a.menu}<Button size="sm" variant="ghost" onclick={()=>invoke('community_page',{slug:'3ds-hbmenu'}).catch(e=>error=String(e))}>Menu project ↗</Button>{/if}
+          <strong>HOME Menu shortcut · {a.home?'Installed':presence?'Not detected':'Status unknown'}</strong>
+          <p>The CIA below adds the shortcut. It opens the menu through Luma3DS and does not update boot.3dsx.</p>
+        </div>
+      {/if}
       {#if a.home}<p><b>HOME Menu</b> · Detected on the card. Check the installed version on your 3DS.</p>{/if}
+      {#each a.installers as path}<p>Installer file · {path} · This alone does not confirm installation.</p>{/each}
       {#each a.copies as path}<p>On card · {path}</p>{/each}
       {#if a.page}
         <header><div><strong>{a.version?'Release '+a.version:'Community release'} · {a.systems.join(' / ')}</strong><p>{a.repo||a.author}</p></div>
           <Button variant="ghost" disabled={busy} onclick={()=>invoke('community_page',{slug:a.slug}).catch(e=>error=String(e))}>Project details <Icon name="external-link"/></Button>
         </header>
       {/if}
+      <Gallery images={a.screenshots??[]} banner={a.banner} title={a.title}/>
       {#if a.files.length}
         <label class="format">Choose how to use this app
           <select aria-label="Release file" bind:value={file} disabled={busy} onchange={()=>{review=null;error=success=backup=''}}>
@@ -136,21 +208,25 @@
         </label>
         <p>{file.endsWith('.cia')?'Copies an installer to the card. Open it in FBI on the 3DS to install or update the HOME Menu app.':file.endsWith('.nds')?'Copies a DS app to the Homebrew folder. Open it from a compatible DS menu.':'Open this copy from Homebrew Launcher. A separate HOME Menu installation stays unchanged.'}</p>
         <small>Only the selected file is copied. Check the project for any required data files.</small>
-        {#if review}
+        {#if !compatible(rule,model)}
+          <p role="alert" class="notice warn">{platformName(rule)}. {model==='unknown'?'Choose your console model before installing.':'This build is incompatible with the current target.'}</p>
+        {:else if !ready}<p>Connect to FTPD in Air Sync to install or check for updates.</p>
+        {:else if review}
           <div class="result">
             <strong>{review.version} · {formatBytes(review.size)}</strong>
             <p>{review.path}</p>
             {#if !success}<p>{review.same?'This file already matches the release.':review.replacing?'The files differ. Lens will back up the existing file on this Mac before replacing it. The current version may be newer.':'This adds a new file to the card.'}</p>{/if}
             <details><summary>{review.published_hash?'GitHub checksum matched':'No published checksum · Local SHA-256'}</summary>{review.sha}</details>
           </div>
-        {/if}
-        {#if success}
+          {#if success}
           <p class="notice success" role="status">{success}</p>
           {#if backup}<Button onclick={()=>revealInFinder(backup).catch(e=>error=String(e))}>Show backup in Finder</Button>{/if}
-        {:else if !review}
-          <Button variant="primary" loading={busy} onclick={check}>{busy?'Checking release…':'Download to Mac & review'}</Button>
+
         {:else if !review.same}
-          <Button variant="primary" loading={busy} onclick={apply}>{busy?'Copying…':review.replacing?'Back up & replace file':file.endsWith('.cia')?'Copy installer to card':'Copy app to card'}</Button>
+          <Button variant="primary" loading={busy} onclick={apply}>{busy?'Copying…':review.replacing?'Back up & replace file':file.endsWith('.cia')?'Copy installer to card':wireless?'Install over Wi-Fi':'Install on card'}</Button>
+        {/if}
+        {:else}
+          <Button variant="primary" disabled={detecting} loading={busy} onclick={check}>{busy?'Checking release…':a.local?'Check release & review update':'Download to Mac & review'}</Button>
         {/if}
       {:else if a.page}
         <p>This release needs manual setup. See the project details for downloads and instructions.</p>
@@ -160,6 +236,12 @@
   {/if}
 </Modal>
 <style>
+  .next{height:1px;pointer-events:none}
+  .badge{grid-column:1/-1;justify-self:start;display:inline-flex;font-weight:650;font-size:12px;padding:4px 8px;border-radius:7px;background:#d7f5e5;color:#16543d}
+  .badge.pending{background:#fff0d6;color:#83460c}
+  .model{display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:13px;color:var(--note)}
+  .receiver{display:grid;gap:10px;font-size:14px;padding:16px;border-radius:14px;background:var(--rail)}
+  .receiver p{line-height:1.45}
   .catalog,.detail {display:grid;gap:16px;min-width:0}
   header,.filters,label,.hero {display:flex;align-items:center;gap:10px;flex-wrap:wrap}
   header,.format {justify-content:space-between}

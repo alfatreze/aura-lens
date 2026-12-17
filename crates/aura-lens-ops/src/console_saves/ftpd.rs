@@ -1,4 +1,4 @@
-//! A single user-selected FTPD endpoint, passive binary reads only.
+//! A single user-selected FTPD endpoint, passive binary transfers. Writes are private to reviewed operations.
 use super::{Entry, Result, Store, safe};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddrV4, TcpStream};
@@ -84,7 +84,7 @@ fn entries(bytes: Vec<u8>) -> Result<Vec<Entry>> {
     Ok(out)
 }
 
-pub(super) struct Ftp {
+pub(crate) struct Ftp {
     socket: BufReader<TcpStream>,
     addr: SocketAddrV4,
     deadline: Instant,
@@ -132,26 +132,54 @@ impl Ftp {
         }
         Err("Invalid FTPD response.".into())
     }
-    fn command(&mut self, cmd: &str) -> Result<(u16, String)> {
+    pub(super) fn command(&mut self, cmd: &str) -> Result<(u16, String)> {
         if cmd.chars().any(char::is_control) || cmd.len() > 1024 {
             return Err("Invalid FTPD path.".into());
         }
         write!(self.socket.get_mut(), "{cmd}\r\n").map_err(|_| "Connection to FTPD lost.")?;
         self.reply()
     }
-    fn data(&mut self, cmd: &str, max: u64) -> Result<Vec<u8>> {
+    fn channel(&mut self, cmd: &str) -> Result<TcpStream> {
         let (status, line) = self.command("PASV")?;
         if status != 227 {
             return Err("FTPD must support passive transfers.".into());
         }
         // Never connect to a different host supplied in a PASV reply.
-        let mut data = connect(SocketAddrV4::new(*self.addr.ip(), passive_port(&line)?))?;
+        let data = connect(SocketAddrV4::new(*self.addr.ip(), passive_port(&line)?))?;
         let status = self.command(cmd)?.0;
         if !matches!(status, 125 | 150) {
             return Err(format!(
-                "FTPD refused a read ({status}). Refresh and try again."
+                "FTPD refused a transfer ({status}). Refresh and try again."
             ));
         }
+        Ok(data)
+    }
+    pub(super) fn upload(&mut self, path: &str, bytes: &[u8]) -> Result<()> {
+        let mut data = self.channel(&format!("STOR /{path}"))?;
+        for chunk in bytes.chunks(65536) {
+            if Instant::now() > self.deadline {
+                return Err("Upload timed out.".into());
+            }
+            data.write_all(chunk)
+                .map_err(|_| "Upload interrupted. Check the connection.")?;
+        }
+        drop(data);
+        if !matches!(self.reply()?.0, 226 | 250) {
+            return Err("FTPD could not confirm the upload.".into());
+        }
+        Ok(())
+    }
+    // A separate short-lived session prevents a partial RETR from desynchronizing the control stream.
+    pub(super) fn header(&self, path: &str) -> Result<[u8; 352]> {
+        let mut ftp = Self::new(&self.addr.to_string())?;
+        let mut data = ftp.channel(&format!("RETR /{path}"))?;
+        let mut header = [0; 352];
+        data.read_exact(&mut header)
+            .map_err(|_| "Could not verify the DS game header.")?;
+        Ok(header)
+    }
+    fn data(&mut self, cmd: &str, max: u64) -> Result<Vec<u8>> {
+        let mut data = self.channel(cmd)?;
         let mut out = vec![];
         let mut buffer = [0; 32768];
         loop {

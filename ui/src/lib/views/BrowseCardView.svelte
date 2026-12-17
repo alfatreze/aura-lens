@@ -12,6 +12,8 @@
   import Badge from '../ui/Badge.svelte';
   import Button from '../ui/Button.svelte';
   import Icon from '../ui/Icon.svelte';
+  import {isShop,coverMode,setCoverMode,type CoverMode} from '../covers';
+  import TitlePreview from './TitlePreview.svelte';
   import Modal from '../ui/Modal.svelte';
   import Spinner from '../ui/Spinner.svelte';
   import {
@@ -140,6 +142,7 @@
   }
 
   let selected = $state<LibraryItem | null>(null);
+  let mode=$state<CoverMode>('auto');
   let artworkOpen = $state(false);
   // Only user-supplied names are saved. No card paths or library scans are persisted.
   let revision = $state(0);
@@ -151,6 +154,7 @@
   });
 
   function showTitle(item: LibraryItem) {
+    mode=coverMode(item);
     selected = item;
     draftName = item.alias;
     nameError = '';
@@ -235,7 +239,7 @@
               <button class="book" onclick={() => showTitle(item)} aria-haspopup="dialog" title={item.name + ' · ' + item.label}>
                 {@render thumb(item)}
                 <strong>{item.name}</strong>
-                <small class:code={!!item.code || item.caption === item.id}>{item.caption}</small>
+                {#if item.group!=='games'}<small>{item.label}</small>{/if}
               </button>
             </li>
           {/each}
@@ -368,12 +372,22 @@
         {#if item.code}<p class="mono muted">{item.code}</p>{/if}
         <p>{item.platform} · {item.format}</p>
         {#if item.publisher}<p>{item.publisher}</p>{/if}
+        {#if isShop(item)}
+          <label class="cover-choice">Cover on this Mac
+            <select bind:value={mode} onchange={event=>setCoverMode(item,event.currentTarget.value as CoverMode)}>
+              <option value="auto">Game art when available</option>
+              {#if item.icon}<option value="icon">Original app icon</option>{/if}
+              <option value="standard">eShop cover</option>
+            </select>
+          </label>
+        {/if}
         {#if item.unnamed && !item.catalogName && !item.alias}
           <p class="muted">No reliable name found. You can add one below.</p>
         {/if}
         {#if item.note && item.note !== item.name}<p class="muted">{item.note}</p>{/if}
       </div>
     </div>
+    {#key item.path}<TitlePreview {item}/>{/key}
     {#if item.kind === 'installed'}
       <section class="manage-note">
         <strong>Manage on your 3DS</strong>
@@ -484,13 +498,14 @@
   .book:hover .thumb {outline:2px solid var(--accent);outline-offset:3px}
   .book:hover strong {color:var(--accent)}
   .book strong {display:-webkit-box;-webkit-line-clamp:2;line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-size:14px;margin:10px 0 3px;line-height:1.25;overflow-wrap:anywhere;letter-spacing:-.01em}
-  .book small.code {font:500 12px/1.35 ui-monospace,Menlo,monospace;overflow-wrap:anywhere}
   .book small,.item-path,.intro,.quiet,.blank p,dt {color:var(--note)}
   .book small {font-size:12.5px;line-height:1.25;display:block}
   .blank {max-width:400px;margin:60px auto;text-align:center}
   .blank h2 {margin:14px 0}
-  .detail {display:grid;grid-template-columns:minmax(106px,32%) 1fr;align-items:center;gap:24px;overflow-wrap:anywhere}
-  .detail p {margin:6px 0 0}
+  .detail {background:linear-gradient(115deg,color-mix(in srgb,var(--accent) 10%,var(--paper)),var(--paper));border:1px solid var(--rule);padding:18px;border-radius:16px;display:grid;grid-template-columns:minmax(106px,32%) 1fr;align-items:center;gap:24px;overflow-wrap:anywhere}
+  .detail p {margin:6px 0 0;font-size:14px;color:var(--note)}.detail h2{margin:0;font-size:clamp(20px,3vw,30px);line-height:1.12;letter-spacing:-.04em}
+  .cover-choice{display:grid;gap:4px;font-size:12px;color:var(--note);margin-top:12px;max-width:245px}
+  .cover-choice select{font:inherit;font-size:13px;font-weight:550;min-width:0;padding:7px 10px;border:1px solid var(--rule);border-radius:8px;color:var(--ink);background:var(--paper)}
   .manage-note {padding:14px 16px;margin:18px 0;background:var(--bg-subtle);border-radius:10px;font-size:13px}
   .manage-note p {margin:4px 0 0}
   .rename {margin:12px 0}

@@ -288,6 +288,17 @@ async fn inspect_card(
     }
 }
 
+#[tauri::command]
+async fn sync_players(app:AppHandle,jobs:tauri::State<'_,ActiveVolumeJobs>,connection:console_saves::sync::Connection,selection:Option<console_saves::sync::Selection>,approval:Option<console_saves::sync::Approval>)->Result<console_saves::sync::Pair,String>{
+    let journal=app_journal_dir(&app)?;
+    let lite=connection.lite.clone();
+    let aura=acquire_volume_job(&jobs,&connection.aura,"sync_players")?;
+    run_tracked_blocking_job(&jobs,&lite,"sync_players",None,move||{
+        let _guard=aura;
+        console_saves::sync::run(connection,selection,approval,&journal)
+    }).await
+}
+
 #[derive(Default)]
 struct PendingApp(Mutex<Option<homebrew::Review>>);
 
@@ -302,14 +313,19 @@ async fn community_page(app: AppHandle, slug: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn homebrew_presence(card_path:String,wifi:Option<String>)->Result<homebrew::Presence,String>{
+    tauri::async_runtime::spawn_blocking(move||homebrew::presence(Path::new(&card_path),wifi)).await.map_err(|e|e.to_string())?
+}
+
+#[tauri::command]
 async fn review_homebrew(
     app: AppHandle, jobs: tauri::State<'_, ActiveVolumeJobs>, pending: tauri::State<'_, PendingApp>,
-    card_path: String, slug: String, file: String,
+    card_path: String, slug: String, file: String, model: ConsoleModel, wifi:Option<String>,expected_id:Option<String>,
 ) -> Result<serde_json::Value, String> {
     let cache = app_cache_dir(&app)?;
     let root = PathBuf::from(&card_path);
     let review = run_tracked_async_job(&jobs, &card_path, "review_homebrew", None, async move {
-        tokio::time::timeout(Duration::from_secs(90), homebrew::prepare(&cache, &root, &slug, &file))
+        tokio::time::timeout(Duration::from_secs(90), homebrew::prepare(&cache, &root, &slug, &file, model, wifi,expected_id))
             .await.map_err(|_| "Download timed out. Try again.")?
     }).await?;
     let result = serde_json::to_value(&review).map_err(|e| e.to_string())?;
@@ -492,6 +508,19 @@ async fn eject_volume(
     }
 }
 
+#[tauri::command]
+async fn eshop_cover(app:AppHandle, code:String)->Result<String,String>{
+    aura_lens_ops::details::eshop_cover(&app_cache_dir(&app)?,&code).await
+}
+
+#[tauri::command]
+async fn game_details(app:AppHandle,system:String,code:String,tid:String)->Result<serde_json::Value,String>{
+    aura_lens_ops::details::details(&app_cache_dir(&app)?,&system,&code,&tid).await
+}
+#[tauri::command]
+async fn game_picture(app:AppHandle,url:String)->Result<String,String>{
+    aura_lens_ops::details::picture(&app_cache_dir(&app)?,&url).await
+}
 #[tauri::command]
 async fn display_cover(app: AppHandle, system: String, code: String) -> Result<Option<String>, String> {
     let cache = app_cache_dir(&app)?;
@@ -1142,7 +1171,7 @@ pub fn run() {
             get_builtin_packs,
             list_volumes,
             inspect_card,
-            community_apps, community_page, review_homebrew, apply_homebrew,
+            sync_players, homebrew_presence, community_apps, community_page, review_homebrew, apply_homebrew,
             check_3ds_software_status,
             check_upstream_releases,
             stage_local_uf2,
@@ -1153,7 +1182,7 @@ pub fn run() {
             eject_volume,
             get_active_volume_job,
             browse_card,
-            display_cover,
+            display_cover, eshop_cover, game_details, game_picture,
             read_config_file,
             save_config_file,
             reveal_in_finder,
