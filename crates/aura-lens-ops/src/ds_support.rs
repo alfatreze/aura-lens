@@ -1,6 +1,6 @@
 //! Console SD setup only. Never install to NAND, write a game save, or replace a shared bootstrap.
 use crate::{batch, executor::VolumeWriteGuard, github, push};
-use aura_lens_core::{DeviceTarget, parse_pico_loader_images, sha256_hex};
+use aura_lens_core::{DeviceTarget, sha256_hex};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -9,8 +9,7 @@ use std::{
 };
 
 const ROUTE: &str = "_aura/ds/route.txt";
-const P7: &str = "_aura/picoLoader7.bin";
-const P9: &str = "_aura/picoLoader9.bin";
+const BOOT_SHA: &str = "39a3a5e62ea8d1f700c3735199424b1acdd0ccfcfcd31d61bc69984cb2e10b4c";
 const DB: &str = "_aura/ds/ROMList.h";
 const DSX: &str = "3ds/Aura/Aura.3dsx";
 const CIA: &str = "cias/Aura.cia";
@@ -85,11 +84,34 @@ pub fn bundled_file(bundle: &Path, name: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn compatible_loader(p9: &[u8], p7: &[u8]) -> bool {
-    parse_pico_loader_images(p9, p7).is_ok()
-        && [b"/_pico/picoLoader7.bin\0", b"/_pico/picoLoader9.bin\0"]
-            .iter()
-            .all(|path| p7.windows(path.len()).any(|w| w == path.as_slice()))
+// Mirror aura3ds/bridge_runtime.hpp for an existing shared nds-bootstrap.
+// Match its DSi homebrew ABI and all four section ranges before claiming support.
+fn compatible_bootstrap(data: &[u8]) -> bool {
+    if data.len() < 512
+        || data.len() > (16 << 20)
+        || !data.starts_with(b"NDSBOOTSTRAPKBSE")
+        || data[0x12] & 2 == 0
+    {
+        return false;
+    }
+    let word = |i: usize| u32::from_le_bytes(data[i..i + 4].try_into().unwrap()) as u64;
+    let valid = |i: usize, arm9: bool, has_entry: bool| {
+        let (from, entry, dst, len) = (word(i), word(i + 4), word(i + 8), word(i + 12));
+        let end = dst + len;
+        let ram = dst >= 0x0200_0000 && end <= 0x02ff_0000 - if arm9 { 64 } else { 0 };
+        let wram = !arm9 && dst >= 0x037f_8000 && end <= 0x0381_0000;
+        len > 0
+            && from >= 512
+            && from + len <= data.len() as u64
+            && (ram || wram)
+            && (!has_entry || (dst..end).contains(&entry))
+    };
+    word(0x70) == 0
+        && word(0x74) == 0
+        && valid(0x20, true, true)
+        && valid(0x30, false, true)
+        && valid(0x1c0, true, false)
+        && valid(0x1d0, false, false)
 }
 
 fn console(root: &Path) -> Result<batch::Mount> {
@@ -146,11 +168,9 @@ pub fn inspect(root: &Path, bundle: &Path) -> Result<Status> {
         _ => Route::Ask,
     };
     let boot = get(BOOT, 16 << 20)?;
-    if root.join(BOOT).exists() && !nds(&boot) {
-        return Err("Existing nds-bootstrap looks damaged. Back it up and check it first.".into());
+    if root.join(BOOT).exists() && !compatible_bootstrap(&boot) {
+        return Err("The existing /_nds/nds-bootstrap-release.nds is incompatible. Back it up and check the official DSi release. Lens will leave it in place.".into());
     }
-    let p7 = get(P7, 256 << 10)?;
-    let p9 = get(P9, 256 << 10)?;
     let db = get(DB, 1 << 20)?;
     let bridge = get(BRIDGE, 8 << 20)?;
     let dsx = get(DSX, 16 << 20)?;
@@ -160,8 +180,8 @@ pub fn inspect(root: &Path, bundle: &Path) -> Result<Status> {
     let current_cia = bundled_file(bundle, "Aura.cia").ok();
     Ok(Status {
         route,
-        boot: nds(&boot),
-        runtime: compatible_loader(&p9, &p7) && sha256_hex(&db) == DB_SHA,
+        boot: compatible_bootstrap(&boot),
+        runtime: sha256_hex(&db) == DB_SHA,
         bridge: is_bridge(&bridge) && current_bridge.as_ref() == Some(&bridge),
         aura: current_dsx.as_ref() == Some(&dsx) && current_cia.as_ref() == Some(&cia),
         available: current_bridge.is_some() && current_dsx.is_some() && current_cia.is_some(),
@@ -197,18 +217,10 @@ fn member(archive: &[u8], name: &str, limit: u64) -> Result<Vec<u8>> {
     found.ok_or_else(|| format!("{name} missing from the release."))
 }
 
-async fn release(
-    client: &reqwest::Client,
-    cache: &Path,
-    repo: &str,
-    name: &str,
-) -> Result<Vec<u8>> {
-    // Fetch by tag so a new release cannot silently change the loader ABI.
-    let tag = match repo {
-        "LNH-team/pico-loader" => "v1.7.1",
-        "DS-Homebrew/nds-bootstrap" => "v2.17.0",
-        _ => return Err("Unknown runtime project.".into()),
-    };
+async fn bootstrap_release(client: &reqwest::Client, cache: &Path) -> Result<Vec<u8>> {
+    let repo = "DS-Homebrew/nds-bootstrap";
+    let name = "nds-bootstrap.zip";
+    let tag = "v2.17.0";
     let url = github::validate_github_url(&format!(
         "https://api.github.com/repos/{repo}/releases/tags/{tag}"
     ))?;
@@ -276,34 +288,14 @@ async fn runtime(status: &Status, cache: &Path, bundle: &Path) -> Result<Files> 
     let mut files = aura_files(bundle)?;
     let client = github::build_client()?;
     if !status.boot {
-        let zip = release(
-            &client,
-            cache,
-            "DS-Homebrew/nds-bootstrap",
-            "nds-bootstrap.zip",
-        )
-        .await?;
+        let zip = bootstrap_release(&client, cache).await?;
         let data = member(&zip, "nds-bootstrap-release.nds", 16 << 20)?;
-        if !nds(&data) {
+        if sha256_hex(&data) != BOOT_SHA || !compatible_bootstrap(&data) {
             return Err("Invalid nds-bootstrap executable.".into());
         }
         files.push((BOOT, data));
     }
     if !status.runtime {
-        let zip = release(
-            &client,
-            cache,
-            "LNH-team/pico-loader",
-            "Pico_Loader_DSPICO.zip",
-        )
-        .await?;
-        let p7 = member(&zip, "picoLoader7.bin", 256 << 10)?;
-        let p9 = member(&zip, "picoLoader9.bin", 256 << 10)?;
-        if !compatible_loader(&p9, &p7) {
-            return Err(
-                "The Pico Loader files don’t match Aura’s DS bridge. No files changed.".into(),
-            );
-        }
         // Read only the size data. No menu executable, UI or configuration is installed.
         let url = format!(
             "https://raw.githubusercontent.com/DS-Homebrew/TWiLightMenu/{DB_REV}/universal/include/ROMList.h"
@@ -324,7 +316,7 @@ async fn runtime(status: &Status, cache: &Path, bundle: &Path) -> Result<Files> 
         if sha256_hex(&db) != DB_SHA {
             return Err("Save data table changed.".into());
         }
-        files.extend([(P7, p7), (P9, p9), (DB, db)]);
+        files.push((DB, db));
     }
     Ok(files)
 }
@@ -400,6 +392,8 @@ mod tests {
             "_aura/profiles.json",
             "roms/nds/a.sav",
             "_nds/nds-bootstrap.ini",
+            "_aura/picoLoader7.bin",
+            "_aura/picoLoader9.bin",
             "_pico/picoLoader7.bin",
         ];
         for file in old {
@@ -427,7 +421,7 @@ mod tests {
             d,
             &token,
             Route::Aura,
-            vec![(BRIDGE, bridge.clone()), (BOOT, bridge)],
+            vec![(BRIDGE, bridge), (BOOT, bootstrap_fixture())],
         )
         .unwrap();
         assert!(s.bridge && s.boot && !s.runtime);
@@ -488,22 +482,45 @@ mod tests {
         assert_eq!(after.route, Route::Card);
         assert!(!d.join(DSX).exists() && !d.join(CIA).exists() && !d.join(BRIDGE).exists());
     }
+    fn bootstrap_fixture() -> Vec<u8> {
+        let mut data = vec![0; 528];
+        data[..16].copy_from_slice(b"NDSBOOTSTRAPKBSE");
+        data[0x12] = 3;
+        for i in [0x20, 0x30, 0x1c0, 0x1d0] {
+            data[i + 1] = 2;
+            data[i + 7] = 2;
+            data[i + 11] = 2;
+            data[i + 12] = 16;
+        }
+        data
+    }
+
     #[test]
-    fn loader_contract_matches_the_bridge_without_using_the_flashcart_namespace() {
-        let arm9 = vec![0xA5; 1024];
-        let mut arm7 = vec![0; 0x800];
-        arm7[..4].copy_from_slice(&0x0600_048Cu32.to_le_bytes());
-        arm7[10..12].copy_from_slice(&3u16.to_le_bytes());
-        assert!(parse_pico_loader_images(&arm9, &arm7).is_ok());
-        assert!(!compatible_loader(&arm9, &arm7));
-        arm7.extend_from_slice(b"/_pico/picoLoader7.bin\0");
-        assert!(!compatible_loader(&arm9, &arm7));
-        arm7.extend_from_slice(b"/_pico/picoLoader9.bin");
-        assert!(!compatible_loader(&arm9, &arm7));
-        arm7.push(0);
-        assert!(compatible_loader(&arm9, &arm7));
-        assert_eq!(P7, "_aura/picoLoader7.bin");
-        assert_eq!(P9, "_aura/picoLoader9.bin");
+    fn bridge_rejects_non_bootstrap_and_damaged_dsi_payloads() {
+        let data = bootstrap_fixture();
+        assert!(compatible_bootstrap(&data));
+        assert!(!compatible_bootstrap(&data[..527]));
+        for (i, value) in [(0, 0), (0x12, 0), (0x70, 1), (0x2b, 0xff), (0x1df, 0xff)] {
+            let mut bad = data.clone();
+            bad[i] = value;
+            assert!(!compatible_bootstrap(&bad));
+        }
+    }
+
+    #[test]
+    fn legacy_loader_files_are_not_inspected_or_staged() {
+        let tmp = fixture();
+        let d = tmp.path();
+        let before = inspect(d, d).unwrap();
+        fs::create_dir_all(d.join("_aura/picoLoader7.bin")).unwrap();
+        fs::create_dir_all(d.join("_aura/picoLoader9.bin")).unwrap();
+        assert_eq!(inspect(d, d).unwrap().token, before.token);
+        let files =
+            aura_files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs/ds")).unwrap();
+        assert_eq!(
+            files.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+            [DSX, CIA, BRIDGE]
+        );
     }
 
     #[test]

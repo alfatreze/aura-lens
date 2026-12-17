@@ -1,22 +1,26 @@
 <script lang="ts">
-  import {supportSnapshot,saveSupportFile} from '../api';
+  import {supportSnapshot,saveSupportFile,supportDestination,previewPrivateReport,submitPrivateReport,deletePrivateReport} from '../api';
   import {decodeProbe,probeAdvice,mayContainPrivateDetails} from '../support';
   import Button from '../ui/Button.svelte';
   import Modal from '../ui/Modal.svelte';
   import Icon from '../ui/Icon.svelte';
 
   let {close,path,channel,screen}:{close:()=>void;path:string|null;channel:boolean;screen:string}=$props();
-  let step=$state<'details'|'test'|'review'>('details');
-  import {untrack} from 'svelte';
+  let step=$state<'details'|'test'|'review'|'send'|'delete'|'sent'|'deleted'>('details');
+  import {onMount,untrack} from 'svelte';
+  let origin=$state<string|null>(null), privateJson=$state(''), invite=$state(''), reference=$state('');
+  let agreed=$state(false);
+  onMount(()=>{void supportDestination().then(value=>{origin=value}).catch(()=>{origin=null})});
   const topics:Record<string,string>={browse:'Library',profiles:'Profiles & saves',software:'Software',push3ds:'Air Sync',overview:'Card detection',switcher:'Startup'};
   let category=$state(untrack(()=>topics[screen]??'Other')),frequency=$state('Unknown'),notes=$state('');
   let history=$state(true),card=$state(false),loading=$state(false);
+  const ready=$derived(!loading && agreed && /^[a-f0-9]{64}$/.test(invite.trim()));
   let codes=$state(['','']),message=$state(''),error=$state(''),json=$state('');
   const tests=$derived(codes.map(decodeProbe));
   const privacyHint=$derived(mayContainPrivateDetails(notes));
   const invalid=$derived(codes.some((c,i)=>c.trim()&&!tests[i]));
   function go(to:typeof step){
-    step=to;message='';error='';
+    step=to;message='';error='';agreed=false;invite='';
   }
   async function review(){
     if(loading||invalid)return;
@@ -29,6 +33,27 @@
       go('review');
     }catch(e){error=String(e)}finally{loading=false}
   }
+  async function preparePrivate(){
+    if(!origin||loading||step!=='review')return;
+    loading=true;error='';
+    try{
+      privateJson=await previewPrivateReport(json);
+      go('send');
+    }catch(e){error=String(e)}finally{loading=false}
+  }
+  async function confirmAction(){
+    if(!origin||!ready||!['send','delete'].includes(step))return;
+    loading=true;error='';
+    try{
+      if(step==='send'){
+        reference=await submitPrivateReport(origin,invite.trim(),privateJson,agreed);
+        go('sent');
+      }else{
+        await deletePrivateReport(origin,invite.trim(),agreed);
+        go('deleted');
+      }
+    }catch(e){error=String(e);agreed=false}finally{loading=false}
+  }
   async function save(probe:boolean){
     loading=true;error='';message='';
     try{
@@ -38,7 +63,7 @@
   }
 </script>
 
-<Modal open locked={loading} title={step==='test'?'Test dual-card access':step==='review'?'Review report':'Help & diagnostics'} onclose={close}>
+<Modal open locked={loading} title={step==='test'?'Test dual-card access':step==='review'?'Review report':step==='send'?'Review private report':step==='delete'?'Delete a private report':'Help & diagnostics'} onclose={close}>
   <div class="support" inert={loading}>
     {#if step==='details'}
       <h2>Report a problem</h2>
@@ -79,7 +104,10 @@
           <Icon name="arrow-right"/>
         </button>
       {/if}
-      <footer><Button variant="primary" loading={loading} disabled={invalid} onclick={review}>Preview report</Button></footer>
+      <footer>
+        {#if origin}<Button disabled={loading} onclick={()=>go('delete')}>Delete a sent report…</Button>{/if}
+        <Button variant="primary" loading={loading} disabled={invalid} onclick={review}>Preview report</Button>
+      </footer>
     {:else if step==='test'}
       <h2>Can both cards be read?</h2>
       <p>Compare two ways of starting the same read-only check on a 3DS. Keep both cards inserted during each test.</p>
@@ -109,6 +137,40 @@
         {/if}
       {/each}
       <footer><Button disabled={invalid||loading} onclick={()=>go('details')}>Back to report</Button></footer>
+    {:else if step==='send' || step==='delete'}
+      <p class="origin">Private support at <strong>{origin}</strong></p>
+      {#if step==='send'}
+        <p>Only the JSON below goes into the report. Your written description stays on this Mac.</p>
+        <textarea class="preview private" aria-label="Exact private report" readonly value={privateJson}></textarea>
+        <small>Support keeps this report for up to seven days. Keep your original support code to delete it earlier.</small>
+      {:else}
+        <p>Use your original support code to permanently delete the report on this server. Your saved local files stay on this Mac.</p>
+      {/if}
+      <label>Private support code
+        <input type="password" maxlength="64" autocomplete="off" spellcheck="false" bind:value={invite} oninput={()=>agreed=false}/>
+      </label>
+      <small>Use the 64-character code supplied by support. It travels separately to authorize this request. Never enter your console pairing code.</small>
+      <label class="check">
+        <input type="checkbox" bind:checked={agreed}/>
+        {step==='send'?'I reviewed this JSON and agree to send it once to this address.':'I understand this permanently deletes the report.'}
+      </label>
+      <footer>
+        <Button disabled={loading} onclick={()=>go(step==='send'?'review':'details')}>Cancel</Button>
+        <Button variant="primary" disabled={!ready} loading={loading} onclick={confirmAction}>{step==='send'?'Send privately':'Delete report'}</Button>
+      </footer>
+    {:else if step==='sent' || step==='deleted'}
+      {#if step==='sent'}
+        <h2>Private report sent</h2>
+        <p>Give support this reference <strong class="origin">{reference}</strong></p>
+        <small>Keep the original private code if you want to delete this report before it expires in seven days.</small>
+      {:else}
+        <h2>Private report deleted</h2>
+        <p>The report has been removed from the server.</p>
+      {/if}
+      <footer>
+        {#if step==='sent'}<Button onclick={()=>go('delete')}>Delete report…</Button>{/if}
+        <Button variant="primary" onclick={close}>Done</Button>
+      </footer>
     {:else}
       <p>This is the entire file. Check your description before sharing it with support.</p>
       {#if privacyHint}<p role="alert">Choose Edit report to remove any private details before sharing.</p>{/if}
@@ -116,6 +178,7 @@
       {#if message}<p role="status">{message}</p>{/if}
       <footer>
         <Button disabled={loading} onclick={()=>go('details')}>Edit report</Button>
+        {#if origin}<Button disabled={loading} onclick={preparePrivate}>Review for private support…</Button>{/if}
         <Button variant="primary" loading={loading} onclick={()=>save(false)}>Save report…</Button>
       </footer>
     {/if}
@@ -134,10 +197,13 @@
   label{font-weight:600}.check{font-weight:400;cursor:pointer}
   small,label span,p{color:var(--text-muted);font-weight:400}
   small{display:block;font-size:13px}
-  select,textarea,input[type=text]{display:block;margin-top:5px;width:100%;font:inherit;font-weight:400;border-radius:9px;border:1px solid var(--rule);background:var(--paper);color:inherit;padding:9px}
+  select,textarea,input[type=text],input[type=password]{display:block;margin-top:5px;width:100%;font:inherit;font-weight:400;border-radius:9px;border:1px solid var(--rule);background:var(--paper);color:inherit;padding:9px}
   input[type=text]{text-transform:uppercase;font-family:monospace}
   textarea{resize:vertical}
-  footer{justify-content:flex-end}
+  footer{justify-content:flex-end;flex-wrap:wrap}
+  .origin{overflow-wrap:anywhere}
+  .preview.private{height:25vh}
+  input[type=password]{font-family:monospace}
   .preview{background:var(--rail);height:44vh;max-height:48vh;min-width:0;white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto;border-radius:12px;padding:12px;margin:0;font:12px/1.5 monospace}
   [role=status]{color:var(--accent)}
   [role=alert]{color:var(--danger, #ba582d)}

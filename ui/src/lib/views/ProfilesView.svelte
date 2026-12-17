@@ -18,6 +18,7 @@
   import Modal from '../ui/Modal.svelte';
   import Spinner from '../ui/Spinner.svelte';
   import {
+    revealInFinder,
     createProfile,
     deleteProfile,
     getActiveVolumeJob,
@@ -29,6 +30,7 @@
     formatBytes,
     type ActiveVolumeJobInfo,
     type ProfilesInventory,
+    type QuarantinedSaveEntry,
     type RgbColorDoc,
 
     type UserProfile,
@@ -160,11 +162,63 @@
     finally{await releaseBusyOrTrackUnresolved()}
   }
 
+  type SnapshotSummary = {sha256:string; totalBytes:number; fileCount:number};
+  type RecoveryReview = {
+    token:string; player:string; source:SnapshotSummary; previous:SnapshotSummary|null;
+    resuming:boolean; backup:string|null;
+  };
+  let recovered=$state<QuarantinedSaveEntry|null>(null);
+  let recipient=$state('');
+  let recoveryReview=$state<RecoveryReview|null>(null);
+  let recoveryError=$state('');
+  let confirmedReplace=$state(false);
+  let backupFolder=$state('');
+  const matching=$derived(!!recoveryReview?.previous && recoveryReview.previous.sha256===recoveryReview.source.sha256);
+  const conflict=$derived(!!recoveryReview?.previous && !matching);
+  function openRecovery(entry:QuarantinedSaveEntry|null){
+    recovered=entry;
+    recipient='';
+    recoveryReview=null;
+    confirmedReplace=false;
+    recoveryError='';
+  }
+  async function assignRecovered(){
+    if(!recovered||!recipient||blocked||matching||conflict&&!confirmedReplace)return;
+    const path=cardPath;
+    const confirmation=recoveryReview ? {token:recoveryReview.token,replace_previous:confirmedReplace} : null;
+    busy=true;
+    recoveryError='';
+    try{
+      const data=await invoke<RecoveryReview>('resolve_quarantined_save',{
+        cardPath:path,quarantineDirName:recovered.dirName,assignedUid:recipient,confirmation,
+      });
+      if(path!==cardPath)return;
+      if(!confirmation){
+        recoveryReview=data;
+        return;
+      }
+      backupFolder=data.backup??'';
+      selectedUid=recipient;
+      openRecovery(null);
+      successMsg='Snapshot saved for '+data.player+'. Open Aura on the 3DS to confirm the live save owner.';
+      await reloadProfiles();
+      onChanged?.();
+    }catch(e){
+      recoveryReview=null;
+      confirmedReplace=false;
+      recoveryError=String(e);
+    }finally{
+      if(path===cardPath)await releaseBusyOrTrackUnresolved();
+    }
+  }
+
   let lastCardPath = '';
   $effect(() => {
     const path = cardPath;
     if (path !== lastCardPath) {
       lastCardPath = path;
+      backupFolder='';
+      openRecovery(null);
 
       stopUnresolvedJobPolling();
       unresolvedJob = null;
@@ -463,13 +517,18 @@
     {#each inventory.warnings as warning}<div class="notice warn">{warning}</div>{/each}
     {#if inventory.quarantinedSaves.length}
       <section>
-        <h3>Recovered saves</h3><p>Safely eject this card and open Aura on the 3DS. Choose the owner when Aura shows the recovered saves. Lens keeps these copies intact.</p>
+        <h3>Recovered saves</h3>
+        <p>Save a copy to a player’s snapshots here. Open Aura on the 3DS to confirm who owns the live game save.</p>
+        {#if backupFolder}<Button size="sm" onclick={()=>revealInFinder(backupFolder).catch(e=>errorMsg=String(e))}>Show recovery backup on this Mac</Button>{/if}
         {#each inventory.quarantinedSaves as q}
           {@const queued = inventory.pendingQuarantineReconcile?.find(r => r.quarantineDir.replace(/^\/+/, '') === q.dirName || r.quarantineDir.replace(/^\/+/, '') === q.relPath)}
           <div class="row save">
             <div class="grow"><strong>{items.find(i => i.id === q.titleIdHex.toUpperCase())?.name ?? q.titleIdHex}</strong>
               <small>{q.timestamp} · {formatBytes(q.totalBytes)}</small><small>{q.relPath}</small></div>
             {#if queued}<small>Previous request for {profileLabelForUid(queued.assignedUid)} · Check on the 3DS</small>{/if}
+            {#if consoleCard && inventory.manifest_exists && q.fileCount && q.totalBytes}
+              <Button size="sm" disabled={blocked} onclick={()=>openRecovery(q)}>Assign snapshot</Button>
+            {:else}<small>Review this save in Aura on the 3DS.</small>{/if}
           </div>
         {/each}
       </section>
@@ -678,6 +737,48 @@
       {#if errorMsg}<div class="notice danger" role="alert">{errorMsg}</div>{/if}
       <footer class="row"><span class="grow"></span><Button disabled={busy} onclick={() => transferOpen = false}>Cancel</Button>
         <Button variant={txMoveFile ? 'danger' : 'primary'} disabled={blocked || (!snapshot&&(!txRomRelPath||!txGameCode)) || !txToUid8} onclick={snapshot?sendSnapshot:handleTransferSave}>{txMoveFile ? 'Move save' : 'Copy save'}</Button>
+      </footer>
+    </div>
+  {/if}
+</Modal>
+
+<Modal open={!!recovered} locked={busy} title="Assign a recovered snapshot" onclose={()=>openRecovery(null)}>
+  {#if inventory && recovered}
+    <div class="editor">
+      <div>
+        <strong>{items.find(i=>i.id===recovered?.titleIdHex.toUpperCase())?.name ?? recovered.titleIdHex}</strong>
+        <p>{recovered.timestamp} · {formatBytes(recovered.totalBytes)} · {recovered.fileCount} files</p>
+      </div>
+      {#if recoveryReview}
+        <p>Player · <strong>{recoveryReview.player}</strong></p>
+        {#if recoveryReview.resuming}<div class="notice warn">An earlier copy stopped before completion. Lens checked the backup and will resume from the last verified step. Finish before using this card on the 3DS.</div>{/if}
+        {#if matching}
+          <div class="notice success">This player already has the same snapshot. No changes are needed.</div>
+        {:else if recoveryReview.previous}
+          <div class="notice warn"><strong>This player already has a different snapshot</strong>
+            <p>Current · {formatBytes(recoveryReview.previous.totalBytes)} · {recoveryReview.previous.sha256.slice(0,10)}</p>
+            <p>Recovered · {formatBytes(recoveryReview.source.totalBytes)} · {recoveryReview.source.sha256.slice(0,10)}</p>
+          </div>
+          <label class="row"><input type="checkbox" disabled={busy} bind:checked={confirmedReplace}/>
+            Archive the current snapshot on this card and replace it with the recovered copy.</label>
+        {/if}
+        {#if !matching}<p>Lens verifies a backup on this Mac before changing the card. Both versions are preserved when replacing a snapshot.</p>{/if}
+      {:else}
+        <label>Save to player
+          <select disabled={busy} bind:value={recipient}>
+            <option value="">Choose a player</option>
+            {#each inventory.items as item}<option value={item.profile.uid8}>{item.profile.displayName}</option>{/each}
+          </select>
+        </label>
+      {/if}
+      <p>The recovered original stays on the card. Only Aura on the 3DS can verify and assign the live save.</p>
+      {#if recoveryError}<div class="notice danger" role="alert">{recoveryError}</div>{/if}
+      <footer class="row">
+        <Button disabled={busy} onclick={()=>openRecovery(null)}>{matching?'Done':recoveryReview?.resuming?'Close for now':conflict?'Keep current':'Cancel'}</Button>
+        <span class="grow"></span>
+        {#if recoveryReview && !recoveryReview.resuming}<Button disabled={busy} variant="ghost" onclick={()=>openRecovery(recovered)}>Change player</Button>{/if}
+        {#if !matching}<Button variant="primary" disabled={blocked || !recipient || conflict&&!confirmedReplace} loading={busy} onclick={assignRecovered}>
+          {recoveryReview?.resuming?'Resume assignment':recoveryReview?'Save snapshot':'Review snapshot'}</Button>{/if}
       </footer>
     </div>
   {/if}

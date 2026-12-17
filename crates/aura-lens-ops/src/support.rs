@@ -1,4 +1,5 @@
 //! Allowlisted facts only. Never return the input strings or log lines to the caller.
+pub mod intake;
 use crate::batch;
 use aura_lens_core::DeviceTarget;
 use serde::Serialize;
@@ -24,6 +25,7 @@ struct Events {
 const AURA: &[&str] = &[
     "AURA.boot_n3ds",
     "AURA.boot_o3ds",
+    "AURA.boot_unknown",
     "DS1.path_invalid",
     "DS1.save_probe_failed",
     "DS1.binding_failed",
@@ -114,7 +116,10 @@ fn events(root: &Path, rel: &str, bridge: bool) -> Events {
             line.strip_prefix(b"[INFO] ")
         };
         if let Some(code) = allowed.iter().find(|code| Some(code.as_bytes()) == message) {
-            if matches!(*code, "DS1.boot" | "AURA.boot_n3ds" | "AURA.boot_o3ds") {
+            if matches!(
+                *code,
+                "DS1.boot" | "AURA.boot_n3ds" | "AURA.boot_o3ds" | "AURA.boot_unknown"
+            ) {
                 // Older runs can include an already-resolved error.
                 result.recent.clear();
                 result.boot = Some(*code);
@@ -154,8 +159,6 @@ pub fn inspect(root: &Path) -> Result<CardFacts, String> {
         ),
         ("bootstrap", "_nds/nds-bootstrap-release.nds"),
         ("save_size_table", "_aura/ds/ROMList.h"),
-        ("bridge_loader7", "_aura/picoLoader7.bin"),
-        ("bridge_loader9", "_aura/picoLoader9.bin"),
         ("cart_loader7", "_pico/picoLoader7.bin"),
         ("cart_loader9", "_pico/picoLoader9.bin"),
         ("picoboot", "_picoboot.nds"),

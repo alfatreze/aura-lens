@@ -143,6 +143,28 @@ fn check_model(detected: ConsoleModel, modern: bool, selected: ConsoleModel) -> 
     }
     Ok(())
 }
+// SD cards can move between consoles. A local boot record is only a hint.
+// The receiver, in contrast, reports the hardware on its authenticated channel.
+fn last_boot_model(log: &[u8]) -> ConsoleModel {
+    log.split_inclusive(|&b| b == b'\n').rev()
+        .filter_map(|line| line.strip_suffix(b"\n"))
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        .find_map(|line| match line {
+            b"[INFO] AURA.boot_n3ds" => Some(ConsoleModel::New3ds),
+            b"[INFO] AURA.boot_o3ds" => Some(ConsoleModel::Old3ds),
+            b"[INFO] AURA.boot_unknown" => Some(ConsoleModel::Unknown),
+            _ => None,
+        })
+        .unwrap_or(ConsoleModel::Unknown)
+}
+
+fn verify_receiver_model(expected: Option<ConsoleModel>, live: ConsoleModel) -> Result<(), String> {
+    if expected.is_some_and(|model| live == ConsoleModel::Unknown || model != live) {
+        return Err("The connected console does not confirm the model required by this release. Reconnect in Secure Air Sync.".into());
+    }
+    Ok(())
+}
+
 fn compatible(rule: &str, console: bool, model: ConsoleModel) -> bool {
     match rule {
         "ds" => true,
@@ -364,6 +386,7 @@ pub struct Review {
     pub sha: String,
     pub published_hash: bool,
     pub recovery: bool,
+    pub available_bytes: Option<u64>,
     #[serde(skip)]
     mount: Option<Mount>,
     pub size: u64,
@@ -380,6 +403,8 @@ pub struct Review {
     target: DeviceTarget,
     #[serde(skip)]
     wireless: Option<(String, String)>,
+    #[serde(skip)]
+    required_model: Option<ConsoleModel>,
 }
 fn target(root: &Path) -> Result<DeviceTarget, String> {
     let t = inspect_card(root).map_err(|e| e.message)?.detected_target;
@@ -437,6 +462,22 @@ fn existing(path: &Path) -> Result<Option<Vec<u8>>, String> {
     }
     fs::read(path).map(Some).map_err(|e| e.to_string())
 }
+// A release review never stores the pairing secret. Every new connection
+// authenticates independently, including after a long release download.
+fn receiver(address: &str, key: Option<&str>) -> Result<Device, String> {
+    let secret = key
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("Enter the temporary code shown in Aura’s Secure Air Sync screen.")?;
+    Device::connect_secure(address, secret)
+}
+fn check_wireless_space(size: u64, free: u64, identical: bool) -> Result<(), String> {
+    if !identical {
+        crate::executor::check_space(size, free)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn prepare(
     cache: &Path,
     root: &Path,
@@ -445,6 +486,7 @@ pub async fn prepare(
     model: ConsoleModel,
     wifi: Option<String>,
     expected_id: Option<String>,
+    link_key: Option<&str>,
 ) -> Result<Review, String> {
     let app = lookup(cache, slug)?;
     let family = if file.ends_with(".nds") { "DS" } else { "3DS" };
@@ -457,8 +499,14 @@ pub async fn prepare(
     } else {
         None
     };
+    let required_model = match app.requirements.get(file).map(String::as_str) {
+        Some("old") => Some(ConsoleModel::Old3ds),
+        Some("new") => Some(ConsoleModel::New3ds),
+        _ => None,
+    };
     let (t, path, wireless) = if let Some(address) = wifi {
-        let mut d = Device::connect(&address)?;
+        let mut d = receiver(&address, link_key)?;
+        verify_receiver_model(required_model, d.console_model()?)?;
         let id = d.console_id()?;
         if expected_id.as_deref() != Some(&sha256_hex(id.as_bytes())) {
             return Err("Different 3DS detected. Reconnect in Air Sync.".into());
@@ -504,6 +552,7 @@ pub async fn prepare(
             sha: state,
             published_hash: false,
             recovery: true,
+            available_bytes: None,
             mount,
             size: 0,
             same: false,
@@ -514,6 +563,7 @@ pub async fn prepare(
             original: None,
             target: t,
             wireless,
+            required_model,
         });
     }
     drop(remote);
@@ -579,13 +629,16 @@ pub async fn prepare(
     if !valid {
         return Err("The downloaded file doesn’t match this app or format.".into());
     }
+    let mut available_bytes = None;
     let original = if let Some((address, id)) = &wireless {
-        // The release download can outlive an idle FTPD session. Reconnect
+        // The release download can outlive an idle receiver session. Reconnect
         // and check the same console before reading the destination.
-        let mut d = Device::connect(address)?;
+        let mut d = receiver(address, link_key)?;
+        verify_receiver_model(required_model, d.console_model()?)?;
         if d.console_id()? != *id {
-            return Err("Different console. Reconnect to FTPD.".into());
+            return Err("Different console. Reconnect in Secure Air Sync.".into());
         }
+        available_bytes = Some(d.free_bytes()?);
         d.get(&path, LIMIT)?
     } else {
         existing(&resolve_confined_card_path(root, &path)?)?
@@ -600,6 +653,9 @@ pub async fn prepare(
         }
     }
     let sha = artifact.sha256;
+    if let Some(free) = available_bytes {
+        check_wireless_space(asset.size, free, original.as_ref() == Some(&sha))?;
+    }
     if let Some(ref expected) = mount
         && batch::mount(root)? != *expected
     {
@@ -610,12 +666,14 @@ pub async fn prepare(
     Ok(Review {
         mount,
         recovery: false,
+        available_bytes,
         same: original.as_ref() == Some(&sha),
         replacing: original.is_some(),
         published_hash: digest.is_some(),
         root: root.into(),
         target: t,
         wireless,
+        required_model,
         repo: app.repo,
         source,
         original,
@@ -630,14 +688,21 @@ impl Review {
     pub fn wireless_address(&self) -> Option<&str> {
         self.wireless.as_ref().map(|(address, _)| address.as_str())
     }
-    pub fn apply(self, root: &Path, token: &str, journal: &Path) -> Result<Option<String>, String> {
+    pub fn apply(
+        self,
+        root: &Path,
+        token: &str,
+        journal: &Path,
+        link_key: Option<&str>,
+    ) -> Result<Option<String>, String> {
         if token != self.token || root != self.root || self.same {
             return Err("Review the release again.".into());
         }
         if let Some((address, id)) = &self.wireless {
-            let mut device = Device::connect(address)?;
+            let mut device = receiver(address, link_key)?;
+            verify_receiver_model(self.required_model, device.console_model()?)?;
             if device.console_id()? != *id {
-                return Err("Different console. Reconnect to FTPD.".into());
+                return Err("Different console. Reconnect in Secure Air Sync.".into());
             }
             if self.recovery {
                 let dir = backup_dir(journal)?;
@@ -651,6 +716,9 @@ impl Review {
                 Some(self.size),
                 Some(&self.sha),
             )?;
+            // The console may have used free clusters since review. Reserve
+            // the entire new file while the old copy still exists.
+            check_wireless_space(bytes.len() as u64, device.free_bytes()?, false)?;
             let dir = backup_dir(journal)?;
             device
                 .replace(&self.path, self.original.as_deref(), &bytes, &dir)
@@ -715,15 +783,20 @@ pub use shortcuts::{ShortcutScan, shortcut_scan};
 
 #[derive(Serialize)]
 pub struct Presence {
+    observed_model: ConsoleModel,
     id: String,
     installed: Vec<u64>,
     files: Vec<String>,
     menu: bool,
 }
-pub fn presence(path: &Path, wifi: Option<String>) -> Result<Presence, String> {
+pub fn presence(
+    path: &Path,
+    wifi: Option<String>,
+    link_key: Option<&str>,
+) -> Result<Presence, String> {
     let console = wifi.is_some() || target(path)? == DeviceTarget::Nintendo3ds;
     let mut device = if let Some(addr) = wifi {
-        Device::connect(&addr)?
+        receiver(&addr, link_key)?
     } else {
         Device::Local(path.into())
     };
@@ -732,6 +805,7 @@ pub fn presence(path: &Path, wifi: Option<String>) -> Result<Presence, String> {
 
 fn read_presence(device: &mut Device, console: bool) -> Result<Presence, String> {
     let mut out = Presence {
+        observed_model: ConsoleModel::Unknown,
         id: String::new(),
         installed: vec![],
         files: vec![],
@@ -739,6 +813,16 @@ fn read_presence(device: &mut Device, console: bool) -> Result<Presence, String>
     };
     if console {
         let ids = device.console_id()?;
+        out.observed_model = match device {
+            Device::Local(_) => device
+                .get("_aura/logs/aura.log", 68 * 1024)
+                .ok()
+                .flatten()
+                .as_deref()
+                .map(last_boot_model)
+                .unwrap_or(ConsoleModel::Unknown),
+            _ => device.console_model()?,
+        };
         out.id = sha256_hex(ids.as_bytes());
         out.menu = device
             .get("boot.3dsx", LIMIT)?
@@ -768,7 +852,7 @@ fn read_presence(device: &mut Device, console: bool) -> Result<Presence, String>
                         Device::Local(root) => aura_lens_core::browse::installed_app(
                             &resolve_confined_card_path(root, &title_dir)?,
                         ),
-                        Device::Wifi(_) => device
+                        _ => device
                             .list(&format!("{title_dir}/content"))?
                             .iter()
                             .any(|e| {
@@ -829,6 +913,16 @@ mod tests {
         assert!(entries[1].files.is_empty());
     }
     #[test]
+    fn wireless_preflight_requires_space_for_staging_and_an_authenticated_receiver() {
+        let bytes = 12_u64 << 20;
+        let enough = bytes + (128 << 20);
+        assert!(check_wireless_space(bytes, enough, false).is_ok());
+        assert!(check_wireless_space(bytes, enough - 1, false).is_err());
+        assert!(check_wireless_space(bytes, 0, true).is_ok());
+        assert!(receiver("192.168.1.1:5002", None).is_err());
+        assert!(receiver("192.168.1.1:5002", Some(" ")).is_err());
+    }
+    #[test]
     fn checks_existing_files_and_rejects_ambiguous_destinations() {
         let card = tempfile::tempdir().unwrap();
         let root = card.path();
@@ -878,8 +972,10 @@ mod tests {
             root: root.into(),
             mount: Some(batch::mount(root).unwrap()),
             recovery: false,
+            available_bytes: None,
             target: DeviceTarget::Nintendo3ds,
             wireless: None,
+            required_model: None,
             token: "ok".into(),
             path: "3ds/demo/demo.3dsx".into(),
             version: "v1".into(),
@@ -893,15 +989,18 @@ mod tests {
             source: source.clone(),
         };
         fs::write(&dest, b"other").unwrap();
-        assert!(plan().apply(root, "ok", journal.path()).is_err());
+        assert!(plan().apply(root, "ok", journal.path(), None).is_err());
         assert_eq!(fs::read(&dest).unwrap(), b"other");
         fs::write(&dest, before).unwrap();
-        assert!(plan().apply(root, "bad", journal.path()).is_err());
+        assert!(plan().apply(root, "bad", journal.path(), None).is_err());
         fs::write(&source, b"corrupt").unwrap();
-        assert!(plan().apply(root, "ok", journal.path()).is_err());
+        assert!(plan().apply(root, "ok", journal.path(), None).is_err());
         assert_eq!(fs::read(&dest).unwrap(), before);
         fs::write(&source, after).unwrap();
-        let backup = plan().apply(root, "ok", journal.path()).unwrap().unwrap();
+        let backup = plan()
+            .apply(root, "ok", journal.path(), None)
+            .unwrap()
+            .unwrap();
         assert_eq!(fs::read(backup).unwrap(), before);
         assert_eq!(fs::read(&dest).unwrap(), after);
         let mut pending = plan();
@@ -920,7 +1019,7 @@ mod tests {
         assert_eq!(target(root).unwrap(), DeviceTarget::Nintendo3ds);
         assert!(
             pending
-                .apply(root, "ok", journal.path())
+                .apply(root, "ok", journal.path(), None)
                 .unwrap_err()
                 .contains("changed")
         );
@@ -931,6 +1030,28 @@ mod tests {
 #[cfg(test)]
 mod compatibility_tests {
     use super::*;
+    #[test]
+    fn model_hints_require_exact_complete_boot_records_and_never_override_live_hardware() {
+        use ConsoleModel::*;
+        assert_eq!(last_boot_model(b"[INFO] AURA.boot_n3ds\r\n"), New3ds);
+        assert_eq!(
+            last_boot_model(b"[INFO] AURA.boot_n3ds\n[INFO] AURA.boot_o3ds\n[INFO] other\n"),
+            Old3ds
+        );
+        assert_eq!(
+            last_boot_model(b"noise [INFO] AURA.boot_n3ds\n[INFO] AURA.boot_o3ds-extra\n[INFO] AURA.boot_n3ds"),
+            Unknown
+        );
+        assert_eq!(
+            last_boot_model(b"[INFO] AURA.boot_n3ds\n[INFO] AURA.boot_unknown\n"),
+            Unknown
+        );
+        assert!(verify_receiver_model(None, Unknown).is_ok());
+        assert!(verify_receiver_model(Some(New3ds), Unknown).is_err());
+        assert!(verify_receiver_model(Some(New3ds), Old3ds).is_err());
+        assert!(verify_receiver_model(Some(Old3ds), New3ds).is_err());
+        assert!(verify_receiver_model(Some(Old3ds), Old3ds).is_ok());
+    }
     #[test]
     fn rejects_model_specific_builds_on_unknown_or_wrong_hardware() {
         let entries=parse(br#"[{"slug":"demo","title":"Test","description":"New 3DS only","systems":["3DS"],"github":"Demo/One","downloads":{"Demo.3dsx":{}}}]"#).unwrap();
@@ -955,6 +1076,29 @@ mod compatibility_tests {
         assert_eq!(requirement("demo", "Requires DSi mode", "demo.nds"), "dsi");
     }
     #[test]
+    fn local_presence_never_exports_aura_log_contents_or_uses_oversized_logs() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        fs::create_dir_all(root.join("Nintendo 3DS/0123456789abcdef0123456789abcdef")).unwrap();
+        let log = root.join("_aura/logs/aura.log");
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        fs::write(&log, b"[INFO] AURA.boot_n3ds\nprivate-log-data\n").unwrap();
+        let read = || read_presence(&mut Device::Local(root.into()), true).unwrap();
+        let observed = read();
+        assert_eq!(observed.observed_model, ConsoleModel::New3ds);
+        assert!(!serde_json::to_string(&observed).unwrap().contains("private-log-data"));
+        fs::OpenOptions::new().write(true).open(&log).unwrap().set_len(70 * 1024).unwrap();
+        assert_eq!(read().observed_model, ConsoleModel::Unknown);
+        #[cfg(unix)]
+        {
+            fs::remove_file(&log).unwrap();
+            let outside = tempfile::NamedTempFile::new().unwrap();
+            fs::write(outside.path(), b"[INFO] AURA.boot_o3ds\n").unwrap();
+            std::os::unix::fs::symlink(outside.path(), &log).unwrap();
+            assert_eq!(read().observed_model, ConsoleModel::Unknown);
+        }
+    }
+    #[test]
     fn distinguishes_installed_content_from_save_folders_and_installers() {
         let t = tempfile::tempdir().unwrap();
         let root = t.path();
@@ -965,7 +1109,7 @@ mod compatibility_tests {
         fs::write(root.join("boot.firm"), b"Luma3DS v13.5").unwrap();
         fs::write(root.join("cias/app.cia"), b"installer").unwrap();
         fs::write(path.join("00012300/content/file.app"), b"installed").unwrap();
-        let p = presence(root, None).unwrap();
+        let p = presence(root, None, None).unwrap();
         assert_eq!(p.installed, [0x12300]);
         assert_eq!(p.files, ["cias/app.cia"]);
     }

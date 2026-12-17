@@ -2,14 +2,16 @@
   import {invoke} from '../api';
   import {onMount,tick} from 'svelte';
   import {inspectSwitcher,isTauriRuntime} from '../api';
-  import {guide,sources,ftpSession,stages,standardConsole,describe,type Guide,type Scan} from '../shortcuts';
+  import {secureAddress,validSecureKey} from '../transfer';
+  import {guide,sources,stages,standardConsole,describe,type Guide,type Scan} from '../shortcuts';
   import {isDsFlashcartTarget,type CardReport,type VolumeInfo} from '../types';
   import Icon from '../ui/Icon.svelte';
   import ConsoleDiagram from '../ui/ConsoleDiagram.svelte';
   let {volumes,report,air=false,onRefresh}:{onRefresh?:()=>void|Promise<void>;volumes:VolumeInfo[];report?:CardReport;air?:boolean}=$props();
   type Source=ReturnType<typeof sources>[number] & {wifi?:string};
   type Result={source:Source;guide?:Guide;error?:string};
-  let host=$state(ftpSession.host),remote=$state(''),showWifi=$state(false),filter=$state('');
+  let host=$state(''),linkKey=$state(''),remote=$state(''),showWifi=$state(false),filter=$state('');
+  const ready=$derived(!!secureAddress(host)&&validSecureKey(linkKey));
   let results=$state<Result[]>([]),selected=$state(''),alternate=$state(false);
   let layout=$state<'new'|'original'|'lite'>();
   let generation=0;
@@ -23,7 +25,7 @@
   function refresh(){
     const id=++generation;
     const all:Source[]=[...local];
-    if(remote)all.unshift({path:'ftpd:'+remote,target:'nintendo_3ds',name:remote,wifi:remote});
+    if(remote)all.unshift({path:'secure:'+remote,target:'nintendo_3ds',name:remote,wifi:remote});
     filter='';selected='';alternate=false;
     results=all.map(source=>({source}));
     all.forEach(async(source,i)=>{
@@ -31,7 +33,7 @@
         const {target,path,wifi}=source;
         if(wifi&&!isTauriRuntime())throw Error('Use the desktop app to read a 3DS over Wi-Fi.');
         const consoleSD=target==='nintendo_3ds';
-        const scan:Scan=isTauriRuntime()?await invoke<Scan>('shortcut_scan',{target,cardPath:path,wifi:wifi||null}):{
+        const scan:Scan=isTauriRuntime()?await invoke<Scan>('shortcut_scan',{target,cardPath:path,wifi:wifi||null,linkKey:wifi?linkKey:null}):{
           ...standardConsole,console:consoleSD,luma:consoleSD,payloads:consoleSD?['GodMode9.firm']:[]
         };
         let sw;
@@ -40,7 +42,7 @@
           try{sw=await inspectSwitcher(path,target)}catch{scan.warnings.push('Couldn’t read Lumen. Check Startup.')}
         }
         if(id!==generation)return;
-        if(wifi){ftpSession.host=wifi;showWifi=false}
+        if(wifi)showWifi=false;
         results[i]={source,guide:guide(scan,sw)};
       }catch(e){if(id===generation)results[i]={source,error:String(e)}}
     });
@@ -69,7 +71,7 @@
     filter=path; selected='';alternate=false;
   }
   function forget(){
-    remote='';host='';ftpSession.host='';showWifi=false;refresh();
+    remote='';host='';linkKey='';showWifi=false;refresh();
   }
 </script>
 
@@ -93,12 +95,13 @@
     </div>
   </header>
   {#if showWifi}
-    <form onsubmit={e=>{e.preventDefault();if(!loading&&host.trim()){remote=host.trim();refresh()}}}>
+    <form onsubmit={e=>{e.preventDefault();if(!loading&&ready){remote=secureAddress(host)!;refresh()}}}>
       <strong>Read your 3DS settings over Wi-Fi</strong>
-      <p>Open FTPD on your console and enter its address. Use trusted Wi-Fi only. FTP is unencrypted. To see the flashcart too, connect it with a card reader.</p>
+      <p>Open Secure Air Sync in Aura. To include a flashcart, connect its SD card to your Mac too.</p>
       <div class="actions">
-        <input bind:value={host} aria-label="FTPD address and port" placeholder="192.168.1.20:5000" disabled={loading}/>
-        <button class="primary" disabled={!host.trim()||loading}>{remote?'Read again':'Read shortcuts'}</button>
+        <input bind:value={host} aria-label="Console address and port" placeholder="192.168.1.20:5002" autocomplete="off" spellcheck="false" disabled={loading}/>
+        <input type="password" bind:value={linkKey} maxlength="64" aria-label="Temporary pairing key" autocomplete="off" spellcheck="false" placeholder="26-character pairing key" disabled={loading}/>
+        <button class="primary" disabled={!ready||loading}>{remote?'Read again':'Read shortcuts'}</button>
         {#if remote}<button type="button" onclick={forget}>Remove</button>{/if}
       </div>
     </form>

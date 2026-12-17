@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 
@@ -13,10 +14,16 @@ MANIFEST = PACKS / "PROVENANCE.json"
 AURA = Path(os.environ.get("AURA_DIR", ROOT.parent / "aura")).resolve()
 LITE = Path(os.environ.get("AURA_LITE_DIR", ROOT.parent / "aura-lite")).resolve()
 CORE = Path(os.environ.get("AURA_CORE_DIR", ROOT.parent / "aura-core")).resolve()
+BRIDGE = "AURA_TWL_BRIDGE.nds"
+BRIDGE_NOTICE = "packs/notices/Aura-TWL-Bridge.txt"
+BRIDGE_SOURCES = {
+    "LNH-team/pico-loader": "ad2055669b1d5e115d9261c83dc7be3e09a5f2b6",
+    "Gericom/libtwl": "55ffbc9e45b27d44cfee4404caac5fda19d4b8cc",
+}
 FILES = {
     "Aura.3dsx": (AURA, "Aura.3dsx"),
     "Aura.cia": (AURA, "Aura.cia"),
-    "AURA_TWL_BRIDGE.nds": (AURA, "twl-bridge/AURA_TWL_BRIDGE.nds"),
+    BRIDGE: (AURA, "twl-bridge/" + BRIDGE),
     "AuraProbe.nds": (AURA, "ds-probe/AuraProbe.nds"),
     "LAUNCHER.nds": (LITE, "LAUNCHER.nds"),
 }
@@ -30,6 +37,29 @@ def read_binary(path):
     if path.is_symlink() or not path.is_file() or not 512 <= path.stat().st_size <= 16 << 20:
         raise SystemExit(f"Missing, linked or invalid ARM binary: {path}")
     return path.read_bytes()
+
+def bridge_provenance(compare):
+    path = ROOT / BRIDGE_NOTICE
+    if path.is_symlink() or not path.is_file():
+        raise SystemExit("Missing or linked TWL bridge notice")
+    notice = path.read_bytes()
+    if not all(name.encode() in notice and sha.encode() in notice
+               for name, sha in BRIDGE_SOURCES.items()):
+        raise SystemExit("Missing TWL bridge upstream revision in notice")
+    if compare:
+        source = AURA / "twl-bridge/chainloader"
+        build = (source / "rebuild.sh").read_text()
+        if notice != (source / "NOTICES.txt").read_bytes() or not all(
+            sha in build for sha in BRIDGE_SOURCES.values()
+        ):
+            raise SystemExit("TWL bridge source revisions or notice differ from Aura")
+    return {
+        "license": "Apache-2.0 AND Zlib",
+        "vendorSources": BRIDGE_SOURCES,
+        "modifications": "Modified pico-loader v1.7.1 for console SD only. See Aura twl-bridge/chainloader.",
+        "noticeFile": BRIDGE_NOTICE,
+        "noticeSha256": hashlib.sha256(notice).hexdigest(),
+    }
 
 def refresh(manifest):
     rows = [r for r in manifest["embeddedBinaries"] if not r["path"].startswith("ds/")]
@@ -50,6 +80,8 @@ def refresh(manifest):
             "gplSourceObligation": "none", "sourceOffer": None,
             "provenanceStatus": "verified-open-source",
         })
+        if name == BRIDGE:
+            rows[-1].update(bridge_provenance(True))
     for name, data in builds.items():
         path = PACKS / "ds" / name
         if path.is_symlink():
@@ -64,7 +96,18 @@ def refresh(manifest):
     manifest["embeddedBinaries"] = rows
 
 def check(manifest, args):
-    rows = {r["path"]:r for r in manifest["embeddedBinaries"] if r["path"].startswith("ds/")}
+    entries = manifest["embeddedBinaries"]
+    if len({r["path"] for r in entries}) != len(entries):
+        raise SystemExit("Duplicate embedded binary")
+    if args.release:
+        for entry in entries:
+            if entry["provenanceStatus"] != "verified-open-source" or not entry["license"].strip():
+                raise SystemExit(f"Unverified embedded binary: {entry['path']}")
+        blocked = [r for r in manifest["externalDownloads"] if r["provenanceStatus"] == "review-required"]
+        if any(not entry.get("artifactIds") for entry in blocked):
+            raise SystemExit("Missing download IDs for a review-required package")
+        print(f"Automatic download blocked for {len(blocked)} review-required groups")
+    rows = {r["path"]:r for r in entries if r["path"].startswith("ds/")}
     if set(rows) != {"ds/"+name for name in FILES}:
         raise SystemExit("Incorrect ARM inventory")
     for mode in ("tauri.conf.json", "tauri.dev.conf.json"):
@@ -84,6 +127,11 @@ def check(manifest, args):
             if (ROOT / path).read_bytes() != (args.bundle / path.removeprefix("packs/")).read_bytes():
                 raise SystemExit(f"Packaged text differs: {path}")
     for path, row in rows.items():
+        name = Path(path).name
+        if name == BRIDGE:
+            expected = bridge_provenance(args.compare)
+            if any(row.get(k) != v for k, v in expected.items()):
+                raise SystemExit("TWL bridge provenance or notice mismatch")
         data = read_binary(PACKS / path)
         if len(data) != row["sizeBytes"] or hashlib.sha256(data).hexdigest() != row["sha256"]:
             raise SystemExit(f"Unexpected bytes in {path}")
@@ -95,8 +143,15 @@ def check(manifest, args):
                 row.get("coreRevision") and row["coreRevision"] != revision(CORE)
             ):
                 raise SystemExit(f"Source differs for {path}. Review changes and run scripts/arm-resources.py --refresh.")
-        if args.release and any((row.get(k) or "").endswith("-dirty") for k in ("sourceRevision", "coreRevision")):
-            raise SystemExit(f"Release blocked by dirty source for {path}")
+        required = ["sourceRevision"]
+        if name != "AuraProbe.nds":
+            required.append("coreRevision")
+        for field in required:
+            rev = row.get(field) or ""
+            if not re.fullmatch(r"[a-f0-9]{40}(-dirty)?", rev):
+                raise SystemExit(f"Missing or invalid {field} for {path}")
+            if args.release and rev.endswith("-dirty"):
+                raise SystemExit(f"Release blocked by dirty source for {path}")
         if Path(path).name not in (ROOT / "NOTICE").read_text():
             raise SystemExit(f"Missing attribution for {path}")
         print(path, row["sha256"][:12], row["sourceRevision"][:12], "dirty" if row["sourceRevision"].endswith("-dirty") else "clean")

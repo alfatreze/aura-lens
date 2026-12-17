@@ -17,6 +17,7 @@ fn outcome(message: &str) -> &'static str {
     let lower = message.to_ascii_lowercase();
     for (pattern, tag) in [
         ("unknowncommit", "unknown_commit"),
+        ("partialpack", "unknown_commit"),
         ("ack authentication", "unknown_commit"),
         (":timed_out:", "timeout"),
         ("timed out", "timeout"),
@@ -65,7 +66,7 @@ pub fn finish_at<T>(
     use aura_lens_core::DeviceTarget;
     let target_kind = if key.starts_with("air:")
         || operation.starts_with("air_sync")
-        || operation.starts_with("ftpd_")
+        || operation.starts_with("secure_")
     {
         "air"
     } else {
@@ -92,6 +93,39 @@ pub fn finish_at<T>(
         });
     }
     res
+}
+
+#[tauri::command]
+pub fn support_destination() -> Option<String> {
+    support::intake::destination()
+}
+
+#[tauri::command]
+pub fn support_preview(report: String) -> Result<String, String> {
+    support::intake::preview(&report)
+}
+
+#[tauri::command]
+pub async fn submit_support_report(
+    origin: String,
+    code: String,
+    report: String,
+    confirmed: bool,
+) -> Result<String, String> {
+    support::intake::exchange(&origin, code, Some(report), confirmed)
+        .await?
+        .ok_or_else(|| "Missing confirmation.".into())
+}
+
+#[tauri::command]
+pub async fn delete_support_report(
+    origin: String,
+    code: String,
+    confirmed: bool,
+) -> Result<(), String> {
+    support::intake::exchange(&origin, code, None, confirmed)
+        .await
+        .map(|_| ())
 }
 
 #[tauri::command]

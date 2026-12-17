@@ -347,9 +347,11 @@ pub(crate) async fn download_and_cache_verified(
         .iter()
         .filter(|entry| entry["provenanceStatus"] == "review-required")
         .any(|entry| {
-            entry["artifactIds"]
-                .as_array()
-                .is_some_and(|ids| ids.iter().any(|v| v == id))
+            // A group ID can also be the package key. Treat case variants
+            // identically on case-insensitive cache volumes.
+            std::iter::once(&entry["id"])
+                .chain(entry["artifactIds"].as_array().into_iter().flatten())
+                .any(|key| key.as_str().is_some_and(|s| s.eq_ignore_ascii_case(id)))
         });
     if unreviewed
         || matches!(url.host_str(), Some("archive.flashcarts.net" | "mirrors.flashcarts.net"))
@@ -1522,13 +1524,16 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         for entry in data["externalDownloads"].as_array().unwrap() {
             if entry["provenanceStatus"] == "review-required" {
-                for id in entry["artifactIds"].as_array().unwrap() {
-                    let result = rt.block_on(download_and_cache_verified(
-                        &client, tmp.path(), id.as_str().unwrap(), "v1", "demo.zip",
-                        "https://github.com/example/demo/releases/download/v1/demo.zip",
-                        None, None,
-                    ));
-                    assert!(result.unwrap_err().contains("under review"));
+                for key in std::iter::once(&entry["id"]).chain(entry["artifactIds"].as_array().unwrap()) {
+                    let id = key.as_str().unwrap();
+                    for spelling in [id.to_owned(), id.to_ascii_uppercase()] {
+                        let result = rt.block_on(download_and_cache_verified(
+                            &client, tmp.path(), &spelling, "v1", "demo.zip",
+                            "https://github.com/example/demo/releases/download/v1/demo.zip",
+                            None, None,
+                        ));
+                        assert!(result.unwrap_err().contains("under review"));
+                    }
                 }
             }
         }

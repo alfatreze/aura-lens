@@ -33,8 +33,8 @@ export const MOCK_VOLUMES: VolumeInfo[] = [
   ...([
     ['PICO', 'dspico_sd', 32, 18, 'sd'],
     ['UNTITLED', 'unknown', 32, 32, 'sd'],
-    ['RPI-RP2', 'dspico_uf2', 0, 0, 'usb_storage'],
-    ['ARCHIVE', 'unknown', 16, 7, 'usb_storage'],
+    ['RPI-RP2', 'dspico_uf2', 0, 0, 'usb_bootloader'],
+    ['ARCHIVE', 'unknown', 16, 7, 'usb_reader'],
     ['EXTERNAL', 'unknown', 3726, 950, 'external_drive'],
   ] as const).map(([name, detected_target, total, free, media_kind]) => ({
     name, media_kind, setup_eligible: name === 'UNTITLED', path: `/Volumes/${name}-MOCK`, detected_target,

@@ -7,12 +7,12 @@ export interface Listing {
   systems:string[]; categories:string[]; ids:number[]; version:string; repo:string; files:string[]; page:string;
 }
 export interface Release {
-  token:string; path:string; version:string; sha:string; published_hash:boolean; recovery?:boolean;
+  token:string; path:string; version:string; sha:string; published_hash:boolean; recovery?:boolean; available_bytes?:number|null;
   size:number; same:boolean; replacing:boolean; repo:string;
 }
 export const essentials = [
   ['checkpoint','Checkpoint','Back up or restore game saves, including saves on a DS cartridge.'],
-  ['ftpd','FTPD','Let Air Sync read saves over Wi-Fi while this app is open on your 3DS.'],
+  ['ftpd','FTPD','Browse the SD with an FTP client on a trusted network. FTP transfers are unencrypted.'],
   ['universal-updater','Universal-Updater','Find and update homebrew directly on your 3DS over Wi-Fi.'],
   ['anemone3ds','Anemone3DS','Change the HOME Menu theme, badges and startup images.'],
   ['fbi-nh','FBI','Install trusted .cia packages from your SD card onto the HOME Menu.'],
@@ -20,7 +20,12 @@ export const essentials = [
 ];
 export const categories:Record<string,string> = {utility:'Utilities',app:'Apps',game:'Games',emulator:'Emulators',media:'Media','save-tool':'Save tools',plugin:'Plugins'};
 const systemOf = (file:string) => file.endsWith('.nds')?'DS':'3DS';
-export type Presence={id:string;installed:number[];files:string[];menu:boolean};
+export type Presence={id:string;installed:number[];files:string[];menu:boolean;observed_model?:'old3ds'|'new3ds'|'unknown'};
+// Only a paired receiver reports live hardware. A log on the card can be stale.
+export function targetModel(wireless:boolean,detected:string,declared:string,observed?:Presence['observed_model']){
+  if(wireless)return observed==='old3ds'||observed==='new3ds'?observed:'unknown';
+  return detected==='unknown'?declared:detected;
+}
 export const requirement=(a:Listing,f:string)=>a.requirements?.[f]||(f.endsWith('.nds')?'ds':a.hardware??'3ds');
 export function compatible(rule:string,model:string){
   return rule==='ds'||(rule==='3ds'||rule==='dsi')&&model!=='ds'||rule==='new'&&model==='new3ds'||rule==='old'&&model==='old3ds';

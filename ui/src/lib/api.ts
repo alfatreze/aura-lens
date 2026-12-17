@@ -979,3 +979,25 @@ export async function saveSupportFile(report: string | null): Promise<boolean> {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 }
+
+// Reading this local setting performs no network request. Browser previews and
+// desktop builds without a configured HTTPS origin remain local-only.
+export async function supportDestination(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke('support_destination');
+}
+
+export async function previewPrivateReport(report: string): Promise<string> {
+  if (!isTauriRuntime()) throw new Error('Private reporting is unavailable.');
+  return invoke('support_preview', { report });
+}
+
+export async function submitPrivateReport(origin: string, code: string, report: string, confirmed: boolean): Promise<string> {
+  if (!isTauriRuntime() || !confirmed) throw new Error('Review the report and confirm first.');
+  return invoke('submit_support_report', { origin, code, report, confirmed });
+}
+
+export async function deletePrivateReport(origin: string, code: string, confirmed: boolean): Promise<void> {
+  if (!isTauriRuntime() || !confirmed) throw new Error('Confirm deletion first.');
+  return invoke('delete_support_report', { origin, code, confirmed });
+}

@@ -67,7 +67,7 @@ export type MigrationPhaseId =
   | 'flashcart_cyclo_or_edge'
   | 'flashcart_stargate';
 
-export type MediaKind = 'sd' | 'usb_storage' | 'nvme' | 'ssd' | 'hard_drive' | 'external_drive' | 'unknown';
+export type MediaKind = 'sd' | 'usb_reader' | 'usb_bootloader' | 'usb_storage' | 'nvme' | 'ssd' | 'hard_drive' | 'external_drive' | 'unknown';
 
 export interface VolumeInfo {
   root_token?: string;

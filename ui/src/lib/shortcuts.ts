@@ -1,8 +1,6 @@
 import {isDsFlashcartTarget,type CardReport,type SwitcherStatus,type VolumeInfo} from './types';
 import {isStorageVolume} from './workbench';
 
-// Reuse only a confirmed FTPD address during this app session. Never auto-connect.
-export const ftpSession={host:''};
 export type Scan={
   console:boolean;twilight:boolean;luma:boolean;rosalina:string|null;payloads:string[];
   bootstrap:boolean;nds_combo:string|null;lite:boolean;enhanced:boolean;

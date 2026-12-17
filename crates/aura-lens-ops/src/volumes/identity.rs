@@ -20,9 +20,12 @@ fn snapshot(root: &Path) -> Result<(PathBuf, Identity), String> {
             .get(&path)
             .copied()
             .unwrap_or_default();
-        let uf2 = path.file_name().is_some_and(|s| s == "RPI-RP2")
-            && target == DeviceTarget::DspicoUf2
-            && media != MediaKind::Unknown;
+        let uf2 = target == DeviceTarget::DspicoUf2
+            && verified_uf2(
+                &path,
+                path.file_name().and_then(|s| s.to_str()).unwrap_or(""),
+                media,
+            );
         if !uf2
             && (media.fixed_drive()
                 || (target == DeviceTarget::Unknown && media != MediaKind::Sd)

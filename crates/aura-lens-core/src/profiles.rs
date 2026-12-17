@@ -1694,11 +1694,17 @@ pub fn compute_3ds_save_tree_sha256(entries: &[SaveTreeEntry]) -> Result<String,
 
 const MAX_3DS_SAVE_FILE_BYTES: u64 = 128 * 1024 * 1024;
 
+struct SaveTreeBudget {
+    entries: usize,
+    bytes: u64,
+}
+
 fn collect_3ds_save_tree_recursive(
     dir: &Path,
     rel_prefix: &str,
     depth: usize,
     out: &mut Vec<SaveTreeEntry>,
+    budget: &mut SaveTreeBudget,
 ) -> Result<(), CoreError> {
     if depth > 12 {
         return Err(CoreError::new(
@@ -1720,7 +1726,10 @@ fn collect_3ds_save_tree_recursive(
     if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
         return Err(CoreError::new(
             ErrorCode::InvalidPathReference,
-            format!("Save tree path is not a regular directory: {}", dir.display()),
+            format!(
+                "Save tree path is not a regular directory: {}",
+                dir.display()
+            ),
         ));
     }
 
@@ -1739,10 +1748,18 @@ fn collect_3ds_save_tree_recursive(
                 format!("Directory enumeration error in {}: {e}", dir.display()),
             )
         })?;
-        let name = ent.file_name().to_string_lossy().into_owned();
+        let name = ent.file_name().into_string().map_err(|_| {
+            CoreError::new(ErrorCode::InvalidPathReference, "Invalid save filename.")
+        })?;
         if is_ignored_fs_entry(&name) {
             continue;
         }
+        budget.entries = budget.entries.checked_sub(1).ok_or_else(|| {
+            CoreError::new(
+                ErrorCode::InvalidPathReference,
+                "Too many entries in save tree.",
+            )
+        })?;
         non_ignored_children += 1;
 
         let path = ent.path();
@@ -1763,7 +1780,7 @@ fn collect_3ds_save_tree_recursive(
         validate_save_tree_rel_path_raw(rel.trim_start_matches('/'))?;
 
         if meta.is_dir() {
-            collect_3ds_save_tree_recursive(&path, &rel, depth + 1, out)?;
+            collect_3ds_save_tree_recursive(&path, &rel, depth + 1, out, budget)?;
         } else if meta.is_file() {
             if meta.len() > MAX_3DS_SAVE_FILE_BYTES {
                 return Err(CoreError::new(
@@ -1771,12 +1788,25 @@ fn collect_3ds_save_tree_recursive(
                     format!("Unreasonable save file size at {}", path.display()),
                 ));
             }
-            let bytes = fs::read(&path).map_err(|e| {
+            budget.bytes = budget.bytes.checked_sub(meta.len()).ok_or_else(|| {
                 CoreError::new(
-                    ErrorCode::Io,
-                    format!("Failed reading save file {}: {e}", path.display()),
+                    ErrorCode::InvalidPathReference,
+                    "Save tree exceeds the total size limit.",
                 )
             })?;
+            use std::io::Read;
+            let mut bytes = Vec::with_capacity(meta.len() as usize);
+            fs::File::open(&path)
+                .and_then(|file| file.take(meta.len() + 1).read_to_end(&mut bytes))
+                .map_err(|e| {
+                    CoreError::new(
+                        ErrorCode::Io,
+                        format!("Failed reading save file {}: {e}", path.display()),
+                    )
+                })?;
+            if bytes.len() as u64 != meta.len() {
+                return Err(CoreError::new(ErrorCode::Io, "Save changed while reading."));
+            }
             out.push(SaveTreeEntry {
                 rel_path: rel,
                 is_dir: false,
@@ -1807,7 +1837,11 @@ fn collect_3ds_save_tree_recursive(
 /// sorted by `(rel_path, is_dir)` and computes their `aura-core`-compatible SHA-256 fingerprint.
 pub fn collect_3ds_save_tree(dir: &Path) -> Result<(Vec<SaveTreeEntry>, String), CoreError> {
     let mut entries = Vec::new();
-    collect_3ds_save_tree_recursive(dir, "", 0, &mut entries)?;
+    let mut budget = SaveTreeBudget {
+        entries: 8192,
+        bytes: 256 * 1024 * 1024,
+    };
+    collect_3ds_save_tree_recursive(dir, "", 0, &mut entries, &mut budget)?;
     entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path).then_with(|| a.is_dir.cmp(&b.is_dir)));
     let digest = compute_3ds_save_tree_sha256(&entries)?;
     Ok((entries, digest))
@@ -2891,6 +2925,21 @@ mod tests {
             sha256,
             "c2f15029c423dfa11ff6d07e5b69dd0b53909c30bf7b24b9217824fae11c28dc"
         );
+    }
+
+    #[test]
+    fn save_tree_enforces_shared_limits_across_nested_folders() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("sub")).unwrap();
+        fs::write(root.join("sub/main"), b"abcd").unwrap();
+        fs::write(root.join("extra"), b"ef").unwrap();
+        for (entries, bytes) in [(2, 6), (3, 5)] {
+            let mut budget = SaveTreeBudget { entries, bytes };
+            assert!(collect_3ds_save_tree_recursive(root, "", 0, &mut vec![], &mut budget).is_err());
+        }
+        let (files, _) = collect_3ds_save_tree(root).unwrap();
+        assert_eq!(files.len(), 2);
     }
 
     #[cfg(unix)]

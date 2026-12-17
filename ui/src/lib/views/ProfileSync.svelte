@@ -1,5 +1,5 @@
 <script lang="ts">
-  import {ftpSession} from '../shortcuts';
+  import {secureAddress,validSecureKey} from '../transfer';
   import {invoke} from '../api';
   import {pickFolder,revealInFinder} from '../api';
   import {duration,readPhoto,readSet} from '../players';
@@ -12,7 +12,7 @@
     volumes?:VolumeInfo[];path?:string;consoleCard?:boolean;uid?:string;busy?:boolean;disabled?:boolean;onChanged?:()=>void;air?:boolean
   }=$props();
   let open=$state(false),wifi=$state(false),aura=$state(''),lite=$state(''),host=$state(''),error=$state('');
-  let allowPlaintext=$state(false);
+  let key=$state('');
   let step=$state<'connect'|'players'|'saves'|'review'|'done'>('connect');
   let pair=$state.raw<Pair|null>(null);
   let sel=$state<Selection>({aura:'?',lite:'?',identity:'keep',games:false});
@@ -23,11 +23,11 @@
   const selected=$derived(pair?.games.filter(g=>choices[g.code])??[]);
   const liteScope=$derived(volumes.find(v=>v.path===lite)?.scope_id||lite);
   const records=$derived(pair?.players.length===2?combine(pair.players[0].playtime,pair.players[1].playtime,[],pair.aliases):[]);
-  const connection=$derived({aura:wifi?host.trim():aura,lite,wifi,allow_plaintext:wifi&&allowPlaintext});
+  const connection=$derived({aura:wifi?secureAddress(host)||'':aura,lite,wifi,pairing_key:wifi?key:''});
   function start(){
     aura=path&&consoleCard?path:volumesFor('aura')[0]?.path||'';
     lite=path&&!consoleCard?path:volumesFor('lite')[0]?.path||'';
-    allowPlaintext=false;host=ftpSession.host;wifi=air||!aura;step='connect';error='';pair=null;choices={};open=true;
+    key='';host='';wifi=air||!aura;step='connect';error='';pair=null;choices={};open=true;
   }
   async function folder(side:Side){
     const p=await pickFolder('Choose the root of the '+labels[side]+' card');
@@ -45,7 +45,7 @@
     busy=true;error='';
     try{
       const data=await invoke<Pair>('sync_players',{connection,selection:step==='connect'?null:sel,approval});
-      pair=data;if(wifi)ftpSession.host=connection.aura;
+      pair=data;if(apply)key='';
       if(step==='connect'){
         sel={aura:'?',lite:'?',identity:'keep',games:false};
         const side=consoleCard?'aura':'lite',other=consoleCard?'lite':'aura';
@@ -74,14 +74,14 @@
 {:else}
   <Button disabled={busy||disabled} onclick={start}>Sync profiles</Button>
 {/if}
-<Modal {open} locked={busy} title="Sync profiles" onclose={()=>open=false}>
+<Modal {open} locked={busy} title="Sync profiles" onclose={()=>{key='';open=false}}>
   {#if open}
   <div class="flow">
     {#if step==='connect'}
       <h2>Connect both cards</h2>
       <p>Keep both games closed. You’ll choose one player on each device before anything changes.</p>
       <div class="mode">
-        <button aria-pressed={!wifi} disabled={busy} onclick={()=>{wifi=false;allowPlaintext=false}}>Two card readers</button>
+        <button aria-pressed={!wifi} disabled={busy} onclick={()=>{wifi=false;key=''}}>Two card readers</button>
         <button aria-pressed={wifi} disabled={busy} onclick={()=>wifi=true}>3DS over Wi-Fi</button>
       </div>
       {#each sides as side}
@@ -89,7 +89,7 @@
         {@const list=volumesFor(side)}
         <div class="device"><img src={side==='aura'?'/devices/console.svg':'/devices/flashcart.svg'} alt=""/>
           {#if wifi&&side==='aura'}
-            <label>Aura · 3DS running FTPD<input disabled={busy} placeholder="192.168.1.20:5000" oninput={()=>allowPlaintext=false} bind:value={host}/></label>
+            <label>Aura · Secure Air Sync<input disabled={busy} placeholder="192.168.1.20:5002" bind:value={host}/></label>
           {:else}
             <label>{labels[side]} · {side==='aura'?'Console SD':'Flashcart SD'}
               <select disabled={busy} value={current} onchange={e=>{if(side==='aura')aura=e.currentTarget.value;else lite=e.currentTarget.value}}>
@@ -103,8 +103,9 @@
         </div>
       {/each}
       {#if wifi}
-        <p class="notice warn">FTPD sends player settings and PIN combinations without encryption. To keep them off the network, use two card readers.</p>
-        <label class="check"><input type="checkbox" disabled={busy} bind:checked={allowPlaintext}/> I trust this network and want to use FTPD for this sync.</label>
+        <p>In Aura, choose Installer → Receive → Open Secure Air Sync. Keep that screen open. Only enter the key displayed on your 3DS.</p>
+        <label>Pairing key<input type="password" maxlength="40" autocomplete="off" spellcheck="false" disabled={busy} placeholder="26 letters and numbers" bind:value={key}/></label>
+        <small>Profile settings and saves are encrypted. The key expires when you leave Secure Air Sync on the console.</small>
       {/if}
     {:else if pair&&step==='players'}
       <h2>Match the same player</h2>
@@ -164,7 +165,7 @@
     <footer>
       {#if step!=='connect'&&step!=='done'}<Button disabled={busy} onclick={()=>{error='';step=step==='players'?'connect':step==='review'&&sel.games?'saves':'players'}}>Back</Button>{/if}
       {#if step==='done'}<Button variant="primary" onclick={()=>open=false}>Done</Button>
-      {:else}<Button variant="primary" loading={busy} disabled={busy||(step==='connect'?(!connection.aura||!lite||wifi&&!allowPlaintext):step==='players'?(sel.aura==='?'||sel.lite==='?'||!sel.aura&&!sel.lite):false)} onclick={advance}>{busy?'Working…':step==='connect'?'Read players':step==='players'&&sel.games?'Compare saves':step==='review'?'Sync profiles':'Review sync'}</Button>{/if}
+      {:else}<Button variant="primary" loading={busy} disabled={busy||(step==='connect'?(!connection.aura||!lite||wifi&&!validSecureKey(key)):step==='players'?(sel.aura==='?'||sel.lite==='?'||!sel.aura&&!sel.lite):false)} onclick={advance}>{busy?'Working…':step==='connect'?'Read players':step==='players'&&sel.games?'Compare saves':step==='review'?'Sync profiles':'Review sync'}</Button>{/if}
     </footer>
   </div>
   {/if}

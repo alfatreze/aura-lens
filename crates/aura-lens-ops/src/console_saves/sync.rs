@@ -18,8 +18,8 @@ pub struct Connection {
     pub aura: String,
     pub lite: String,
     pub wifi: bool,
-    #[serde(default)]
-    pub allow_plaintext: bool,
+    #[serde(default, skip_serializing)]
+    pub pairing_key: String,
 }
 #[derive(Deserialize, Serialize, Clone)]
 pub struct Selection {
@@ -92,6 +92,7 @@ impl Side {
             let path = format!("_aura/profiles/{}", entry.name.to_lowercase());
             if [
                 PROFILE_SWAP_JOURNAL_REL,
+                crate::snapshots::recovered::JOURNAL,
                 PROFILE_DELETE_JOURNAL_REL,
                 PENDING_QUARANTINE_RECONCILE_REL,
                 "_aura/profiles/.restore_journal.json",
@@ -370,7 +371,7 @@ fn save(d: &mut Device, p: &UserProfile, code: &str, rom: &str) -> Result<SaveFi
     let path =
         resolve_effective_ds_sav_rel_path(p.is_owner, &p.uid8, code, rom).map_err(|e| e.message)?;
     let canon = canonicalize_rom_path(rom).map_err(|e| e.message)?;
-    // Check once per directory over FTPD. Never shadow another launcher's save.
+    // Check once per directory over Air Sync. Never shadow another launcher's save.
     let (parent, name) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
     let listing = d.list(parent)?;
     if listing.iter().any(|entry| {
@@ -514,13 +515,14 @@ fn history_aliases(d: &mut Device, player: &Player) -> BTreeMap<String, String> 
 }
 
 pub fn run(
-    c: Connection,
+    mut c: Connection,
     selection: Option<Selection>,
     approval: Option<Approval>,
     journal: &Path,
 ) -> Result<Pair> {
-    if c.wifi && !c.allow_plaintext {
-        return Err("Confirm that FTPD sends unencrypted player settings and PINs, or use two card readers.".into());
+    let pairing_key = zeroize::Zeroizing::new(std::mem::take(&mut c.pairing_key));
+    if c.wifi {
+        super::secure::decode(&pairing_key)?;
     }
     let roots = [
         Some(Path::new(&c.lite)),
@@ -557,7 +559,7 @@ pub fn run(
         return Err("Select the Aura Lite flashcart. Open Aura Lite once to initialize it.".into());
     }
     let mut aura = if c.wifi {
-        Device::connect(&c.aura)?
+        Device::connect_secure(&c.aura, &pairing_key)?
     } else {
         local(&c.aura)?
     };
@@ -730,6 +732,48 @@ pub fn run(
     Ok(pair)
 }
 
+/// Exercise actual profile and save resolution against the opt-in C++ receiver.
+#[cfg(test)]
+pub(super) fn profile_interop(device: Device, root: &Path, backup: &Path) -> Device {
+    let dir = root.join("_aura/profiles");
+    fs::create_dir_all(&dir).unwrap();
+    let m = default_profiles_manifest();
+    fs::write(root.join(PROFILES_MANIFEST_REL), json(&m).unwrap()).unwrap();
+    let mut rom = vec![0; 512];
+    rom[12..16].copy_from_slice(b"AMCE");
+    fs::write(root.join("Root Game.nds"), rom).unwrap();
+    let mut side = Side::open(device).unwrap();
+    assert_eq!(side.people().unwrap().len(), 1);
+    let list = roms(&mut side.d).unwrap();
+    assert!(list.values().flatten().any(|p| p == "Root Game.nds"));
+    let mut guest = default_owner_profile();
+    guest.display_name = "Sky".into();
+    guest.pin_combo = "ABAB".into();
+    let mut changes = vec![];
+    let dst = side.merge("", &guest, 0, &mut changes).unwrap();
+    assert!(!dst.is_owner && dst.pin_combo.is_empty());
+    assert_eq!(changes.len(), 2);
+    for change in changes {
+        side.d
+            .replace(&change.path, change.old.as_deref(), &change.data, backup)
+            .unwrap();
+    }
+    let mut side = Side::open(side.d).unwrap();
+    assert_eq!(side.people().unwrap().len(), 2);
+    let missing = save(&mut side.d, &dst, "AMCE", "Root Game.nds").unwrap();
+    assert!(missing.bytes.is_none());
+    side.d
+        .replace(&missing.path, None, b"test guest", backup)
+        .unwrap();
+    let copied = save(&mut side.d, &dst, "AMCE", "Root Game.nds").unwrap();
+    assert_eq!(copied.bytes.unwrap(), b"test guest");
+    assert_eq!(
+        fs::read(root.join("Root Game.sav")).unwrap(),
+        vec![42; 47500]
+    );
+    side.d
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -765,7 +809,7 @@ mod tests {
             aura: a.display().to_string(),
             lite: b.display().to_string(),
             wifi: false,
-            allow_plaintext: false,
+            pairing_key: String::new(),
         }
     }
     fn select() -> Selection {
@@ -783,7 +827,7 @@ mod tests {
         }
     }
     #[test]
-    fn wifi_requires_confirmation_before_opening_a_connection() {
+    fn wifi_requires_secure_key_before_opening_a_connection() {
         let t = tempfile::tempdir().unwrap();
         let mut c = connection(t.path());
         c.wifi = true;
@@ -791,7 +835,7 @@ mod tests {
             run(c, None, None, t.path())
                 .err()
                 .unwrap()
-                .contains("unencrypted")
+                .contains("pairing key")
         );
     }
     #[test]

@@ -861,37 +861,53 @@ where
     }
     let mut reports = Vec::new();
 
+    // A later rejection does not undo the sprites already accepted by Aura.
+    // Mark partial delivery even if the last failure predates its own upload.
+    let partial = |count: usize, error: String| {
+        if count == 0 {
+            error
+        } else {
+            format!("PartialPack: {count} files already received. {error}")
+        }
+    };
     for sp_str in &info.sprite_paths {
         let sp_path = Path::new(sp_str);
         let sp_file = sp_path
             .file_name()
             .and_then(|n| n.to_str())
-            .ok_or_else(|| "Invalid sprite filename".to_string())?;
+            .ok_or_else(|| partial(reports.len(), "Invalid sprite filename".to_string()))?;
         if sp_file.contains("__") {
-            return Err(format!(
-                "Sprite filename '{sp_file}' cannot contain '__' delimiter"
+            return Err(partial(
+                reports.len(),
+                format!("Sprite filename '{sp_file}' cannot contain '__' delimiter"),
             ));
         }
         let wire_sp_name = format!("{}__{}", info.id, sp_file);
-        reports.push(push_file_with_kind_and_name(
-            host_port,
-            pairing_code,
-            sp_path,
-            PushKind::EffectSprite,
-            wire_sp_name,
-            |d, t| on_progress(d, t),
-        )?);
+        reports.push(
+            push_file_with_kind_and_name(
+                host_port,
+                pairing_code,
+                sp_path,
+                PushKind::EffectSprite,
+                wire_sp_name,
+                |d, t| on_progress(d, t),
+            )
+            .map_err(|e| partial(reports.len(), e))?,
+        );
     }
 
     let wire_json_name = format!("{}.json", info.id);
-    reports.push(push_file_with_kind_and_name(
-        host_port,
-        pairing_code,
-        Path::new(&info.effect_json_path),
-        PushKind::EffectJson,
-        wire_json_name,
-        |d, t| on_progress(d, t),
-    )?);
+    reports.push(
+        push_file_with_kind_and_name(
+            host_port,
+            pairing_code,
+            Path::new(&info.effect_json_path),
+            PushKind::EffectJson,
+            wire_json_name,
+            |d, t| on_progress(d, t),
+        )
+        .map_err(|e| partial(reports.len(), e))?,
+    );
 
     Ok(reports)
 }

@@ -18,11 +18,11 @@ export const illustrations = {
 
 const mediaNames: Record<MediaKind, string> = {
   sd: 'SD card', nvme: 'NVMe SSD', ssd: 'SSD', hard_drive: 'Hard drive',
-  external_drive: 'External drive', usb_storage: 'USB storage', unknown: 'Volume',
+  external_drive: 'External drive', usb_reader: 'USB card reader', usb_bootloader: 'USB bootloader', usb_storage: 'USB storage', unknown: 'Volume',
 };
 
 export function isStorageVolume(v: VolumeInfo) {
-  return v.detected_target !== 'dspico_uf2' && ['unknown', 'nvme', 'ssd', 'hard_drive', 'external_drive'].includes(v.media_kind);
+  return v.detected_target !== 'dspico_uf2' && ['unknown', 'usb_storage', 'usb_bootloader', 'nvme', 'ssd', 'hard_drive', 'external_drive'].includes(v.media_kind);
 }
 
 export function preferredVolume(volumes: VolumeInfo[]) {
@@ -35,5 +35,5 @@ export function device(t: DeviceTarget, kind: MediaKind = 'unknown'): { role: st
   if (t === 'dspico_uf2') return { role: 'USB firmware', title: 'DSpico USB firmware', art: 'usb' };
   if (isDsFlashcartTarget(t)) return { role: 'DS flashcart', title: hardwareOptionForTarget(t)?.title ?? 'DS flashcart', art: 'flashcart' };
   const label = mediaNames[kind] ?? 'Volume';
-  return { role: label, title: label, art: kind === 'sd' ? 'card' : null };
+  return { role: label, title: label, art: kind === 'sd' ? 'card' : kind === 'usb_reader' ? 'usb' : null };
 }

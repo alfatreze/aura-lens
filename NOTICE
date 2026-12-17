@@ -21,6 +21,9 @@ texts and additional attributions are in notices/.
   project builds. Aura and aura-core are Apache-2.0. SDK and third-party
   components include libctru, citro2d, citro3d, BlocksDS, libnds, libfat,
   quirc, cacert.pem, libcurl, mbedTLS, zlib and libpng. See notices/Aura.txt.
+- AURA_TWL_BRIDGE.nds includes a console SD variant of LNH-team/pico-loader
+  v1.7.1 and Gericom/libtwl (zlib). See notices/Aura-TWL-Bridge.txt for the
+  alteration notice, upstream revision, credits and license terms.
 - LAUNCHER.nds is Aura Lite, derived from LNH-team/pico-launcher.
   See notices/Aura-Lite.txt and the accompanying license texts.
 - The vendored tau-omega engine is distributed under MIT. Copyright

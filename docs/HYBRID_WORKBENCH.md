@@ -67,9 +67,13 @@ Aura history is read per profile from playtime.json, with legacy text fallback. 
 
 Browse saves lists encrypted Nintendo 3DS archives across all data folders, including games without a player record. A recorded owner is only shown for a unique match. These files are system-specific. Use Checkpoint on the console for a portable or cartridge backup. Copy to Mac creates a new directory, preserves relative paths and records SHA-256 checksums after re-reading the output. The console and card are read-only during this operation.
 
+### Recovered saves
+
+Choose a recovered save in Profiles, select a player and review the proposed snapshot. If the destination already contains a different version, review the archive choice before confirming. Lens keeps the original recovery data, verifies the copy and creates a Mac backup. Resume any interrupted operation on the same card. The copy does not grant live 3DS save ownership. Only Aura can verify and confirm the live owner on the console.
+
 ### Sync profiles
 
-Open Sync profiles in Profiles or Air Sync. Connect the Aura Lite flashcart through a reader. For Aura, choose the 3DS SD card or run FTPD on the console. Match the same player explicitly. Keep separate settings or copy one name, portrait and colour to both. A new player is a guest without a PIN. Existing PINs, owner flags, active players and system preferences stay local.
+Open Sync profiles in Profiles or Air Sync. Connect the Aura Lite flashcart through a reader. For Aura, choose the 3DS SD card or open Secure Air Sync on the console. Match the same player explicitly. Keep separate settings or copy one name, portrait and colour to both. A new player is a guest without a PIN. Existing PINs, owner flags, active players and system preferences stay local.
 
 Lens combines the current history with the other player’s last sync on this Mac. Linking another player replaces the old link. Unlink removes the combined view without touching either history. Matching includes the profile ID and name, the console data folder identity and the flashcart mount path. Renaming a player or mounting under a different name can require linking again. Histories that had already been duplicated outside Lens may include overlapping activity.
 
@@ -91,15 +95,26 @@ Both routes use the same Rust review and queue. Lens uses the pinned [Tau Omega 
 
 ## Air Sync
 
-Copy saves from a 3DS uses a user-entered private IPv4 address and port for anonymous FTPD on trusted Wi-Fi. Lens reads the console storage over unencrypted FTP. Close FTPD when finished. Sources include Checkpoint saves, Aura slots and profile copies, encrypted title saves and DS saves under rom, roms and Games. A disconnected transfer must be retried. This backup tool stays read-only.
+### Encrypted sessions
 
-Homebrew and Sync profiles can write to the 3DS through FTPD after a separate review. Use a trusted network. FTPD is anonymous and unencrypted, including the profile manifest and PIN combinations. Close games first, keep FTPD open throughout, then close it. Lens checks the selected console identity again and verifies each staged file, with previous copies in the Mac app data journals/sync folder. A batch can partially complete if interrupted. In that case check the backup and any .lens-part or .lens-bak files before comparing again. There is no unattended sync.
+On the updated 3DS app, open **Installer → Receive → Open Secure Air Sync**. In Lens, enter the console address and temporary 26-character key for the operation. Spaces and dashes are optional. The default port is 5002. Keep the screen open for the entire transfer. Press B to close it. A session lasts up to 15 minutes. A new session requires a fresh key. Treat the key as private and keep it out of screenshots and reports.
+
+- **Sync profiles** compares player data and the saves you select with the flashcart in your Mac. Review the direction for each save. There is no unattended sync.
+- **Copy saves from a 3DS** is a read-only backup. Wireless inventory omits the private library index, so some titles show IDs. Encrypted Nintendo saves remain bound to the console.
+- **Homebrew** checks hardware generation and available bytes on the 3DS. A new file needs room alongside the original plus a 128 MiB reserve. A CIA still needs additional space for installation. Lens rechecks before writing. On interruption, reconnect and review recovery before installing again.
+- **Shortcuts** reads supported menu and button settings. The flashcart requires its own reader.
+
+For writes, Lens verifies the console identity and staged content. Prior versions are backed up in the Mac app data journals/sync directory. Stop and inspect recovery files if interrupted. An older Aura receiver cannot provide this secure session. Use a reader or update Aura first.
+
+### Game and file delivery
+
+The separate six-digit Push v2 flow uses authenticated receipts. It does not provide the encrypted profile session. If a final receipt is missing, check the destination before confirming. Both the single-file guide and game queue remember an uncertain delivery across restarts. Acknowledging a warning never resends a file.
 
 For individual themes, images and effect packs, Air Sync also sends files from this Mac to a Nintendo 3DS. A mounted card is optional and is never the wireless destination. The initial choices open the system picker. Canceling keeps the workbench open. Local checks cover supported types, file size, wire filenames and effect assets.
 
 | Stage | Action and result |
 | --- | --- |
-| Console | Open Aura → Installer → Mac Push → Open Receive Sheet. Search only on request. Check the single result or select among matches. Use manual entry when needed. |
+| Console | Open Aura → Installer → Receive → Receive games and artwork. Search only on request. Check the single result or select among matches. Use manual entry when needed. |
 | Pairing | Enter the six digits on the selected console. Changing the address clears the code. A saved address is available only through manual entry. |
 | Review | Check the selection, total size and destination. Back preserves the choice. Only Send to 3DS requests approval on the console. |
 | Transfer | Tap Accept on the 3DS. Progress reflects the current file. Keep the receiver open for all files in an effect pack. |
@@ -109,7 +124,7 @@ The browser mock performs no network operations. Test the native flow on a recei
 
 ## Device selection
 
-On macOS, Lens matches each mount to its storage device by BSD identifier. An enclosure that hides its storage technology can appear as External drive. A generic USB reader can appear as USB storage. Volume labels and capacity do not establish device type.
+On macOS, Lens matches each mount to its storage device by BSD identifier. An enclosure that hides its storage technology can appear as External drive. A USB reader can be identified separately from generic storage. A blank card requires verified SD transport to enable setup. Volume labels and capacity do not establish device type.
 
 The drive list and inspection share target detection and serialization. Initial detection checks known paths on candidate cards. An unrecognized volume gets no library lookup or full inspection until the user asks for identification or confirms a setup. Dismissing a volume suppresses automatic selection until it disappears from a refresh or is explicitly selected again.
 

@@ -1,8 +1,8 @@
 //! Read-only 3DS and DS saves. A save is never evidence of a particular player's ownership.
-mod ftpd;
 pub(crate) mod linked;
+mod secure;
 pub mod sync;
-use crate::{executor::resolve_confined_card_path, library::index_rows};
+use crate::executor::resolve_confined_card_path;
 use aura_lens_core::{
     is_incomplete_snapshot_dir_name, is_os_metadata_junk, profiles::is_strict_uid8_token,
     sha256_hex,
@@ -30,6 +30,15 @@ trait Store {
     fn list(&mut self, path: &str) -> Result<Vec<Entry>>;
     fn read(&mut self, path: &str, max: u64) -> Result<Vec<u8>>;
 }
+// This client exposes authenticated reads only. Never fall back to FTPD.
+impl Store for secure::Channel {
+    fn list(&mut self, path: &str) -> Result<Vec<Entry>> {
+        secure::Channel::list(self, path)
+    }
+    fn read(&mut self, path: &str, max: u64) -> Result<Vec<u8>> {
+        secure::Channel::read(self, path, max)
+    }
+}
 struct Card(PathBuf);
 fn safe(name: &str) -> bool {
     !matches!(name, "" | "." | "..")
@@ -50,22 +59,54 @@ fn ds_file(s: &str) -> bool {
 fn normal(name: &str) -> bool {
     safe(name) && !is_incomplete_snapshot_dir_name(name)
 }
+fn slot_game(name: &str) -> bool {
+    name.split_at_checked(4).is_some_and(|(code, hash)| {
+        code.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            && hash.strip_prefix('_').is_some_and(|v| hex(v, 8))
+    })
+}
+fn slot_name(name: &str) -> bool {
+    matches!(name, "slot0" | "slot1" | "slot2" | "slot3")
+}
+fn loose_game(parts: &[&str]) -> bool {
+    let relative = match parts {
+        [file] => return ds_file(file),
+        [root, rest @ ..]
+            if matches!(
+                root.to_ascii_lowercase().as_str(),
+                "rom" | "roms" | "games" | "nds" | "saves"
+            ) =>
+        {
+            rest
+        }
+        ["_aura", "p", uid, "nds", rest @ ..] if is_strict_uid8_token(uid) => rest,
+        _ => return false,
+    };
+    relative.len() <= 5 && relative.last().is_some_and(|file| ds_file(file))
+}
+// Mounted cards can use custom DS folders. Over the network only request
+// locations actually enumerated by the paired console's backup reader.
+fn validate_wireless(path: &str) -> Result<()> {
+    let parts: Vec<_> = path.split('/').collect();
+    match classify(path)? {
+        "ds" if !loose_game(&parts) => Err("Choose a DS save listed by Aura.".into()),
+        "slot" if !slot_game(parts[3]) || !slot_name(parts[4]) => {
+            Err("Choose an Aura save slot.".into())
+        }
+        _ => Ok(()),
+    }
+}
 fn classify(path: &str) -> Result<&'static str> {
     let parts: Vec<_> = path.split('/').collect();
     if path.len() > 1024 || !parts.iter().all(|p| normal(p)) {
         return Err("Invalid save path.".into());
     }
     match parts.as_slice() {
-        [
-            "Nintendo 3DS",
-            a,
-            b,
-            "title",
-            "00040000",
-            low,
-            "data",
-            "00000001.sav",
-        ] if hex(a, 32) && hex(b, 32) && hex(low, 8) => Ok("encrypted"),
+        ["Nintendo 3DS", a, b, "title", "00040000", low, "data", "00000001.sav"]
+            if hex(a, 32) && hex(b, 32) && hex(low, 8) =>
+        {
+            Ok("encrypted")
+        }
         ["_aura", "p", uid, "3ds", id]
             if is_strict_uid8_token(uid) && (hex(id, 8) || hex(id, 16)) =>
         {
@@ -146,11 +187,11 @@ pub struct Save {
     code: String,
     name: String,
 }
-struct Reader {
-    store: Box<dyn Store>,
+struct Reader<'a> {
+    store: Box<dyn Store + 'a>,
     requests: usize,
 }
-impl Reader {
+impl Reader<'_> {
     fn list(&mut self, path: &str) -> Result<Vec<Entry>> {
         self.requests += 1;
         if self.requests > 2048 {
@@ -168,41 +209,15 @@ impl Reader {
     }
     fn search(&mut self, remote: bool) -> Result<Vec<Save>> {
         let mut saves = vec![];
-        let mut titles = BTreeMap::new();
         if remote {
             let root = self.list("")?;
-            if !root.iter().any(|e| {
-                e.dir
-                    && matches!(
-                        e.name.to_ascii_lowercase().as_str(),
-                        "nintendo 3ds" | "3ds" | "_aura" | "roms" | "rom" | "games"
-                    )
-            }) {
-                return Err(
-                    "No console folders found. Open FTPD at the root of your console storage."
-                        .into(),
-                );
-            }
-            if self
-                .list("_aura")?
-                .iter()
-                .any(|e| e.name == "library_index.bin" && e.size <= 16 * 1024 * 1024)
-            {
-                let idx = self
-                    .store
-                    .read("_aura/library_index.bin", 16 * 1024 * 1024)?;
-                for row in index_rows(&idx) {
-                    if matches!(row.platform, 0 | 2) && row.id >> 32 == 0x40000 {
-                        titles.insert(format!("{:016X}", row.id), (row.name, row.code));
-                    }
-                }
-            }
+            // Request only saves. Never download the console's game index.
             for e in root {
                 if !e.dir && ds_file(&e.name) && normal(&e.name) {
                     add(&mut saves, e.name, e.size)?;
                 }
             }
-            for root in ["rom", "roms", "Games", "nds"] {
+            for root in ["rom", "roms", "Games", "nds", "saves"] {
                 self.loose(root, 0, &mut saves)?;
             }
             for title in self.dirs("3ds/Checkpoint/saves")? {
@@ -217,13 +232,9 @@ impl Reader {
                 .filter(|n| is_strict_uid8_token(n))
             {
                 let dir = format!("_aura/saves/{uid}");
-                for game in self.dirs(&dir)? {
+                for game in self.dirs(&dir)?.into_iter().filter(|n| slot_game(n)) {
                     let root = format!("{dir}/{game}");
-                    for slot in self
-                        .dirs(&root)?
-                        .into_iter()
-                        .filter(|n| n.starts_with("slot"))
-                    {
+                    for slot in self.dirs(&root)?.into_iter().filter(|n| slot_name(n)) {
                         add(&mut saves, format!("{root}/{slot}"), 0)?;
                     }
                 }
@@ -260,12 +271,6 @@ impl Reader {
                         }
                     }
                 }
-            }
-        }
-        for s in &mut saves {
-            if let Some((name, code)) = titles.get(&s.title_id) {
-                s.name = name.clone();
-                s.code = code.clone();
             }
         }
         saves.sort_by(|a, b| a.path.cmp(&b.path));
@@ -446,20 +451,20 @@ fn add(out: &mut Vec<Save>, path: String, bytes: u64) -> Result<()> {
     });
     Ok(())
 }
-fn reader(card: Option<&Path>, address: Option<&str>) -> Result<Reader> {
-    let store: Box<dyn Store> = match (card, address) {
+fn reader(card: Option<&Path>, connection: Option<(&str, &str)>) -> Result<Reader<'static>> {
+    let store: Box<dyn Store> = match (card, connection) {
         (Some(path), None) if path.is_dir() => Box::new(Card(path.to_owned())),
-        (None, Some(addr)) => Box::new(ftpd::Ftp::new(addr)?),
-        _ => return Err("Choose a connected card or an FTPD address.".into()),
+        (None, Some((address, key))) => Box::new(secure::Channel::open(address, key)?),
+        _ => return Err("Choose a connected card or a paired Secure Air Sync console.".into()),
     };
     Ok(Reader { store, requests: 0 })
 }
-pub fn scan(card: Option<&Path>, address: Option<&str>) -> Result<Vec<Save>> {
-    reader(card, address)?.search(address.is_some())
+pub fn scan(card: Option<&Path>, connection: Option<(&str, &str)>) -> Result<Vec<Save>> {
+    reader(card, connection)?.search(connection.is_some())
 }
 pub fn copy(
     card: Option<&Path>,
-    address: Option<&str>,
+    connection: Option<(&str, &str)>,
     paths: &[String],
     dest: &Path,
 ) -> Result<Receipt> {
@@ -470,7 +475,12 @@ pub fn copy(
             return Err("Choose a folder on your Mac outside the source card.".into());
         }
     }
-    reader(card, address)?.export(paths, &dest)
+    if connection.is_some() {
+        for path in paths {
+            validate_wireless(path)?;
+        }
+    }
+    reader(card, connection)?.export(paths, &dest)
 }
 
 #[cfg(test)]
@@ -481,6 +491,73 @@ mod tests {
         let file = root.join(path);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, data).unwrap();
+    }
+    impl Store for &secure::Channel {
+        fn list(&mut self, path: &str) -> Result<Vec<Entry>> {
+            secure::Channel::list(self, path)
+        }
+        fn read(&mut self, path: &str, max: u64) -> Result<Vec<u8>> {
+            secure::Channel::read(self, path, max)
+        }
+    }
+
+    // Runs against the actual console reader in the secure transport's host fixture.
+    pub(super) fn backup_interop(channel: &secure::Channel, root: &Path) {
+        let id = "0".repeat(32);
+        let encrypted = format!("Nintendo 3DS/{id}/{id}/title/00040000/1234abcd/data/00000001.sav");
+        let profile = "_aura/p/guest001/3ds/000400001234abcd";
+        let paths = [
+            encrypted.as_str(),
+            profile,
+            "3ds/Checkpoint/saves/ABC Game/slot one",
+            "_aura/saves/owner001/ABCD_12345678/slot0",
+            "roms/nds/saves/test.sav2",
+            "Test.dsv",
+        ];
+        let files = [
+            encrypted.clone(),
+            format!("{profile}/data/main"),
+            format!("{profile}.meta.json"),
+            format!("{}/data", paths[2]),
+            format!("{}/save.sav", paths[3]),
+            paths[4].into(),
+            paths[5].into(),
+        ];
+        for file in &files {
+            put(root, file, b"fixture");
+        }
+        for path in [
+            "_aura/library_index.bin",
+            "3ds/Checkpoint/extdata/game/slot/main",
+        ] {
+            put(root, path, b"private");
+            assert!(channel.read(path, 64).is_err());
+        }
+        assert!(channel
+            .stage(&format!("{encrypted}.lens-part"), b"deny")
+            .is_err());
+        let mut reader = Reader {
+            store: Box::new(channel),
+            requests: 0,
+        };
+        let found = reader.search(true).unwrap();
+        for path in paths {
+            assert!(
+                found.iter().any(|e| e.path == path),
+                "missing {path}: {found:?}"
+            );
+        }
+        let selected: Vec<_> = paths.into_iter().map(String::from).collect();
+        let dest = tempdir().unwrap();
+        let receipt = reader.export(&selected, dest.path()).unwrap();
+        assert_eq!(receipt.files, files.len());
+        for path in files {
+            assert_eq!(
+                fs::read(Path::new(&receipt.folder).join(&path)).unwrap(),
+                b"fixture"
+            );
+            assert_eq!(fs::read(root.join(&path)).unwrap(), b"fixture");
+        }
     }
     #[test]
     fn keeps_separate_systems_and_copies_without_changing_sources() {
@@ -521,15 +598,42 @@ mod tests {
                 fs::read(root.join(path)).unwrap()
             );
         }
-        assert!(
-            Path::new(&receipt.folder)
-                .join("Aura Lens checksums.json")
-                .is_file()
-        );
+        assert!(Path::new(&receipt.folder)
+            .join("Aura Lens checksums.json")
+            .is_file());
         assert!(copy(Some(root), None, &paths, root).is_err());
         // A manifest alone must never pass as a complete profile backup.
         fs::remove_file(root.join(format!("{slot}/world/save.dat"))).unwrap();
         assert!(copy(Some(root), None, &[slot.into()], dest.path()).is_err());
+    }
+    #[test]
+    fn backup_requires_one_source_and_a_valid_key_before_connection() {
+        let card = tempdir().unwrap();
+        assert!(scan(Some(card.path()), Some(("192.168.1.1:5002", "1234"))).is_err());
+        assert!(scan(None, None).is_err());
+        let custom = "Custom DS/Game.sav";
+        put(card.path(), custom, b"save");
+        let dest = tempdir().unwrap();
+        assert_eq!(
+            copy(Some(card.path()), None, &[custom.into()], dest.path())
+                .unwrap()
+                .bytes,
+            4
+        );
+        assert!(validate_wireless(custom).is_err());
+        let err = scan(None, Some(("invalid", "1234"))).unwrap_err();
+        assert!(err.contains("pairing key") && !err.contains("1234"));
+        for path in [
+            "private/file.sav",
+            "_aura/p/guest001/3ds/1234abcd/part.sav",
+            "_aura/saves/owner001/ABCD_12345678/slot9",
+            "_aura/saves/owner001/invalid/slot0",
+            "3ds/Checkpoint/extdata/a/b",
+            "_aura/library_index.bin",
+            "Nintendo 3DS/fake.sav",
+        ] {
+            assert!(validate_wireless(path).is_err(), "{path}");
+        }
     }
     #[test]
     fn remote_layout_includes_cartridge_backups_slots_and_ds_files() {
@@ -569,15 +673,13 @@ mod tests {
             let dest = tempdir().unwrap();
             std::os::unix::fs::symlink(dest.path(), card.path().join("Games")).unwrap();
             put(dest.path(), "test.sav", b"data");
-            assert!(
-                copy(
-                    Some(card.path()),
-                    None,
-                    &["Games/test.sav".into()],
-                    dest.path()
-                )
-                .is_err()
-            );
+            assert!(copy(
+                Some(card.path()),
+                None,
+                &["Games/test.sav".into()],
+                dest.path()
+            )
+            .is_err());
         }
     }
     #[test]

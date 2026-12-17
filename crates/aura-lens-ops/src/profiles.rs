@@ -525,6 +525,11 @@ fn remove_file_and_temps(path: &Path) -> Result<(), String> {
 /// Crash-recovers any pending profile deletion recorded in `.pending_delete.json` (`R2-13`),
 /// moving orphaned `/_aura/p/<uid8>` folders into `.quarantine/` if `profiles.json` already dropped them.
 pub fn recover_pending_profile_deletes(card_path: &Path) -> Result<(), String> {
+    if resolve_confined_card_path(card_path, crate::snapshots::recovered::JOURNAL)?
+        .try_exists().map_err(|e| e.to_string())?
+    {
+        return Err("Finish the interrupted recovered save assignment in Profiles before editing players.".into());
+    }
     let delete_journal_path = resolve_confined_card_path(card_path, PROFILE_DELETE_JOURNAL_REL)?;
     recover_atomic_file(&delete_journal_path, is_valid_pending_delete_journal)?;
     match fs::symlink_metadata(&delete_journal_path) {
@@ -1285,7 +1290,15 @@ pub fn transfer_ds_save_between_profiles(
 
 /// Inspects Aura multi-user profiles (including 3DS live ownership, swap journal, and quarantine).
 pub fn inspect_profiles_inventory(card_path: &Path) -> Result<ProfilesInventory, String> {
-    inspect_profiles(card_path).map_err(|e| e.message)
+    let mut inventory = inspect_profiles(card_path).map_err(|e| e.message)?;
+    match crate::snapshots::recovered::recovery_warning(card_path, &inventory) {
+        Ok(Some(warning)) => inventory.warnings.push(warning),
+        Err(_) => inventory.warnings.push(
+            "Lens couldn’t verify the snapshot recovery record. Keep all copies and check the card before continuing.".into()
+        ),
+        Ok(None) => {}
+    }
+    Ok(inventory)
 }
 
 #[derive(Serialize)]

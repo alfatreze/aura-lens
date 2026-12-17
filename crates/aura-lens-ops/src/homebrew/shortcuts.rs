@@ -59,10 +59,11 @@ pub fn shortcut_scan(
     path: &Path,
     target: DeviceTarget,
     wifi: Option<String>,
+    link_key: Option<&str>,
 ) -> Result<ShortcutScan, String> {
     let console = wifi.is_some() || target == DeviceTarget::Nintendo3ds;
     let mut dev = if let Some(address) = wifi {
-        Device::connect(&address)?
+        super::receiver(&address, link_key)?
     } else {
         if !path.is_dir() || matches!(target, DeviceTarget::Unknown | DeviceTarget::DspicoUf2) {
             return Err("Choose a connected console SD or flashcart.".into());
@@ -73,7 +74,7 @@ pub fn shortcut_scan(
         console,
         ..Default::default()
     };
-    if matches!(dev, Device::Wifi(_)) {
+    if matches!(dev, Device::Secure(_)) {
         dev.console_id()?;
     }
     let root = dev.list("")?;
@@ -234,7 +235,7 @@ mod tests {
             "[NDS-BOOTSTRAP]\nHOTKEY=284",
         )
         .unwrap();
-        let scan = shortcut_scan(root, DeviceTarget::Nintendo3ds, None).unwrap();
+        let scan = shortcut_scan(root, DeviceTarget::Nintendo3ds, None, None).unwrap();
         assert_eq!(scan.rosalina.as_deref(), Some("R + Up + X"));
         assert_eq!(scan.payloads, ["GodMode9.firm"]);
         assert_eq!(scan.nds_combo.as_deref(), Some("284"));
@@ -251,14 +252,14 @@ mod tests {
         )
         .unwrap();
         fs::write(root.join("3ds"), "not a directory").unwrap();
-        let scan = shortcut_scan(root, DeviceTarget::Nintendo3ds, None).unwrap();
+        let scan = shortcut_scan(root, DeviceTarget::Nintendo3ds, None, None).unwrap();
         assert!(scan.console && !scan.luma && scan.rosalina.is_none() && scan.payloads.is_empty());
     }
     #[test]
     fn shortcuts_flashcart_does_not_infer_luma_or_quick_return() {
         let tmp = tempfile::tempdir().unwrap();
         fs::write(tmp.path().join("_picoboot.nds"), b"Aura Lite   test").unwrap();
-        let scan = shortcut_scan(tmp.path(), DeviceTarget::DspicoSd, None).unwrap();
+        let scan = shortcut_scan(tmp.path(), DeviceTarget::DspicoSd, None, None).unwrap();
         assert!(scan.lite && !scan.luma && !scan.enhanced && scan.quick.is_empty());
     }
 }

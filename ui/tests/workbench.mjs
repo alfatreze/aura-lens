@@ -40,7 +40,7 @@ const airFixture = `
     code = test.code ?? '';
     failure = test.failure ?? '';
     sent = test.sent ?? [];
-    test.capture?.({ choose, discover, chooseReceiver, review, send, leave, useManual,
+    test.capture?.({ choose, discover, chooseReceiver, review, send, leave, useManual, acknowledgeReceipt,
       enterCode: (value: string) => code = value,
       read: () => ({step, guided, file, found, address, code, digits, history, sent, failure}) });
   }
@@ -54,11 +54,18 @@ const output = await build({
       const test = (globalThis as any).__dsStatus;
       if (test) { status = test; route = test.route; open = true; }
     `};
-    if (filename.endsWith('/Support.svelte')) return {code:content + `
+    if (filename.endsWith('/Support.svelte')) return {code:content
+      .replace('await submitPrivateReport(', 'await test.send(')
+      .replace('await deletePrivateReport(', 'await test.remove(') + `
       const test=(globalThis as any).__supportFixture;
       if(test){
-        notes=test.notes;
-        test.capture?.({review,read:()=>({json,error,step})});
+        notes=test.notes??'';
+        origin=test.origin??null;
+        step=test.step??'details';
+        privateJson=test.body??'';
+        invite=test.code??'';
+        agreed=test.agreed??false;
+        test.capture?.({review,confirmAction,read:()=>({json,error,step,agreed,invite})});
       }
     `};
     if (filename.endsWith('/Shortcuts.svelte')) return {code:content + `
@@ -69,7 +76,7 @@ const output = await build({
       if(test?.source)choose(local.find(s=>s.name===test.source)!.path);
       if(test?.action)selected=rows.find(r=>r.action===test.action)!.id;
     `};
-    if (filename.endsWith('/GameTransfers.svelte')) return {code:content.replace('await transferGame(', 'await (globalThis as any).__batchSend(') + `
+    if (filename.endsWith('/GameTransfers.svelte')) return {code:content.replace('()=>transferGame(', '()=>(globalThis as any).__batchSend(') + `
       const test=(globalThis as any).__batch;
       if(test){
         plan=test.plan;target=plan!.selected_card??'air';code='003012';
@@ -77,8 +84,8 @@ const output = await build({
         test.capture?.({run,edit,read:()=>({rows,stats,finished,active,code,pause,message,history})});
       }
     `};
-    if (filename.endsWith('/AirSyncView.svelte')) return {code:content + airFixture};
-    if (filename.endsWith('/ProfilesView.svelte')) return {code:content + "inventory = (globalThis as any).__players; if ((globalThis as any).__edit) { openEditor(inventory!.items[0].profile); browsingSet = (globalThis as any).__setIndex ?? 0; }"};
+    if (filename.endsWith('/AirSyncView.svelte')) return {code:content.replace('() => pushFileTo3ds(', '() => ((globalThis as any).__singleSend || pushFileTo3ds)(').replace('() => pushEffectPackTo3ds(', '() => ((globalThis as any).__singleSend || pushEffectPackTo3ds)(') + airFixture};
+    if (filename.endsWith('/ProfilesView.svelte')) return {code:content + "inventory = (globalThis as any).__players; if ((globalThis as any).__recovery) {openRecovery(inventory!.quarantinedSaves[0]); recipient='owner001'; recoveryReview=(globalThis as any).__recovery;} if ((globalThis as any).__edit) { openEditor(inventory!.items[0].profile); browsingSet = (globalThis as any).__setIndex ?? 0; }"};
     if (filename.endsWith('/SoftwareView.svelte')) return {code:content + "page=(globalThis as any).__page||'main';"};
     if (filename.endsWith('/App.svelte')) return {code:content + fixture};
   } } }), {
@@ -92,7 +99,7 @@ const output = await build({
         "export {decodeProbe,probeAdvice} from '/src/lib/support.ts'",
         "export {combine,remember,linkFor,renameLink} from '/src/lib/profileSync.ts'",
         "export {gameInfo,libretroName} from '/src/lib/gameDetails.ts'",
-        "export {community,compatible} from '/src/lib/community.ts'",
+        "export {community,compatible,targetModel} from '/src/lib/community.ts'",
         "export {editValue, currentValue} from '/src/lib/cardFiles.ts'",
         "export {default as LibraryArtwork} from '/src/lib/views/LibraryArtwork.svelte'",
         "export {pictureSize,thumbnail,playStats, duration, portraitSets, playerTitles, separateSaves, readSet, writeSet} from '/src/lib/players.ts'",
@@ -100,7 +107,9 @@ const output = await build({
         "export {default as GameTransfers} from '/src/lib/views/GameTransfers.svelte'",
         "export {summary,moveRow,makeQueue,eligibleCards} from '/src/lib/batch.ts'",
         "export {default as AirSync} from '/src/lib/views/AirSyncView.svelte'",
-        "export {receiverAddress, codeDigits, transferIssue} from '/src/lib/transfer.ts'",
+        "export {acknowledgeReceipt,awaitReceipt} from '/src/lib/receipt.ts'",
+        "export {mayContainPrivateDetails} from '/src/lib/support.ts'",
+        "export {secureAddress, validSecureKey, receiverAddress, codeDigits, transferIssue} from '/src/lib/transfer.ts'",
         "export {default as App} from '/src/App.svelte'",
         "export {inspectProfiles, inspectCard, listVolumes, runBackupCard, browseCard} from '/src/lib/api.ts'",
         "export {backupTask, preferredVolume, device} from '/src/lib/workbench.ts'",
@@ -113,7 +122,7 @@ const output = await build({
 const file = resolve('node_modules/.workbench-' + process.pid + '.mjs');
 await writeFile(file, output.output[0].code);
 try {
-  const { DsSupport,Support,decodeProbe,probeAdvice,GameTransfers,makeQueue,moveRow,summary,eligibleCards,guide:shortcutsGuide, dsCombo, sources, standardConsole, combine, remember, linkFor, renameLink, pictureSize, thumbnail, gameInfo, libretroName, compatible, community, editValue, currentValue, playStats, duration, portraitSets, playerTitles, separateSaves, readSet, writeSet, inspectProfiles, App, LibraryArtwork, inGroup, libraryItems, AirSync, receiverAddress, codeDigits, transferIssue, inspectCard, browseCard, listVolumes, preferredVolume, device, backupTask, runBackupCard, proposePlansForCard } = await import(pathToFileURL(file));
+  const { acknowledgeReceipt,awaitReceipt,mayContainPrivateDetails,secureAddress,validSecureKey,DsSupport,Support,decodeProbe,probeAdvice,GameTransfers,makeQueue,moveRow,summary,eligibleCards,guide:shortcutsGuide, dsCombo, sources, standardConsole, combine, remember, linkFor, renameLink, pictureSize, thumbnail, gameInfo, libretroName, compatible, community, targetModel, editValue, currentValue, playStats, duration, portraitSets, playerTitles, separateSaves, readSet, writeSet, inspectProfiles, App, LibraryArtwork, inGroup, libraryItems, AirSync, receiverAddress, codeDigits, transferIssue, inspectCard, browseCard, listVolumes, preferredVolume, device, backupTask, runBackupCard, proposePlansForCard } = await import(pathToFileURL(file));
   assert.equal(decodeProbe('D1-3FE-64').distinct,true);
   assert.equal(decodeProbe('D1-3FE-64').cart,'loader');
   assert.equal(decodeProbe('D1-2FE-71').cart,'boot');
@@ -180,6 +189,10 @@ try {
   assert.equal(preferredVolume([external, ...volumes]).name, 'N3DS');
   assert.equal(device('unknown', external.media_kind).role, 'External drive');
   assert.equal(device('unknown').role, 'Volume');
+  assert.equal(device('unknown','usb_reader').role, 'USB card reader');
+  assert.equal(preferredVolume([{...external,media_kind:'usb_storage',detected_target:'nintendo_3ds'}]),undefined);
+  assert.equal(preferredVolume([{...external,media_kind:'usb_reader',detected_target:'unknown'}]),undefined);
+  assert.equal(preferredVolume([{...external,media_kind:'usb_reader',detected_target:'nintendo_3ds'}]).detected_target,'nintendo_3ds');
   assert.equal(device('unrecognized_type', 'sd').role, 'SD card');
   let actions;
   const {body} = render(App, {props:{card:{path:null, report:null, volumes, capture: a => actions = a}, view:'overview', override:null}});
@@ -253,11 +266,39 @@ try {
   assert.equal(snapshot.card,null);
   assert.equal(snapshot.channel,'preview');
   assert.doesNotMatch(preview.json,/Private/);
+  const privateActions=[];
+  const privatePanel=(agreed,step='send')=>{
+    globalThis.__supportFixture={step,origin:'https://fixture.invalid',body:'{"schema":"aura.support.v1"}',
+      code:'a'.repeat(64),agreed,capture:v=>reportHarness=v,
+      send:(...args)=>{privateActions.push(args);return 'f'.repeat(24)},
+      remove:(...args)=>{privateActions.push(args)}
+    };
+    const html=render(Support,{props:{close:()=>{},path:null,channel:false,screen:'profiles'}}).body;
+    delete globalThis.__supportFixture;
+    return html;
+  };
+  assert.match(privatePanel(false),/fixture.invalid.*Exact private report.*Send privately/s);
+  await reportHarness.confirmAction();
+  assert.equal(privateActions.length,0);
+  privatePanel(true);
+  await reportHarness.confirmAction();
+  assert.deepEqual(privateActions,[['https://fixture.invalid','a'.repeat(64),'{"schema":"aura.support.v1"}',true]]);
+  assert.equal(reportHarness.read().step,'sent');
+  assert.equal(reportHarness.read().invite,'');
+  assert.equal(reportHarness.read().agreed,false);
+  privatePanel(false,'delete');
+  await reportHarness.confirmAction();
+  assert.equal(privateActions.length,1);
+  privatePanel(true,'delete');
+  await reportHarness.confirmAction();
+  assert.equal(reportHarness.read().step,'deleted');
+  assert.equal(privateActions.length,2);
   const supportPanel=render(Support,{props:{close:()=>{},path:'/Volumes/Private',channel:true,screen:'profiles'}}).body;
   assert.match(supportPanel,/Report a problem.*Test dual-card access.*Preview report/s);
   assert.doesNotMatch(supportPanel,/Volumes|Private|checked[^>]*> Selected card/);
   const offlinePanel=render(Support,{props:{close:()=>{},path:null,channel:false,screen:'overview'}}).body;
   assert.match(offlinePanel,/Preview report/);
+  assert.doesNotMatch(offlinePanel,/Send privately|Delete a sent report/);
   assert.doesNotMatch(offlinePanel,/Selected card type|Test dual-card access/);
   assert.match(overview, /On this card.*Open library.*Profiles.*System software/s);
   assert.doesNotMatch(overview, /Filter library/);
@@ -273,6 +314,19 @@ try {
   assert.doesNotMatch(consoleView, />Summary<|Game saves|GodMode9.firm|Configuration files/);
   const profiles = globalThis.__players = await inspectProfiles(path('N3DS'));
   const playerView = await screen('N3DS', 'profiles');
+  globalThis.__players={...profiles,manifest_exists:true,quarantinedSaves:[{titleIdHex:'00040000001B5000',dirName:'00040000001B5000_123',fileCount:1,timestamp:'123',totalBytes:8}]};
+  const source={sha256:'incoming',totalBytes:8};
+  globalThis.__recovery={source,previous:{sha256:'existing',totalBytes:6},player:'Owner',resuming:true};
+  const showRecovery=async()=>render(App,{props:{card:{path:path('N3DS'),report:await inspectCard(path('N3DS')),volumes},view:'profiles'}}).body.replace(/<!--.*?-->/gs,'');
+  const recoveryView=await showRecovery();
+  assert.match(recoveryView,/Assign snapshot.*resume from the last verified step.*Archive the current snapshot.*Close for now/s);
+  assert.match(recoveryView,/<button[^>]*disabled[^>]*>[^<]*Resume assignment/);
+  globalThis.__recovery.resuming=false;
+  assert.match(await showRecovery(),/Archive the current snapshot.*Keep current/s);
+  globalThis.__recovery={source,previous:source,player:'Owner'};
+  assert.match(await showRecovery(),/already has the same snapshot/);
+  delete globalThis.__recovery;
+  globalThis.__players=profiles;
   assert.match(playerView,/3DS saves.*Browse saves.*Owner’s activity.*2h 57m.*Launches.*8.*Titles played.*Mario Kart DS/s);
   assert.doesNotMatch(playerView,/Players &amp; saves/);
   const stats = playStats({playtime:[{id:'0004000000055200',playMinutes:0,playCount:1}]},[{id:'0004000000055200',name:'Game',path:'x'}]);
@@ -372,6 +426,10 @@ try {
   assert.ok(staged.find(a=>a.slug==='homebrew_launcher_dummy').boot);
   const offlineInstalled=community([],{...softwareReport, installed_modern_titles:['Checkpoint']},empty,{files:[],installed:[],menu:false});
   assert.ok(offlineInstalled.find(a=>a.slug==='checkpoint').home);
+  assert.equal(targetModel(true,'new3ds','new3ds','old3ds'),'old3ds');
+  assert.equal(targetModel(true,'new3ds','old3ds'),'unknown');
+  assert.equal(targetModel(false,'unknown','unknown','new3ds'),'unknown');
+  assert.equal(targetModel(false,'unknown','old3ds','new3ds'),'old3ds');
   assert.equal(compatible('new','unknown'),false);
   assert.equal(compatible('dsi','ds'),false);
   assert.equal(compatible('dsi','new3ds'),true);
@@ -400,6 +458,7 @@ try {
     const shelf = await screen(name);
     assert.match(shelf, /What would you like to do/);
     assert.match(shelf, /Do nothing/);
+    if(name==='ARCHIVE')assert.match(shelf,/USB reader.*existing setup/s);
     if(name==='UNTITLED')assert.match(shelf,/Set up a new card.*DS flashcart or linker/s);
     else assert.doesNotMatch(shelf,/Set up a new card|Set up a Nintendo 3DS/);
     assert.match(shelf, /<details(?![^>]*open)[^>]*>.*Advanced.*Identify card.*<\/details>/s);
@@ -433,9 +492,9 @@ try {
   assert.match(air, /Add games.*whole folder/s);
   assert.match(air, /Send a single file/);
   assert.match(consoleView, /Add games/);
-  assert.match(air, /Copy saves from a 3DS.*FTPD/s);
+  assert.match(air, /Copy saves from a 3DS.*Secure Air Sync/s);
   assert.match(air, /Backdrop effect/);
-  assert.match(air, /Open Receive Sheet/);
+  assert.match(air, /Receive games and artwork/);
   assert.doesNotMatch(air, /SD card|Library artwork|3DS Address|pairing code|UDP|HMAC|Push v2/i);
   assert.match(consoleView, /Manage covers/);
   assert.doesNotMatch(consoleView, /Sync library covers|Create a custom cover/);
@@ -469,6 +528,15 @@ try {
   for (const bad of ['', ':5000', '192.168.500.1', 'host:0', 'host:90000', 'http://example.test', 'host/path']) {
     assert.equal(receiverAddress(bad), null);
   }
+  assert.equal(secureAddress('192.168.1.13'), '192.168.1.13:5002');
+  assert.equal(secureAddress('localhost'), null);
+  const testSecret = '00000 00000 00000 00000 000000';
+  assert.ok(validSecureKey(testSecret));
+  assert.ok(validSecureKey(testSecret.toLowerCase().replaceAll(' ', '-')));
+  assert.ok(!validSecureKey('012 345'));
+  assert.ok(!validSecureKey(testSecret.slice(0,-1)+'1'));
+  assert.ok(mayContainPrivateDetails(testSecret));
+  assert.ok(mayContainPrivateDetails('a'.repeat(64)));
   assert.equal(codeDigits('012 345'), '012345');
   assert.equal(codeDigits('1234567'), '');
   assert.equal(codeDigits('123x456'), '');
@@ -517,6 +585,13 @@ try {
   assert.deepEqual(sent,[1,3,0,2]);
   assert.equal(actions.read().history.length,4);
   assert.equal(actions.read().code,'');
+  globalThis.__batchSend=async()=>{throw Error('Timed out pushing')};
+  showBatch(airPlan);
+  await actions.run();
+  assert.match(showBatch(airPlan),/I checked the destination/);
+  assert.match(transfer({}),/I checked the destination/);
+  assert.doesNotMatch(showBatch(directPlan),/I checked the destination/);
+  assert.ok(acknowledgeReceipt());
   delete globalThis.__batchSend;
   }
   function transfer(test, props = {}) {
@@ -562,5 +637,47 @@ try {
     assert.equal(flow.read().file, null);
     assert.match(transfer({}, {history:flow.read().history}), /Sent this session/);
   }
+  for (const pack of [false,true]) {
+    let single,attempts=0;
+    globalThis.__singleSend=async()=>{attempts++;throw Error(pack?'PartialPack':'UnknownCommit')};
+    transfer({capture:a=>single=a});
+    await single.choose(pack);
+    await single.discover();
+    single.enterCode('123456'); single.review();
+    await single.send();
+    assert.equal(single.read().step,'failed');
+    assert.equal(single.read().code,'');
+    assert.match(transfer(single.read()),/I checked the destination/);
+    single.leave();
+    // Remount the view to simulate leaving the guide and reopening Air Sync.
+    assert.match(transfer({capture:a=>single=a}),/I checked the destination/);
+    await single.choose(pack);
+    assert.equal(single.read().step,'choose');
+    assert.equal(attempts,1);
+    assert.equal(single.acknowledgeReceipt(),true);
+    assert.doesNotMatch(transfer({}),/I checked the destination/);
+    delete globalThis.__singleSend;
+  }
+  // A crash during a send must leave a durable marker with no file or receiver identifiers.
+  const markers = new Map();
+  globalThis.window={};
+  globalThis.localStorage={getItem:k=>markers.get(k)??null,setItem:(k,v)=>markers.set(k,v),removeItem:k=>markers.delete(k)};
+  try {
+    await assert.rejects(awaitReceipt('file',async()=>{
+      assert.deepEqual([...markers.values()],['file']);
+      assert.equal(acknowledgeReceipt(),false);
+      throw Error('UnknownCommit');
+    }), /UnknownCommit/);
+    assert.deepEqual([...markers.values()],['file']);
+    await assert.rejects(awaitReceipt('game',async()=>42),/last transfer/);
+    assert.equal(acknowledgeReceipt(),true);
+    assert.equal(markers.size,0);
+    await assert.rejects(awaitReceipt('pack',async()=>{throw Error('declined by user')}), /declined/);
+    assert.equal(markers.size,0);
+    globalThis.localStorage.setItem=()=>{throw Error('quota')};
+    let sent=false;
+    await assert.rejects(awaitReceipt('file',async()=>{sent=true;return true}),/recovery marker/);
+    assert.equal(sent,false);
+  } finally {delete globalThis.window;delete globalThis.localStorage}
   console.log('Overview, library, 120 portraits, save ownership, card shelf, setup, firmware, backup and Air Sync interaction checks passed');
 } finally { await rm(file, {force:true}); }

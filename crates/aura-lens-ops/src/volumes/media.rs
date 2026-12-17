@@ -12,7 +12,12 @@ pub enum MediaKind {
     Ssd,
     HardDrive,
     ExternalDrive,
+    /// Only identifies the reader. A known layout is still required on the card.
+    UsbReader,
+    /// Generic USB storage is never assumed to contain a card.
     UsbStorage,
+    /// RP2 boot ROM transport, pending independent board-file validation.
+    UsbBootloader,
     #[default]
     Unknown,
 }
@@ -21,7 +26,13 @@ impl MediaKind {
     pub(super) fn fixed_drive(self) -> bool {
         matches!(
             self,
-            Self::Unknown | Self::Nvme | Self::Ssd | Self::HardDrive | Self::ExternalDrive
+            Self::Unknown
+                | Self::Nvme
+                | Self::Ssd
+                | Self::HardDrive
+                | Self::ExternalDrive
+                | Self::UsbStorage
+                | Self::UsbBootloader
         )
     }
 }
@@ -90,27 +101,55 @@ fn classify(registry: &str, mounts: &str) -> BTreeMap<PathBuf, MediaKind> {
             line.trim_start_matches([' ', '|'])
                 .strip_prefix("\"Removable\" = ")
         });
+        let words = product
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>();
+        let has = |needle: &str| words.contains(&needle);
+        let reader = has("cardreader")
+            || has("sdreader")
+            || (has("reader")
+                && [
+                    "card",
+                    "cards",
+                    "sd",
+                    "sdhc",
+                    "sdxc",
+                    "microsd",
+                    "mmc",
+                    "multicard",
+                ]
+                .iter()
+                .any(|w| has(w)))
+            || ((has("sd") || has("sdhc") || has("sdxc") || has("microsd"))
+                && (has("mmc") || has("crw")));
+        // Never consult a mount label, capacity or partition name as hardware
+        // evidence. A USB bridge can expose the drive model through SCSI.
         let kind = if bus == Some("Secure Digital")
             || header.contains("<class AppleSDXCBlockStorageDevice,")
         {
             MediaKind::Sd
-        } else if header.contains("<class IONVMeBlockStorageDevice,") || bus == Some("NVMe") {
-            MediaKind::Nvme
-        } else if medium == Some("Solid State") && removable != Some("Yes") {
-            MediaKind::Ssd
-        } else if medium == Some("Rotational") {
-            MediaKind::HardDrive
-        } else if bus == Some("USB")
-            && (product.contains("card reader")
-                || product.contains("sd reader")
-                || product.contains("sd/mmc"))
+        } else if header.contains("<class IONVMeBlockStorageDevice,")
+            || bus == Some("NVMe")
+            || has("nvme")
         {
-            // A multi-format reader does not establish which media was inserted.
-            MediaKind::UsbStorage
+            MediaKind::Nvme
+        } else if medium == Some("Rotational") || has("hdd") {
+            MediaKind::HardDrive
+        } else if has("ssd") || (medium == Some("Solid State") && removable != Some("Yes")) {
+            MediaKind::Ssd
+        } else if bus == Some("USB")
+            && matches!(product.trim(), "rp2" | "rp2 boot" | "rp2 bootloader")
+        {
+            MediaKind::UsbBootloader
+        } else if bus == Some("USB") && removable == Some("Yes") {
+            if reader {
+                MediaKind::UsbReader
+            } else {
+                MediaKind::UsbStorage
+            }
         } else if location == Some("External") && removable == Some("No") {
             MediaKind::ExternalDrive
-        } else if bus == Some("USB") && removable == Some("Yes") {
-            MediaKind::UsbStorage
         } else {
             MediaKind::Unknown
         };
@@ -119,7 +158,15 @@ fn classify(registry: &str, mounts: &str) -> BTreeMap<PathBuf, MediaKind> {
                 .strip_prefix("\"BSD Name\" = \"")?
                 .strip_suffix('"')
         }) {
-            disks.insert(name, kind);
+            // Ambiguous device names in the same registry snapshot are unsafe.
+            disks
+                .entry(name)
+                .and_modify(|previous| {
+                    if *previous != kind {
+                        *previous = MediaKind::Unknown;
+                    }
+                })
+                .or_insert(kind);
         }
     }
     mounts
@@ -131,8 +178,9 @@ fn classify(registry: &str, mounts: &str) -> BTreeMap<PathBuf, MediaKind> {
                 return None;
             }
             let kind = *disks.get(disk)?;
-            if !kind.fixed_drive()
-                && !matches!(attrs.split([',', ')']).next(), Some("msdos" | "exfat"))
+            if (!kind.fixed_drive() || kind == MediaKind::UsbBootloader)
+                && (!matches!(attrs.split([',', ')']).next(), Some("msdos" | "exfat"))
+                    || attrs.split([',', ')']).any(|s| s.trim() == "read-only"))
             {
                 return None;
             }
@@ -178,7 +226,54 @@ mod tests {
             assert!(classify(registry, &mount).is_empty());
         }
         let reader = classify(&registry.replace("ASM246X", "SD/MMC Card Reader"), mounts);
-        assert_eq!(reader[Path::new("/Volumes/SD Card")], MediaKind::UsbStorage);
+        assert_eq!(
+            reader[Path::new("/Volumes/SD Card")],
+            MediaKind::ExternalDrive
+        );
+    }
+
+    #[test]
+    fn usb_product_evidence_never_turns_a_generic_drive_into_an_sd_card() {
+        let path = Path::new("/Volumes/N3DS");
+        let probe = |model: &str, removable: &str, fs: &str| {
+            let tree = format!(
+                r#"+-o IOBlockStorageServices  <class IOBlockStorageServices, id 1>
+  |   "Protocol Characteristics" = {{"Physical Interconnect"="USB","Physical Interconnect Location"="External"}}
+  |   "Device Characteristics" = {{"Product Name"="{model}"}}
+  +-o IOBlockStorageDriver
+      |   "Removable" = {removable}
+      |   "BSD Name" = "disk6s1""#
+            );
+            classify(
+                &tree,
+                &format!("/dev/disk6s1 on /Volumes/N3DS ({fs}, local)"),
+            )
+            .get(path)
+            .copied()
+        };
+        for model in [
+            "USB3.0 CRW-SD",
+            "SD/MMC Card Reader",
+            "SDXC Reader",
+            "CardReader",
+        ] {
+            assert_eq!(probe(model, "Yes", "msdos"), Some(MediaKind::UsbReader));
+            assert_ne!(probe(model, "No", "msdos"), Some(MediaKind::UsbReader));
+            assert!(probe(model, "Yes", "apfs").is_none());
+            assert!(probe(model, "Yes", "msdos, read-only").is_none());
+        }
+        for (model, expected) in [
+            ("SD", MediaKind::UsbStorage),
+            ("Flash Disk", MediaKind::UsbStorage),
+            ("Portable SSD", MediaKind::Ssd),
+            ("NVMe USB Card Reader", MediaKind::Nvme),
+            ("NVME enclosure", MediaKind::Nvme),
+            ("RP2", MediaKind::UsbBootloader),
+        ] {
+            let kind = probe(model, "Yes", "exfat").unwrap();
+            assert_eq!(kind, expected);
+            assert!(kind.fixed_drive());
+        }
     }
 
     #[cfg(target_os = "macos")]

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import {ftpSession} from '../shortcuts';
+  import {secureAddress, validSecureKey} from '../transfer';
   import { scanSaves, identifySave, type Save } from '../consoleSaves';
   import { formatBytes, type ProfilesInventory } from '../types';
   import { titleId } from '../players';
@@ -14,7 +14,9 @@
     cardPath?:string;saves?:Save[]|null;items?:LibraryItem[];profiles?:ProfilesInventory|null;busy?:boolean;disabled?:boolean;
   }=$props();
   let address=$state('');
-  let connected=$state('');
+  let pairingKey=$state('');
+  const host=$derived(secureAddress(address));
+  const ready=$derived(!!host && validSecureKey(pairingKey));
   let open=$state(false);
   let loading=$state(false);
   let error=$state('');
@@ -32,19 +34,20 @@
     return profiles.items.find(i=>i.profile.uid8===uid)?.profile.displayName;
   }
   async function scan(path?:string) {
+    if(!path && !ready) return;
     const id=++generation;
-    const host=address.trim();
     loading=true;error='';saves=null;search='';selected=[];
     try {
-      const result=await scanSaves(path?{cardPath:path}:{address:host});
-      if (id===generation) {saves=result;connected=host;if(!path)ftpSession.host=host;}
+      const result=await scanSaves(path?{cardPath:path}:{address:host!,pairingKey});
+      if (id===generation) saves=result;
     } catch(e) {if(id===generation)error=String(e);}
     finally {if(id===generation)loading=false;}
   }
   $effect(()=>{if(cardPath) void scan(cardPath);});
+  function clearSelection() {saves=null;selected=[];error='';}
   function close() {
     open=false;
-    if(!cardPath){generation++;loading=false;saves=null;error='';}
+    if(!cardPath){generation++;loading=false;pairingKey='';clearSelection();}
   }
 </script>
 
@@ -52,18 +55,22 @@
   <Icon name={cardPath?'save':'wifi'} size={22}/>
   <div>
     <strong>{cardPath ? '3DS saves' : 'Copy saves from a 3DS'}</strong>
-    <p>{cardPath ? loading?'Checking console storage…':error?'Scan unavailable':(saves?.length??0)+' encrypted files on this card, including titles without a profile' : 'Read console saves and backups over Wi-Fi with FTPD.'}</p>
+    <p>{cardPath ? loading?'Checking console storage…':error?'Scan unavailable':(saves?.length??0)+' encrypted files on this card, including titles without a profile' : 'Back up selected saves to your Mac with Secure Air Sync.'}</p>
   </div>
-  <Button disabled={busy || disabled} onclick={() => {if(!cardPath&&!address)address=ftpSession.host;open=true}}>{cardPath ? 'Browse saves' : 'Connect…'}</Button>
+  <Button disabled={busy || disabled} onclick={() => {open=true}}>{cardPath ? 'Browse saves' : 'Connect…'}</Button>
 </div>
 
 <Modal {open} locked={busy} title={cardPath?'3DS saves on this card':'Copy saves over Wi-Fi'} onclose={close}>
   {#if !cardPath}
-    <p>Open FTPD on your 3DS and enter its address. Use anonymous FTPD only on trusted Wi-Fi. FTP is unencrypted. Close FTPD when finished.</p>
-    <form onsubmit={event=>{event.preventDefault();if(!loading&&!busy&&address.trim())void scan();}}>
-      <input aria-label="FTPD address and port" placeholder="192.168.1.25:5000" bind:value={address} disabled={loading||busy}
-        oninput={()=>{saves=null;selected=[];error='';}} />
-      <Button variant="primary" type="submit" disabled={!address.trim()||busy||loading}>{saves?'Scan again':'Find saves'}</Button>
+    <p>Open Secure Air Sync in Aura on your 3DS. Keep that screen open until the backup finishes. Lens reads your saves over an encrypted connection and leaves the originals on the console.</p>
+    <form onsubmit={event=>{event.preventDefault();if(!loading&&!busy&&ready)void scan();}}>
+      <label>Console address
+        <input placeholder="192.168.1.25:5002" autocomplete="off" spellcheck="false" bind:value={address} disabled={loading||busy} oninput={clearSelection}/>
+      </label>
+      <label>Pairing key
+        <input type="password" placeholder="26 characters" autocomplete="off" spellcheck="false" bind:value={pairingKey} disabled={loading||busy} oninput={clearSelection}/>
+      </label>
+      <Button variant="primary" type="submit" disabled={!ready||busy||loading}>{saves?'Scan again':'Find saves'}</Button>
     </form>
   {/if}
   <p>For a portable backup or a DS cartridge save, run Checkpoint on the 3DS first. Encrypted files depend on the original system and are only useful as an archive.</p>
@@ -75,7 +82,7 @@
       <div class="tools">
         <input type="search" aria-label="Search saves" placeholder="Search saves" bind:value={search} disabled={busy}/>
         <Button disabled={busy || !visible.length} onclick={()=>selected=all ? selected.filter(p=>!visible.some(row=>row.path===p)) : [...new Set([...selected,...visible.map(row=>row.path)])]}>{all?'Deselect':'Select'} {visible.length}</Button>
-        <CopySave source={cardPath?{cardPath}:{address:connected}} paths={selected} bind:busy {encrypted} disabled={disabled}/>
+        <CopySave source={cardPath?{cardPath}:{address:host!,pairingKey}} paths={selected} bind:busy {encrypted} disabled={disabled}/>
       </div>
       {#if busy}<p role="status">Copying and verifying… Keep the source connected.</p>{/if}
       <div class="list">
@@ -104,7 +111,9 @@
   input:not([type=checkbox]) {color:inherit;background:var(--paper);border:1px solid var(--rule);border-radius:8px;padding:9px 10px}
   input[type=checkbox] {width:17px;height:17px;accent-color:var(--accent)}
   .list {max-height:42vh;overflow:auto;margin-top:12px}
-  label {cursor:pointer;padding:9px 8px;border-top:1px solid var(--rule)}
-  label:hover {background:var(--rail)}
+  form {align-items:end;flex-wrap:wrap;margin-bottom:16px}
+  form label {display:grid;gap:6px;flex:1;min-width:145px}
+  .list label {cursor:pointer;padding:9px 8px;border-top:1px solid var(--rule)}
+  .list label:hover {background:var(--rail)}
   .cover {width:40px;height:40px;border-radius:6px}
 </style>

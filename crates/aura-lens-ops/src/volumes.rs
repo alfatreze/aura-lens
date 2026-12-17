@@ -26,27 +26,49 @@ pub struct VolumeInfo {
     pub detected_target: DeviceTarget,
 }
 
+// A copied INFO_UF2.TXT or renamed drive must never enable firmware actions.
+fn verified_uf2(root: &Path, name: &str, kind: MediaKind) -> bool {
+    use std::io::Read;
+    if kind != MediaKind::UsbBootloader || !name.eq_ignore_ascii_case("RPI-RP2") {
+        return false;
+    }
+    let marker = root.join("INFO_UF2.TXT");
+    if !fs::symlink_metadata(&marker).is_ok_and(|m| m.is_file() && m.len() <= 4096) {
+        return false;
+    }
+    let mut text = String::new();
+    if fs::File::open(marker)
+        .and_then(|f| f.take(4097).read_to_string(&mut text))
+        .is_err()
+        || text.len() > 4096
+        || !text.starts_with("UF2 Bootloader ")
+    {
+        return false;
+    }
+    let mut board_ids = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("Board-ID:"));
+    board_ids.next().is_some_and(|id| id.trim() == "RPI-RP2")
+        && board_ids.next().is_none()
+        && detect_card_target(root) == DeviceTarget::DspicoUf2
+}
+
 fn detect_volume_target(root: &Path, volume_name: &str, kind: MediaKind) -> DeviceTarget {
     if kind.fixed_drive() {
-        return if kind != MediaKind::Unknown
-            && volume_name.eq_ignore_ascii_case("RPI-RP2")
-            && root.join("INFO_UF2.TXT").is_file()
-        {
+        return if verified_uf2(root, volume_name, kind) {
             DeviceTarget::DspicoUf2
         } else {
             DeviceTarget::Unknown
         };
     }
-    let target = detect_card_target(root);
-    if target == DeviceTarget::DspicoUf2 && !volume_name.eq_ignore_ascii_case("RPI-RP2") {
-        DeviceTarget::Unknown
-    } else {
-        target
+    match detect_card_target(root) {
+        DeviceTarget::DspicoUf2 => DeviceTarget::Unknown,
+        target => target,
     }
 }
 
 fn display_identity(path: &Path, kind: MediaKind) -> (String, String, bool) {
-    if kind.fixed_drive() && path.file_name().is_none_or(|v| v != "RPI-RP2") {
+    if kind.fixed_drive() && kind != MediaKind::UsbBootloader {
         return (
             String::new(),
             aura_lens_core::sha256_hex(path.as_os_str().as_encoded_bytes())[..16].to_owned(),
@@ -311,11 +333,58 @@ mod tests {
                 DeviceTarget::Unknown
             );
         }
-        fs::write(root.join("INFO_UF2.TXT"), b"").unwrap();
         assert_eq!(
-            detect_volume_target(root, "RPI-RP2", MediaKind::ExternalDrive),
+            detect_volume_target(root, "BACKUP", MediaKind::UsbStorage),
+            DeviceTarget::Unknown
+        );
+        assert_eq!(
+            detect_volume_target(root, "CARD", MediaKind::UsbReader),
+            DeviceTarget::Nintendo3ds
+        );
+        let empty = tempfile::tempdir().unwrap();
+        assert!(!display_identity(empty.path(), MediaKind::UsbReader).2);
+        let marker = root.join("INFO_UF2.TXT");
+        fs::write(&marker, b"").unwrap();
+        assert!(!verified_uf2(root, "RPI-RP2", MediaKind::UsbBootloader));
+        let valid = b"UF2 Bootloader v3.0\r\nModel: Raspberry Pi RP2\r\nBoard-ID: RPI-RP2\r\n";
+        fs::write(&marker, valid).unwrap();
+        for kind in [
+            MediaKind::ExternalDrive,
+            MediaKind::UsbStorage,
+            MediaKind::Unknown,
+            MediaKind::Nvme,
+        ] {
+            assert_eq!(
+                detect_volume_target(root, "RPI-RP2", kind),
+                DeviceTarget::Unknown
+            );
+        }
+        // An SD with copied firmware files and real console content remains
+        // a console card. Its label must never turn it into a firmware volume.
+        assert_eq!(
+            detect_volume_target(root, "RPI-RP2", MediaKind::Sd),
+            DeviceTarget::Nintendo3ds
+        );
+        assert!(!verified_uf2(root, "RPI-RP2", MediaKind::UsbBootloader));
+        fs::remove_dir(root.join("Nintendo 3DS")).unwrap();
+        fs::remove_file(root.join("_picoboot.nds")).unwrap();
+        assert_eq!(
+            detect_volume_target(root, "RPI-RP2", MediaKind::UsbBootloader),
             DeviceTarget::DspicoUf2
         );
+        fs::write(
+            &marker,
+            b"UF2 Bootloader v3.0\nBoard-ID: RPI-RP2\nBoard-ID: other\n",
+        )
+        .unwrap();
+        assert!(!verified_uf2(root, "RPI-RP2", MediaKind::UsbBootloader));
+        #[cfg(unix)]
+        {
+            fs::remove_file(&marker).unwrap();
+            fs::write(empty.path().join("info"), valid).unwrap();
+            std::os::unix::fs::symlink(empty.path().join("info"), &marker).unwrap();
+            assert!(!verified_uf2(root, "RPI-RP2", MediaKind::UsbBootloader));
+        }
         assert_eq!(
             detect_volume_target(root, "BACKUP", MediaKind::ExternalDrive),
             DeviceTarget::Unknown

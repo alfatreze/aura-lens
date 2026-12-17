@@ -1,4 +1,5 @@
 <script lang="ts">
+  import {pendingReceipt, acknowledgeReceipt, awaitReceipt} from '../receipt';
   import DsSupport from './DsSupport.svelte';
   import {onMount,tick} from 'svelte';
   import {listen} from '@tauri-apps/api/event';
@@ -19,10 +20,12 @@
   let receivers=$state<Discovered3ds[]>([]);
   let plan=$state<GamePlan|null>(null),rows=$state<QueueItem[]>([]);
   let active=$state<number|null>(null),bytes=$state(0),started=$state(false),pause=$state(false);
-  let interrupted=$state(false),space=$state<HTMLElement>(),heading=$state<HTMLElement>();
+  let localInterruption=$state(false);
+  let space=$state<HTMLElement>(),heading=$state<HTMLElement>();
   let changed=$state('');
   let previousFocus:HTMLElement|null=null;
   const air=$derived(target==='air');
+  const interrupted=$derived(localInterruption || (air && !!$pendingReceipt));
   const card=$derived(cards.find(v=>v.path===target));
   const destination=$derived(air?'Air Sync · '+(plan?.receiver||'3DS'):(card?.name??target));
   const stats=$derived(summary(rows,plan?.available??null));
@@ -41,7 +44,7 @@
     try{
       const data=JSON.parse(localStorage.getItem(storage)||'null');
       if(data&&Array.isArray(data.paths)&&data.paths.every((p:unknown)=>typeof p==='string')&&typeof data.target==='string'){
-        paths=data.paths;target=data.target;interrupted=data.interrupted===true;waiting=paths.length;
+        paths=data.paths;target=data.target;localInterruption=data.interrupted===true;waiting=paths.length;
       }
     }catch{/* A broken draft never starts a transfer. */}
     const handlers=[
@@ -62,7 +65,7 @@
     waiting=files.length;
     if(!isTauriRuntime())return;
     try{
-      if(files.length||interrupted)localStorage.setItem(storage,JSON.stringify({paths:files,target,interrupted:inFlight||interrupted}));
+      if(files.length||localInterruption)localStorage.setItem(storage,JSON.stringify({paths:files,target,interrupted:(inFlight&&!air)||localInterruption}));
       else localStorage.removeItem(storage);
     }catch{message='The queue will only be available until you quit Lens.'}
   }
@@ -94,7 +97,7 @@
     plan=null;rows=[];started=false;pause=false;message='';bytes=0;remember();void top();
   }
   function clear(){
-    paths=[];plan=null;rows=[];message='';started=false;interrupted=false;pause=false;code='';bytes=0;remember();
+    paths=[];plan=null;rows=[];message='';started=false;pause=false;code='';bytes=0;remember();
   }
   function close(){
     if(busy)return;
@@ -109,7 +112,7 @@
     finding=true;receivers=[];message='';
     try{
       receivers=(await discover3dsReceivers()).filter(r=>receiverAddress(r.ip+':'+r.tcp_port));
-      if(!receivers.length)message='No consoles found. Open Receive in Aura or enter the address below.';
+      if(!receivers.length)message='No consoles found. Open Receive games and artwork in Aura or enter the address below.';
       if(receivers.length===1)setReceiver(receivers[0]);
     }catch(e){message=String(e)}finally{finding=false}
   }
@@ -134,7 +137,8 @@
       if(pause)break;
       row.error='';active=row.index;bytes=0;remember(true);
       try{
-        const receipt=await transferGame(batch.id,row.index,air?codeDigits(code):'');
+        const sendRow=()=>transferGame(batch.id,row.index,air?codeDigits(code):'');
+        const receipt=air?await awaitReceipt('game',sendRow):await sendRow();
         if(receipt)history=[receipt,...history];
         if(batch.selected_card)changed=batch.selected_card;
         row.done=true;
@@ -146,7 +150,7 @@
         row.error=String(e);
         const info=transferIssue(row.error,false);
         message=air?info.title+'. '+info.hint:'Transfer paused. Check the file or card, then retry or uncheck this file.';
-        interrupted=air&&/UnknownCommit|ACK authentication|panicked/i.test(row.error);
+        if(air&&$pendingReceipt)code='';
         pause=true;
       }finally{
         bytes=0;active=null;remember();
@@ -176,7 +180,7 @@
       {#if interrupted}
         <div class="warning" role="alert">
           <p>A previous transfer may have finished. Check the destination and remove anything already received before retrying.</p>
-          <button disabled={busy} onclick={()=>{interrupted=false;message='';remember()}}>I checked the destination</button>
+          <button disabled={busy} onclick={()=>{if(air&&$pendingReceipt&&!acknowledgeReceipt()){message='Check Mac storage and try again.';return}localInterruption=false;message='';remember()}}>I checked the destination</button>
         </div>
       {/if}
       {#if !plan}
@@ -216,7 +220,7 @@
               </button>
             </div>
             {#if air}
-              <p>Open Receive in Aura on your 3DS. Keep both devices on the same Wi-Fi.</p>
+              <p>In Aura, open Installer → Receive → Receive games and artwork. Keep both devices on the same Wi-Fi.</p>
               <div class="buttons">
                 <input aria-label="3DS address and port" placeholder="192.168.1.20:5000" value={address} disabled={busy} oninput={e=>{address=e.currentTarget.value;code='';message=''}}/>
                 <button onclick={search} disabled={busy}>{finding?'Finding…':'Find 3DS'}</button>

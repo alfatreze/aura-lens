@@ -11,7 +11,7 @@
   let error=$state('');
   let opened=$state(false);
   async function copy() {
-    if (busy || !paths.length) return;
+    if (disabled || busy || !paths.length) return;
     busy=true; error=''; receipt=null;
     try {
       receipt=await copySaves(source,paths);
@@ -26,7 +26,7 @@
 <Modal open={opened} title={receipt?'Backup verified':'Couldn’t copy saves'} onclose={() => opened=false}>
   {#if receipt}
     <p>{receipt.files} {receipt.files===1?'file':'files'} · {formatBytes(receipt.bytes)} · SHA-256 checked</p>
-    <p>The original stays on the card. Changes won’t sync to this backup.</p>
+    <p>{source.address ? 'Secure Air Sync left your saves on the console.' : 'The original stays on the card.'} Changes won’t sync to this backup.</p>
     <p class="path">{receipt.folder}</p>
     {#if encrypted}<p>Encrypted 3DS saves depend on the original system. Keep a full card backup too.</p>{/if}
     <Button onclick={async () => {try {await revealInFinder(receipt!.folder);} catch(e){error=String(e);}}}>Show in Finder</Button>

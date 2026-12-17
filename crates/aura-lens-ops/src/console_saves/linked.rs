@@ -1,5 +1,5 @@
 //! Only internally derived destinations can be staged. Never accept a write path from the webview.
-use super::{Card, Entry, MAX_FILE, Result, Store, ftpd::Ftp, safe};
+use super::{Card, Entry, MAX_FILE, Result, Store, safe};
 use crate::executor::resolve_confined_card_path;
 use aura_lens_core::{sha256_hex, validate_rel_path};
 use std::{
@@ -11,7 +11,7 @@ use std::{
 
 pub(crate) enum Device {
     Local(PathBuf),
-    Wifi(Ftp),
+    Secure(Box<super::secure::Channel>),
 }
 fn err(e: std::io::Error) -> String {
     e.to_string()
@@ -42,8 +42,23 @@ fn check(path: &str) -> Result<()> {
     Ok(())
 }
 impl Device {
-    pub(crate) fn connect(addr: &str) -> Result<Self> {
-        Ok(Self::Wifi(Ftp::new(addr)?))
+    pub(crate) fn console_model(&mut self) -> Result<aura_lens_core::ConsoleModel> {
+        match self {
+            Self::Secure(c) => c.model(),
+            _ => Ok(aura_lens_core::ConsoleModel::Unknown),
+        }
+    }
+    pub(crate) fn connect_secure(addr: &str, key: &str) -> Result<Self> {
+        Ok(Self::Secure(Box::new(super::secure::Channel::open(
+            addr, key,
+        )?)))
+    }
+    pub(crate) fn free_bytes(&mut self) -> Result<u64> {
+        match self {
+            Self::Secure(c) => c.free_bytes(),
+            Self::Local(root) => crate::executor::available_space_for_path(root)
+                .ok_or_else(|| "Cannot read free space.".to_string()),
+        }
     }
     pub(crate) fn list(&mut self, path: &str) -> Result<Vec<Entry>> {
         if !path.is_empty() {
@@ -51,7 +66,7 @@ impl Device {
         }
         match self {
             Self::Local(p) => Card(p.clone()).list(path),
-            Self::Wifi(ftp) => ftp.list(path),
+            Self::Secure(c) => c.list(path),
         }
     }
     pub(crate) fn console_id(&mut self) -> Result<String> {
@@ -64,7 +79,7 @@ impl Device {
         ids.sort();
         if ids.is_empty() {
             return Err(
-                "Couldn’t identify the 3DS. Open FTPD on the console or select its SD card.".into(),
+                "Couldn’t identify the 3DS. Check the console SD card and reconnect.".into(),
             );
         }
         Ok(ids.join("."))
@@ -72,7 +87,7 @@ impl Device {
     pub(super) fn header(&self, path: &str) -> Result<[u8; 352]> {
         check(path)?;
         match self {
-            Self::Wifi(f) => f.header(path),
+            Self::Secure(c) => c.header(path),
             Self::Local(root) => {
                 let mut buf = [0; 352];
                 File::open(resolve_confined_card_path(root, path)?)
@@ -84,16 +99,12 @@ impl Device {
     }
     pub(crate) fn exists(&mut self, path: &str) -> Result<bool> {
         check(path)?;
-        if let Self::Local(root) = self {
-            return resolve_confined_card_path(root, path)?
+        match self {
+            Self::Secure(c) => c.exists(path),
+            Self::Local(root) => resolve_confined_card_path(root, path)?
                 .try_exists()
-                .map_err(err);
+                .map_err(err),
         }
-        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
-        Ok(self
-            .list(dir)?
-            .iter()
-            .any(|e| e.name.eq_ignore_ascii_case(name)))
     }
     pub(crate) fn get(&mut self, path: &str, max: u64) -> Result<Option<Vec<u8>>> {
         if !self.exists(path)? {
@@ -101,7 +112,7 @@ impl Device {
         }
         let data = match self {
             Self::Local(p) => Card(p.clone()).read(path, max)?,
-            Self::Wifi(ftp) => ftp.read(path, max)?,
+            Self::Secure(c) => c.read(path, max)?,
         };
         if data.is_empty() {
             return Err(format!("Empty file at {path}. Check the card first."));
@@ -119,23 +130,7 @@ impl Device {
                 fs::create_dir_all(file.parent().ok_or("Missing directory")?).map_err(err)?;
                 write_new(&file, bytes)?;
             }
-            Self::Wifi(f) => {
-                let mut dir = String::new();
-                for part in path
-                    .rsplit_once('/')
-                    .into_iter()
-                    .flat_map(|(parent, _)| parent.split('/'))
-                {
-                    dir.push('/');
-                    dir.push_str(part);
-                    if !matches!(f.command(&format!("CWD {dir}"))?.0, 200 | 250)
-                        && !matches!(f.command(&format!("MKD {dir}"))?.0, 250 | 257)
-                    {
-                        return Err("FTPD cannot create the app or player folder.".into());
-                    }
-                }
-                f.upload(path, bytes)?;
-            }
+            Self::Secure(c) => c.stage(path, bytes)?,
         }
         if self.get(path, MAX_FILE)?.as_deref() != Some(bytes) {
             return Err("Staged copy failed verification.".into());
@@ -153,15 +148,7 @@ impl Device {
                 resolve_confined_card_path(root, to)?,
             )
             .map_err(err),
-            Self::Wifi(f) => {
-                if f.command(&format!("RNFR /{from}"))?.0 == 350
-                    && f.command(&format!("RNTO /{to}"))?.0 == 250
-                {
-                    Ok(())
-                } else {
-                    Err("FTPD cannot rename the staged file.".into())
-                }
-            }
+            Self::Secure(c) => c.rename(from, to),
         }
     }
     fn discard(&mut self, temp: &str) -> Result<()> {
@@ -172,13 +159,7 @@ impl Device {
             Self::Local(root) => {
                 fs::remove_file(resolve_confined_card_path(root, temp)?).map_err(err)
             }
-            Self::Wifi(f) => {
-                if f.command(&format!("DELE /{temp}"))?.0 == 250 {
-                    Ok(())
-                } else {
-                    Err("Could not remove temporary file.".into())
-                }
-            }
+            Self::Secure(c) => c.discard(temp),
         }
     }
     // Games mutate the live save without updating an old Lens checksum.
@@ -203,7 +184,7 @@ impl Device {
         let part = if self.exists(&tmp)? {
             Some(match self {
                 Self::Local(root) => Card(root.clone()).read(&tmp, MAX_FILE)?,
-                Self::Wifi(f) => f.read(&tmp, MAX_FILE)?,
+                Self::Secure(c) => c.read(&tmp, MAX_FILE)?,
             })
         } else {
             None
@@ -278,6 +259,9 @@ impl Device {
                     "Unfinished operation for {path}. Check recovery files first."
                 ));
             }
+        }
+        if let Self::Secure(c) = self {
+            crate::executor::check_space(bytes.len() as u64, c.free_bytes()?)?;
         }
         if let Self::Local(root) = self {
             crate::executor::check_space(
@@ -367,69 +351,5 @@ mod recovery_tests {
         assert_eq!(fs::read(archive.path().join(&bak)).unwrap(), b"previous");
         assert_eq!(fs::read(archive.path().join(&part)).unwrap(), b"different");
         assert!(d.recovery_token(path).unwrap().is_none());
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::{BufRead, BufReader};
-    use std::net::{SocketAddr, TcpListener};
-
-    #[test]
-    fn wifi_stages_owner_save_at_card_root_and_checks_readback() {
-        let control = TcpListener::bind("127.0.0.1:0").unwrap();
-        let SocketAddr::V4(addr) = control.local_addr().unwrap() else {
-            unreachable!()
-        };
-        let mock = std::thread::spawn(move || {
-            let (socket, _) = control.accept().unwrap();
-            let mut reader = BufReader::new(socket);
-            let mut passive = None;
-            let mut uploaded = vec![];
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap() == 0 {
-                    break;
-                }
-                let cmd = line.trim_end();
-                let control = reader.get_mut();
-                match cmd {
-                    "CWD /" => write!(control, "250 Root\r\n").unwrap(),
-                    "PASV" => {
-                        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
-                        let [a, b] = socket.local_addr().unwrap().port().to_be_bytes();
-                        passive = Some(socket);
-                        write!(control, "227 (127,0,0,1,{a},{b})\r\n").unwrap();
-                    }
-                    "MLSD" | "STOR /Game.sav.lens-part" | "RETR /Game.sav.lens-part" => {
-                        let (mut data, _) = passive.take().unwrap().accept().unwrap();
-                        write!(control, "150 Begin\r\n").unwrap();
-                        if cmd == "MLSD" {
-                            if !uploaded.is_empty() {
-                                write!(
-                                    data,
-                                    "type=file;size={}; Game.sav.lens-part\r\n",
-                                    uploaded.len()
-                                )
-                                .unwrap();
-                            }
-                        } else if cmd.starts_with("STOR") {
-                            data.read_to_end(&mut uploaded).unwrap();
-                        } else {
-                            data.write_all(&uploaded).unwrap();
-                        }
-                        drop(data);
-                        write!(control, "226 Done\r\n").unwrap();
-                    }
-                    _ => panic!("unexpected command: {cmd}"),
-                }
-            }
-            uploaded
-        });
-        let mut d = Device::Wifi(Ftp::local_fixture(addr));
-        d.stage("Game.sav.lens-part", b"save").unwrap();
-        drop(d);
-        assert_eq!(mock.join().unwrap(), b"save");
     }
 }

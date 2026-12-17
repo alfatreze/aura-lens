@@ -1,9 +1,9 @@
 <script lang="ts">
-  import {ftpSession} from '../shortcuts';
+  import {secureAddress,validSecureKey} from '../transfer';
   import {invoke} from '../api';
   import {onMount} from 'svelte';
   import Gallery from "../ui/Gallery.svelte";
-  import {compatible,platformName,requirement,type Presence,community, categories, type Listing, type CommunityApp, type Release} from '../community';
+  import {compatible,targetModel,platformName,requirement,type Presence,community, categories, type Listing, type CommunityApp, type Release} from '../community';
   import {formatBytes,type CardInventory,type CardReport} from '../types';
   import {revealInFinder,isTauriRuntime} from '../api';
   import SoftwareArt from '../ui/SoftwareArt.svelte';
@@ -43,7 +43,9 @@
   let backup=$state('');
   let failed=$state<Record<string,boolean>>({});
   let presence=$state.raw<Presence|null>(null);
-  let address=$state(ftpSession.host);
+  let address=$state('');
+  let linkKey=$state('');
+  const canConnect=$derived(!!secureAddress(address)&&validSecureKey(linkKey));
   let connection=$state('');
   let detecting=$state(false);
   let deviceError=$state('');
@@ -51,15 +53,16 @@
   const consoleSD=$derived(wireless||report?.target==='nintendo_3ds');
   const modern=$derived(!!(report?.has_boot_firm||report?.has_luma_config));
   const detected=$derived(modern?'unknown':report?.model??'unknown');
-  const model=$derived(!consoleSD?'ds':detected==='unknown'?declared:detected);
-  const target=$derived({cardPath:wireless?'ftpd:'+connection:report?.card_path||'',wifi:wireless?connection:null});
+  const observed=$derived(presence?.observed_model??'unknown');
+  const model=$derived(!consoleSD?'ds':targetModel(wireless,detected,declared,observed));
+  const target=$derived({cardPath:wireless?'secure:'+connection:report?.card_path||'',wifi:wireless?connection:null,linkKey:wireless?linkKey:null});
   const ready=$derived(!wireless||!!connection&&!!presence);
   const rule=$derived(selected&&file?requirement(selected,file):'');
   async function inspect(){
     if(detecting||!isTauriRuntime())return;
-    if(wireless){connection=address.trim();presence=null}
+    if(wireless){if(!canConnect)return;connection=secureAddress(address)!;presence=null}
     detecting=true;deviceError='';
-    try{presence=await invoke<Presence>('homebrew_presence',target);if(wireless)ftpSession.host=connection}
+    try{presence=await invoke<Presence>('homebrew_presence',target)}
     catch(e){deviceError='Could not verify installed apps. '+String(e);presence=null}
     finally{detecting=false}
   }
@@ -103,7 +106,7 @@
     if(!review||busy||review.same||(!review.recovery&&!review.published_hash&&!trusted))return;
     busy=true;error='';
     try{
-      backup=await invoke<string|null>('apply_homebrew',{cardPath:target.cardPath,token:review.token})||'';
+      backup=await invoke<string|null>('apply_homebrew',{cardPath:target.cardPath,token:review.token,linkKey:target.linkKey})||'';
       success=review.recovery?'Recovery files backed up on this Mac. Check the release again before installing.':file.endsWith('.cia')?'Installer copied and verified. Finish in FBI on the 3DS.':wireless?'Copied and verified on the connected 3DS.':'Copied and verified on this card.';
       onChanged();void inspect();
     }catch(e){error=String(e);review=null}
@@ -125,26 +128,38 @@
   <header><h2>Homebrew</h2><Button variant="ghost" loading={fetching} onclick={()=>load(true)}><Icon name="refresh"/>Refresh catalog</Button></header>
   {#if wireless}
     <div class="receiver">
-      <strong>3DS over Wi-Fi</strong>
+      <strong>Secure Air Sync</strong>
       {#if ready}
-        <p>Connected to {connection} · Keep FTPD open until the transfer finishes.</p>
-        <Button size="sm" onclick={()=>{connection='';address='';ftpSession.host='';presence=null;declared='unknown';installedOnly=false}}>Disconnect</Button>
+        <p>Connected to {connection} · Keep Aura open until the transfer finishes.</p>
+        <Button size="sm" onclick={()=>{connection='';address='';linkKey='';review=null;presence=null;declared='unknown';installedOnly=false}}>Disconnect</Button>
       {:else}
-        <p>Open FTPD on your 3DS and enter the address it shows. Use trusted Wi-Fi only. FTPD transfers are unencrypted.</p>
-        <div class="filters"><label><input disabled={detecting} bind:value={address} aria-label="FTPD address" placeholder="192.168.1.20:5000"/></label>
-        <Button loading={detecting} disabled={!address.trim()||detecting} onclick={inspect}>{detecting?'Checking apps…':'Connect'}</Button></div>
+        <p>Open Secure Air Sync in Aura on your 3DS. Enter the address and temporary key shown there.</p>
+        <div class="filters">
+          <label><input disabled={detecting} bind:value={address} aria-label="Console address" placeholder="192.168.1.20:5002" spellcheck="false" autocomplete="off"/></label>
+          <label class="key"><input type="password" disabled={detecting} bind:value={linkKey} maxlength="64" aria-label="Temporary pairing key" autocomplete="off" spellcheck="false" placeholder="26-character pairing key"/></label>
+          <Button loading={detecting} disabled={!canConnect||detecting} onclick={inspect}>{detecting?'Checking apps…':'Connect'}</Button>
+        </div>
+        <small>Spaces and dashes are optional. Lens forgets this key when you leave Homebrew.</small>
       {/if}
     </div>
   {/if}
-  {#if consoleSD&&detected==='unknown'}
+  {#if wireless}
+    {#if ready}
+      <p class="model">{model==='unknown'?'Console model unverified · Model-specific releases are blocked.':model==='new3ds'?'New 3DS family · Verified by Aura':'Original 3DS family · Verified by Aura'}</p>
+    {/if}
+  {:else if consoleSD&&detected==='unknown'}
     <div class="model"><span>Target model</span>
-      <select aria-label="Target console model" bind:value={declared}>
+      <select aria-label="Target console model" bind:value={declared} disabled={busy} onchange={()=>{review=null;trusted=false}}>
         <option value="unknown">Unknown · Block model-specific apps</option>
         <option value="old3ds">Original 3DS / 3DS XL / 2DS</option>
         <option value="new3ds">New 3DS / New 3DS XL / New 2DS XL</option>
       </select>
     </div>
-    {#if modern && report && report.model!=='unknown'}<small>Older setup files suggest {report.model==='new3ds'?'New 3DS':'Original 3DS'}. Confirm the current console before installing model-specific apps.</small>{/if}
+    {#if observed!=='unknown'}
+      <small>Aura last ran on {observed==='new3ds'?'a New 3DS family console':'an original 3DS family console'}. Confirm which console uses this card now.</small>
+    {:else if modern && report && report.model!=='unknown'}
+      <small>Older setup files suggest {report.model==='new3ds'?'New 3DS':'Original 3DS'}. Confirm the current console before installing model-specific apps.</small>
+    {/if}
   {:else if consoleSD}<p>Target · {detected==='new3ds'?'New 3DS':'Original 3DS'}</p>{/if}
   {#if deviceError}<p class="notice warn" role="alert">{deviceError}</p>{/if}
   {#if detecting&&!wireless}<p role="status">Checking installed titles…</p>{/if}
@@ -213,8 +228,8 @@
         <p>{file.endsWith('.cia')?'Copies an installer to the card. Open it in FBI on the 3DS to install or update the HOME Menu app.':file.endsWith('.nds')?'Copies a DS app to the Homebrew folder. Open it from a compatible DS menu.':'Open this copy from Homebrew Launcher. A separate HOME Menu installation stays unchanged.'}</p>
         <small>Only the selected file is copied. Check the project for any required data files.</small>
         {#if !compatible(rule,model)}
-          <p role="alert" class="notice warn">{platformName(rule)}. {model==='unknown'?'Choose your console model before installing.':'This build is incompatible with the current target.'}</p>
-        {:else if !ready}<p>Connect to FTPD in Air Sync to install or check for updates.</p>
+          <p role="alert" class="notice warn">{platformName(rule)}. {model==='unknown'?(wireless?'Connect to a console that reports its model in Secure Air Sync.':'Choose your console model before installing.'):'This build is incompatible with the current target.'}</p>
+        {:else if !ready}<p>Connect to Secure Air Sync in Aura to install or check for updates.</p>
         {:else if review}
           <div class="result">
             {#if review.recovery}
@@ -224,7 +239,9 @@
             {:else}
             <strong>{review.version} · {formatBytes(review.size)}</strong>
             {#if !review.published_hash}<p class="notice warn" role="alert">No published checksum. Lens can verify the copy but cannot compare this download with a published hash. Check the project and release before continuing.</p>{/if}
-            {#if wireless && !success}<small>FTPD cannot confirm free space. Make sure the card can hold another {formatBytes(review.size)} before copying.</small>{/if}
+            {#if wireless && !success && !review.same && review.available_bytes != null}
+              <small>{formatBytes(review.available_bytes)} free on the console SD. Lens checks again before copying and keeps 128 MiB free.</small>
+            {/if}
             <p>{review.path}</p>
             {#if !success}<p>{review.same?'This file already matches the release.':review.replacing?'The files differ. Lens will back up the existing file on this Mac before replacing it. The current version may be newer.':'This adds a new file to the card.'}</p>{/if}
             <details><summary>{review.published_hash?'GitHub checksum matched':'No published checksum · Local SHA-256'}</summary>{review.sha}</details>
@@ -258,6 +275,7 @@
   .model{display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:13px;color:var(--note)}
   .receiver{display:grid;gap:10px;font-size:14px;padding:16px;border-radius:14px;background:var(--rail)}
   .receiver p{line-height:1.45}
+  .receiver .filters .key {flex:1.4;min-width:200px}
   .catalog,.detail {display:grid;gap:16px;min-width:0}
   header,.filters,label,.hero {display:flex;align-items:center;gap:10px;flex-wrap:wrap}
   header,.format {justify-content:space-between}

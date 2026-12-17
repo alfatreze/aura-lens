@@ -715,6 +715,7 @@
               <Icon name="hard-drive" size={32} />
               <span><strong>{device('unknown', drive.media_kind).role}</strong>
                 <small>{drive.name}{drive.total_bytes ? ' · ' + formatBytes(drive.total_bytes) : ''}</small>
+                {#if drive.media_kind==='usb_storage' || drive.media_kind==='usb_bootloader'}<small>Device type unverified · View only</small>{/if}
               </span>
             </div>
           {/each}
@@ -817,7 +818,7 @@
       </div>
     {:else if showShelf}
       {#key selectedPath}
-        <CardShelf {allowSetup} onConfirm={beginSetup} onDismiss={dismissVolume} inspected={!!report}
+        <CardShelf {allowSetup} usbReader={selectedVolume?.media_kind==='usb_reader'} onConfirm={beginSetup} onDismiss={dismissVolume} inspected={!!report}
           onIdentify={() => selectedPath && selectCard(selectedPath, null, true, true)} />
       {/key}
     {:else if !report}

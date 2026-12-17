@@ -1,0 +1,39 @@
+{
+  "schema": "aura.support.v1",
+  "screen": "profiles",
+  "category": "Profiles & saves",
+  "frequency": "Once",
+  "version": "0.1.0",
+  "channel": "dev",
+  "revision": "abcdef123456-dirty",
+  "aura_source_revision": "abcdef123456@abcdef123456",
+  "os": "macos",
+  "arch": "aarch64",
+  "session": [
+    {
+      "elapsed_ms": 60000,
+      "operation": "transfer_game",
+      "result": "unknown_commit",
+      "target_kind": "air"
+    }
+  ],
+  "card": {
+    "target": "nintendo_3ds",
+    "files": ["bridge_loader7"],
+    "aura": {
+      "status": "read",
+      "boot": "AURA.boot_n3ds",
+      "recent": ["AURA.boot_n3ds", "DS1.bridge_armed"],
+      "warnings": 0,
+      "errors": 0
+    },
+    "bridge": {
+      "status": "read",
+      "boot": "DS1.boot",
+      "recent": ["DS1.boot", "DS1.stage_failed"],
+      "warnings": 0,
+      "errors": 1
+    }
+  },
+  "storage_tests": []
+}

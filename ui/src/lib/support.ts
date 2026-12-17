@@ -38,5 +38,8 @@ export function probeAdvice(p:NonNullable<ReturnType<typeof decodeProbe>>){
 
 // A hint only. People can edit the exact text that goes into their local preview.
 export function mayContainPrivateDetails(text:string):boolean {
+  // Detect both an Aura session key (possibly grouped) and a private
+  // invitation. Online reports omit notes, local exports preserve them.
+  if (/\b[a-f\d]{64}\b|\b[A-Z0-9]{5}(?:[ -]?[A-Z0-9]{5}){3}[ -]?[A-Z0-9]{6}\b/i.test(text)) return true;
   return /(?:\/(?:Users|home|Volumes|private|var)\/|\b[a-z]:[\\/]|\b(?:\d{1,3}\.){3}\d{1,3}\b|\b\d{3}[ -]?\d{3}\b|\b(?:pin|password|pairing code|passcode|token)\s*[:=]?\s*\S{3,}|\b[^\s@]+@[^\s@]+\.[^\s@]+\b)/i.test(text);
 }

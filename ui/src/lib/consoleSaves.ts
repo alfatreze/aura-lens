@@ -3,7 +3,7 @@ import { isTauriRuntime, pickFolder } from './api';
 import type { LibraryItem } from './library';
 import catalog from './catalog/3ds.json';
 
-export type SaveSource = { cardPath: string; address?: never } | { address: string; cardPath?: never };
+export type SaveSource = { cardPath: string; address?: never; pairingKey?: never } | { address: string; pairingKey: string; cardPath?: never };
 export type Save = { path: string; kind: 'encrypted'|'checkpoint'|'ds'|'profile'|'slot'; name: string; code: string; title_id: string; bytes: number };
 export type Receipt = { folder: string; files: number; bytes: number };
 export async function scanSaves(source: SaveSource): Promise<Save[]> {

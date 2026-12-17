@@ -3,8 +3,9 @@
   import { isDsFlashcartTarget, type DeviceTarget } from '../types';
   import Icon from '../ui/Icon.svelte';
 
-  let { allowSetup=false, modelsOnly=false,onConfirm, onDismiss, onIdentify, inspected }: {
+  let { allowSetup=false, usbReader=false, modelsOnly=false,onConfirm, onDismiss, onIdentify, inspected }: {
     allowSetup?:boolean;
+    usbReader?:boolean;
     modelsOnly?:boolean;
     onConfirm: (target: DeviceTarget) => void;
     onDismiss: () => void;
@@ -66,6 +67,8 @@
         <strong>Set up a new card</strong>For a DS flashcart or linker
         <span>Choose a model <Icon name="chevron-right" /></span>
       </button>
+      {:else if usbReader}
+        <p>Lens sees a USB reader but can’t confirm the card type. Use Advanced to check for an existing setup. To prepare a blank card, use a reader that reports SD media.</p>
       {:else}
         <p>To start a new setup, insert an empty SD card in a recognized SD reader. Existing files are left untouched.</p>
       {/if}

@@ -11,9 +11,8 @@ use aura_lens_core::{
     SwitcherStatus, UserProfile, browse_card as core_browse_card,
     build_migration_plan as core_build_plan, builtin_3ds_pack, builtin_packs,
     inspect_card_for_target as core_inspect_card_for_target,
-    inspect_pico_loaders as core_inspect_pico_loaders, inspect_profiles as core_inspect_profiles,
-    list_save_backups as core_list_save_backups, preview_save_restore as core_preview_save_restore,
-    validate_editable_config_path,
+    inspect_pico_loaders as core_inspect_pico_loaders, list_save_backups as core_list_save_backups,
+    preview_save_restore as core_preview_save_restore, validate_editable_config_path,
 };
 use aura_lens_ops::artwork::{
     ArtCompileReport, ArtCompileRequest, SyncBoxArtReport, compile_dual_target_art,
@@ -42,7 +41,6 @@ use aura_lens_ops::memories::{
 use aura_lens_ops::playcard::{PlayCardExportReport, export_library_play_card_png};
 use aura_lens_ops::profiles::{
     SaveTransferReport, create_profile as ops_create_profile, delete_profile as ops_delete_profile,
-    resolve_quarantined_save as ops_resolve_quarantined_save,
     transfer_ds_save_between_profiles as ops_transfer_ds_save_between_profiles,
     update_profile as ops_update_profile,
 };
@@ -102,7 +100,7 @@ fn canonical_volume_key(card_path: &str) -> String {
 }
 
 fn air_key(address: &str) -> String {
-    // One writer per console across FTPD and Push, even when ports differ.
+    // One writer per console across Secure Air Sync and Push, even when ports differ.
     format!(
         "air:{}",
         address
@@ -458,6 +456,7 @@ async fn shortcut_scan(
     card_path: String,
     target: DeviceTarget,
     wifi: Option<String>,
+    link_key: Option<String>,
 ) -> Result<homebrew::ShortcutScan, String> {
     let key = wifi
         .as_deref()
@@ -467,12 +466,12 @@ async fn shortcut_scan(
         &jobs,
         &key,
         if wifi.is_some() {
-            "ftpd_shortcut_scan"
+            "secure_shortcut_scan"
         } else {
             "read_shortcut_scan"
         },
         Some(30),
-        move || homebrew::shortcut_scan(Path::new(&card_path), target, wifi),
+        move || homebrew::shortcut_scan(Path::new(&card_path), target, wifi, link_key.as_deref()),
     )
     .await
 }
@@ -481,6 +480,7 @@ async fn shortcut_scan(
 async fn homebrew_presence(
     jobs: tauri::State<'_, ActiveVolumeJobs>,
     card_path: String,
+    link_key: Option<String>,
     wifi: Option<String>,
 ) -> Result<homebrew::Presence, String> {
     let key = wifi
@@ -491,12 +491,12 @@ async fn homebrew_presence(
         &jobs,
         &key,
         if wifi.is_some() {
-            "ftpd_homebrew_presence"
+            "secure_homebrew_presence"
         } else {
             "read_homebrew_presence"
         },
         Some(30),
-        move || homebrew::presence(Path::new(&card_path), wifi),
+        move || homebrew::presence(Path::new(&card_path), wifi, link_key.as_deref()),
     )
     .await
 }
@@ -507,6 +507,7 @@ async fn review_homebrew(
     jobs: tauri::State<'_, ActiveVolumeJobs>,
     pending: tauri::State<'_, PendingApp>,
     card_path: String,
+    link_key: Option<String>,
     slug: String,
     file: String,
     model: ConsoleModel,
@@ -517,7 +518,17 @@ async fn review_homebrew(
     let root = PathBuf::from(&card_path);
     let key = wifi.as_deref().map(air_key).unwrap_or(card_path);
     let review = run_tracked_async_job(&jobs, &key, "review_homebrew", None, async move {
-        homebrew::prepare(&cache, &root, &slug, &file, model, wifi, expected_id).await
+        homebrew::prepare(
+            &cache,
+            &root,
+            &slug,
+            &file,
+            model,
+            wifi,
+            expected_id,
+            link_key.as_deref(),
+        )
+        .await
     })
     .await?;
     let result = serde_json::to_value(&review).map_err(|e| e.to_string())?;
@@ -531,6 +542,7 @@ async fn apply_homebrew(
     jobs: tauri::State<'_, ActiveVolumeJobs>,
     pending: tauri::State<'_, PendingApp>,
     card_path: String,
+    link_key: Option<String>,
     token: String,
 ) -> Result<Option<String>, String> {
     let journal = app_journal_dir(&app)?;
@@ -543,7 +555,7 @@ async fn apply_homebrew(
         .ok_or("Check the release again.")?;
     let key = review.wireless_address().map(air_key).unwrap_or(card_path);
     run_tracked_blocking_job(&jobs, &key, "apply_homebrew", None, move || {
-        review.apply(&root, &token, &journal)
+        review.apply(&root, &token, &journal, link_key.as_deref())
     })
     .await
 }
@@ -1135,22 +1147,31 @@ async fn scan_console_saves(
     jobs: tauri::State<'_, ActiveVolumeJobs>,
     card_path: Option<PathBuf>,
     address: Option<String>,
+    pairing_key: Option<String>,
 ) -> Result<Vec<console_saves::Save>, String> {
+    if address.is_some() != pairing_key.is_some() || address.is_some() == card_path.is_some() {
+        return Err("Select one card or enter the Secure Air Sync address and pairing key.".into());
+    }
     let key = address
         .as_deref()
         .map(air_key)
         .or_else(|| card_path.as_ref().map(|p| p.display().to_string()))
-        .ok_or("Select a card or connect to FTPD.")?;
+        .ok_or("Select a card or connect to Secure Air Sync.")?;
     run_tracked_blocking_job(
         &jobs,
         &key,
         if address.is_some() {
-            "ftpd_scan_console_saves"
+            "secure_scan_console_saves"
         } else {
             "read_scan_console_saves"
         },
         None,
-        move || console_saves::scan(card_path.as_deref(), address.as_deref()),
+        move || {
+            console_saves::scan(
+                card_path.as_deref(),
+                address.as_deref().zip(pairing_key.as_deref()),
+            )
+        },
     )
     .await
 }
@@ -1160,24 +1181,35 @@ async fn copy_console_saves(
     jobs: tauri::State<'_, ActiveVolumeJobs>,
     card_path: Option<PathBuf>,
     address: Option<String>,
+    pairing_key: Option<String>,
     paths: Vec<String>,
     dest: PathBuf,
 ) -> Result<console_saves::Receipt, String> {
+    if address.is_some() != pairing_key.is_some() || address.is_some() == card_path.is_some() {
+        return Err("Select one card or enter the Secure Air Sync address and pairing key.".into());
+    }
     let key = address
         .as_deref()
         .map(air_key)
         .or_else(|| card_path.as_ref().map(|p| p.display().to_string()))
-        .ok_or("Select a card or connect to FTPD.")?;
+        .ok_or("Select a card or connect to Secure Air Sync.")?;
     run_tracked_blocking_job(
         &jobs,
         &key,
         if address.is_some() {
-            "ftpd_copy_console_saves"
+            "secure_copy_console_saves"
         } else {
             "read_copy_console_saves"
         },
         None,
-        move || console_saves::copy(card_path.as_deref(), address.as_deref(), &paths, &dest),
+        move || {
+            console_saves::copy(
+                card_path.as_deref(),
+                address.as_deref().zip(pairing_key.as_deref()),
+                &paths,
+                &dest,
+            )
+        },
     )
     .await
 }
@@ -1325,7 +1357,7 @@ async fn inspect_profiles(
 ) -> Result<ProfilesInventory, String> {
     let key = card_path.clone();
     run_tracked_blocking_job(&jobs, &key, "read_inspect_profiles", Some(30), move || {
-        core_inspect_profiles(Path::new(&card_path)).map_err(|e| e.message)
+        aura_lens_ops::profiles::inspect_profiles_inventory(Path::new(&card_path))
     })
     .await
 }
@@ -1432,22 +1464,27 @@ async fn transfer_profile_ds_save(
 
 #[tauri::command]
 async fn resolve_quarantined_save(
+    app: AppHandle,
     jobs: tauri::State<'_, ActiveVolumeJobs>,
     card_path: String,
     quarantine_dir_name: String,
     assigned_uid: String,
-) -> Result<ProfilesInventory, String> {
-    let card_for_work = card_path.clone();
+    confirmation: Option<aura_lens_ops::snapshots::recovered::Confirmation>,
+) -> Result<aura_lens_ops::snapshots::recovered::Review, String> {
+    let root = PathBuf::from(&card_path);
+    let backups = app_journal_dir(&app)?;
     run_tracked_blocking_job(
         &jobs,
         &card_path,
         "resolve_quarantined_save",
-        Some(20),
+        None,
         move || {
-            ops_resolve_quarantined_save(
-                Path::new(&card_for_work),
+            aura_lens_ops::snapshots::recovered::assign(
+                &root,
+                &backups,
                 &quarantine_dir_name,
                 &assigned_uid,
+                confirmation,
             )
         },
     )
@@ -1518,6 +1555,10 @@ pub fn run() {
             ds::ds_setup,
             support::support_snapshot,
             support::save_support_file,
+            support::support_destination,
+            support::support_preview,
+            support::submit_support_report,
+            support::delete_support_report,
             push_file_to_3ds,
             preview_transfer,
             validate_effect_pack,
@@ -1574,7 +1615,21 @@ mod job_tests {
     fn pushes_and_ftp_cannot_write_the_same_console_concurrently() {
         let jobs = ActiveVolumeJobs::default();
         let _push = acquire_volume_job(&jobs, &air_key("192.168.1.8:2048"), "air_sync").unwrap();
-        assert!(acquire_volume_job(&jobs, &air_key("192.168.1.8:5000"), "ftpd_copy").is_err());
-        assert!(acquire_volume_job(&jobs, &air_key("192.168.1.9:5000"), "ftpd_copy").is_ok());
+        assert!(
+            acquire_volume_job(
+                &jobs,
+                &air_key("192.168.1.8:5000"),
+                "secure_copy_console_saves"
+            )
+            .is_err()
+        );
+        assert!(
+            acquire_volume_job(
+                &jobs,
+                &air_key("192.168.1.9:5000"),
+                "secure_copy_console_saves"
+            )
+            .is_ok()
+        );
     }
 }

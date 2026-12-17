@@ -1,5 +1,6 @@
 //! Offline transfers are restricted to verified Aura v2 snapshots and empty slots.
 //! The live save, ownership records, and any pending console recovery belong to Aura.
+pub mod recovered;
 use crate::executor::{VolumeWriteGuard, resolve_confined_card_path};
 use aura_lens_core::{
     ACTIVE_SAVE_OWNER_REL, PENDING_QUARANTINE_RECONCILE_REL, PROFILE_DELETE_JOURNAL_REL,
@@ -65,6 +66,7 @@ pub fn transfer(
         Ok(())
     };
     for journal in [
+        recovered::JOURNAL,
         PROFILE_SWAP_JOURNAL_REL,
         PROFILE_DELETE_JOURNAL_REL,
         "_aura/profiles/.restore_journal.json",

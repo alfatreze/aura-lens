@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick } from 'svelte';
+  import {pendingReceipt, acknowledgeReceipt, awaitReceipt} from '../receipt';
   import { discover3dsReceivers, pickFolder, pickPushFile, previewTransfer, pushEffectPackTo3ds, pushFileTo3ds } from '../api';
   import { labels, codeDigits, receiverAddress, transferIssue } from '../transfer';
   import { formatBytes, type Discovered3ds, type ProgressEvent, type PushReport, type TransferPreview } from '../types';
@@ -65,7 +66,7 @@
   }
 
   async function choose(pack: boolean) {
-    if (checking || step !== 'choose') return;
+    if ($pendingReceipt || copying || checking || step !== 'choose') return;
     checking = true;
     fileError = '';
     try {
@@ -114,21 +115,21 @@
   }
 
   function review() {
-    if (step === 'console' && endpoint && digits && !finding && file) void go('review');
+    if (!$pendingReceipt && step === 'console' && endpoint && digits && !finding && file) void go('review');
   }
 
   async function send() {
-    if (step !== 'review' || !file || !endpoint || !digits) return;
+    if ($pendingReceipt || step !== 'review' || !file || !endpoint || !digits) return;
     const dest = endpoint;
     const pairing = digits;
     code = failure = '';
     progress = null;
     void go('sending');
     try {
-      const reports = file.effect
-        ? await pushEffectPackTo3ds(dest, pairing, file.path)
-        : [await pushFileTo3ds(dest, pairing, file.path)];
-      if (!reports.length) throw new Error('UnknownCommit');
+      const selection = file;
+      const reports = selection.effect
+        ? await awaitReceipt('pack', () => pushEffectPackTo3ds(dest, pairing, selection.path))
+        : [await awaitReceipt('file', () => pushFileTo3ds(dest, pairing, selection.path))];
       sent = reports;
       history = [...reports, ...history].slice(0, 8);
       try { localStorage.setItem(storageKey, dest); } catch { /* Optional preference. */ }
@@ -143,7 +144,7 @@
 {#snippet instructions()}
   <div class="instructions">
     <strong>On your 3DS</strong>
-    <p>In Aura, go to <b>Installer → Mac Push → Open Receive Sheet</b>. Keep that screen open.</p>
+    <p>In Aura, go to <b>Installer → Receive → Receive games and artwork</b>. Keep that screen open.</p>
   </div>
 {/snippet}
 
@@ -178,6 +179,12 @@
       </div>
       <p>Sync players, manage homebrew or send files to your 3DS.</p>
     </header>
+    {#if $pendingReceipt}
+      <div class="notice warn" role="alert">
+        <p>Check your 3DS before sending again. A previous {$pendingReceipt === 'pack' ? 'effect pack' : $pendingReceipt === 'game' ? 'game' : 'file'} may already be on the console. Wait for any transfer to finish first.</p>
+        <button class="link" onclick={()=>{if(!acknowledgeReceipt())fileError='Could not clear the recovery marker. Check Mac storage.'}}>I checked the destination</button>
+      </div>
+    {/if}
     <section aria-label="What would you like to send?" class="shelf" aria-busy={checking}>
       <button disabled={checking||copying} onclick={onGames}>
         <img src="/devices/send-file.svg" alt="" />
@@ -187,10 +194,10 @@
       </button>
       <button class="store" disabled={checking||copying} onclick={()=>store=true}>
         <span class="software"><SoftwareArt kind="apps"/></span>
-        <strong>Homebrew</strong><span>Install or update community apps</span><small>3DS over FTPD</small>
+        <strong>Homebrew</strong><span>Install or update community apps</span><small>Secure Air Sync · 3DS</small>
         <b>Browse apps <Icon name="arrow-right"/></b>
       </button>
-      <button disabled={checking} onclick={() => choose(true)}>
+      <button disabled={checking||copying||!!$pendingReceipt} onclick={() => choose(true)}>
         <img src="/devices/send-effects.svg" alt="" />
         <strong>Backdrop effect</strong>
         <span>An Aura effect with all its sprites</span>
@@ -198,7 +205,7 @@
         <b>Choose a folder <Icon name="arrow-right" /></b>
       </button>
     </section>
-    <div class="quick"><button disabled={checking||copying} onclick={()=>choose(false)}><Icon name="folder"/> Send a single file · theme, cover or sprite</button></div>
+    <div class="quick"><button disabled={checking||copying||!!$pendingReceipt} onclick={()=>choose(false)}><Icon name="folder"/> Send a single file · theme, cover or sprite</button></div>
     {#if checking}<p class="inline" role="status"><Spinner /> Checking selection…</p>{/if}
     {#if fileError}
       <div class="notice danger" role="alert">Couldn’t prepare this selection. {fileError}</div>
@@ -316,7 +323,7 @@
             </div>
             <div class="actions">
               <button class="link" onclick={() => go('console')}><Icon name="arrow-left" />Back</button>
-              <button class="primary" onclick={send}>Send to 3DS <Icon name="arrow-right" /></button>
+              <button class="primary" disabled={!!$pendingReceipt} onclick={send}>Send to 3DS <Icon name="arrow-right" /></button>
             </div>
           </section>
         {:else}
@@ -340,7 +347,11 @@
               <details><summary>Technical details</summary>{failure}</details>
               <div class="actions">
                 <button class="link" onclick={leave}>Choose another file</button>
-                <button class="primary" onclick={() => go('console')}>Review connection</button>
+                {#if $pendingReceipt}
+                  <button class="primary" onclick={() => {if(acknowledgeReceipt())void go('console');else failure='Could not clear the recovery marker. Check Mac storage.'}}>I checked the destination</button>
+                {:else}
+                  <button class="primary" onclick={() => go('console')}>Review connection</button>
+                {/if}
               </div>
             {:else}
               <div class="symbol"><Icon name="check-circle" size={44} /></div>

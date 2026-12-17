@@ -1,0 +1,286 @@
+{
+  "schema": [
+    "aura.support.v1"
+  ],
+  "screen": [
+    "overview",
+    "browse",
+    "profiles",
+    "switcher",
+    "software",
+    "shortcuts",
+    "files",
+    "push3ds"
+  ],
+  "category": [
+    "DS games",
+    "Card detection",
+    "Air Sync",
+    "Transfers",
+    "Profiles & saves",
+    "Software",
+    "Library",
+    "Startup",
+    "Other"
+  ],
+  "frequency": [
+    "Unknown",
+    "Once",
+    "Sometimes",
+    "Every time"
+  ],
+  "version": "version",
+  "channel": [
+    "dev",
+    "release"
+  ],
+  "revision": "revision",
+  "aura_source_revision": "arm",
+  "os": [
+    "macos",
+    "linux",
+    "windows"
+  ],
+  "arch": [
+    "aarch64",
+    "x86_64"
+  ],
+  "session": {
+    "nullable": {
+      "max_items": 24,
+      "item": {
+        "operation": [
+          "add_community_shell",
+          "add_local_shell",
+          "air_sync",
+          "air_sync_discovery",
+          "air_sync_effect",
+          "apply_homebrew",
+          "backup_card",
+          "compile_game_art",
+          "create_profile",
+          "delete_profile",
+          "ds_setup",
+          "eject_volume",
+          "execute_plan",
+          "ftpd_copy",
+          "ftpd_copy_console_saves",
+          "ftpd_homebrew_presence",
+          "ftpd_scan_console_saves",
+          "ftpd_shortcut_scan",
+          "install_switcher_bootloader",
+          "read_browse_card",
+          "read_config_file",
+          "read_copy_console_saves",
+          "read_ds_status",
+          "read_export_library_play_card",
+          "read_export_save_snapshot",
+          "read_homebrew_presence",
+          "read_inspect_card",
+          "read_inspect_card_health",
+          "read_inspect_pico_loaders",
+          "read_inspect_profiles",
+          "read_inspect_switcher",
+          "read_list_rosalina_screenshots",
+          "read_list_save_backups",
+          "read_preview_save_restore",
+          "read_pull_screenshots_to_mac",
+          "read_review_games",
+          "read_scan_console_saves",
+          "read_shortcut_scan",
+          "read_sweep",
+          "remove_shell",
+          "resolve_quarantined_save",
+          "resume_backup_card",
+          "review_games",
+          "review_homebrew",
+          "save_config_file",
+          "save_switcher_config",
+          "secure_copy_console_saves",
+          "secure_homebrew_presence",
+          "secure_scan_console_saves",
+          "secure_shortcut_scan",
+          "stage_aura_3ds_to_sd",
+          "sweep_apple_double",
+          "switch_pico_loader",
+          "sync_players",
+          "sync_sd_box_art",
+          "transfer_game",
+          "transfer_profile_ds_save",
+          "transfer_profile_snapshot",
+          "update_profile"
+        ],
+        "target_kind": [
+          "air",
+          "3ds",
+          "uf2",
+          "flashcart",
+          "unknown"
+        ],
+        "result": [
+          "ok",
+          "unknown_commit",
+          "timeout",
+          "volume_busy",
+          "storage_full",
+          "permission",
+          "read_only",
+          "checksum",
+          "changed_since_review",
+          "pairing",
+          "declined",
+          "connection",
+          "upstream",
+          "worker_failure",
+          "missing_input",
+          "cancelled",
+          "failed"
+        ],
+        "elapsed_ms": "millis"
+      }
+    }
+  },
+  "card": {
+    "nullable": {
+      "target": [
+        "nintendo_3ds",
+        "m3ds_real",
+        "m3i_zero_g003",
+        "dspico_sd",
+        "ace3ds_r4ils",
+        "dstti_demon",
+        "dstti_clone",
+        "r4ids_cn",
+        "acekard2i",
+        "bl2ck_clone",
+        "r4_original",
+        "supercard_dsone",
+        "supercard_dstwo",
+        "ezflash_parallel",
+        "cyclods_edge",
+        "stargate3ds"
+      ],
+      "files": {
+        "max_items": 14,
+        "item": [
+          "boot_firm",
+          "aura_3dsx",
+          "aura_installer",
+          "bridge_staged",
+          "ds_request_pending",
+          "bootstrap_transaction",
+          "bootstrap",
+          "save_size_table",
+          "bridge_loader7",
+          "bridge_loader9",
+          "cart_loader7",
+          "cart_loader9",
+          "picoboot"
+        ]
+      },
+      "aura": {
+        "status": [
+          "absent",
+          "unavailable",
+          "read"
+        ],
+        "boot": [
+          null,
+          "AURA.boot_n3ds",
+          "AURA.boot_o3ds",
+          "AURA.boot_unknown"
+        ],
+        "recent": {
+          "max_items": 16,
+          "item": [
+            "AURA.boot_n3ds",
+            "AURA.boot_o3ds",
+            "AURA.boot_unknown",
+            "DS1.path_invalid",
+            "DS1.save_probe_failed",
+            "DS1.binding_failed",
+            "DS1.legacy_probe_failed",
+            "DS1.migration_failed",
+            "DS1.ini_failed",
+            "DS1.slot_selected",
+            "DS1.slot_changed",
+            "DS1.sd_selected",
+            "DS1.bridge_missing",
+            "DS1.runtime_missing",
+            "DS1.rom_invalid",
+            "DS1.recovery_blocked",
+            "DS1.save_collision",
+            "DS1.legacy_conflict",
+            "DS1.save_blocked",
+            "DS1.state_failed",
+            "DS1.request_failed",
+            "DS1.bridge_armed"
+          ]
+        },
+        "warnings": "count",
+        "errors": "count"
+      },
+      "bridge": {
+        "status": [
+          "absent",
+          "unavailable",
+          "read"
+        ],
+        "boot": [
+          null,
+          "DS1.boot",
+          "DS1.bootstrap_invalid"
+        ],
+        "recent": {
+          "max_items": 16,
+          "item": [
+            "DS1.boot",
+            "DS1.request_expired",
+            "DS1.request_invalid",
+            "DS1.request",
+            "DS1.claim_failed",
+            "DS1.bootstrap_invalid",
+            "DS1.restore_failed",
+            "DS1.stage_failed",
+            "DS1.handoff_started",
+            "DS1.handoff_failed"
+          ]
+        },
+        "warnings": "count",
+        "errors": "count"
+      }
+    }
+  },
+  "storage_tests": {
+    "max_items": 2,
+    "item": {
+      "code": "probe",
+      "source": [
+        "bridge",
+        "standalone"
+      ],
+      "mode": [
+        "TWL",
+        "NTR"
+      ],
+      "driver": [
+        "DSpico",
+        "Other",
+        "Unknown"
+      ],
+      "console": [
+        "firmware",
+        "root",
+        "unavailable"
+      ],
+      "cart": [
+        "loader",
+        "boot",
+        "root",
+        "unavailable"
+      ],
+      "distinct": "boolean",
+      "stable": "boolean"
+    }
+  }
+}

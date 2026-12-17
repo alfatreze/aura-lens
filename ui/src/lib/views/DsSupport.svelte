@@ -50,7 +50,7 @@
   {#if status}
     <div class="setup">
       <strong>Play from the console SD</strong>
-      <p>Choose a game in Aura. The DS bridge starts it with nds-bootstrap, without opening TWiLight Menu++.</p>
+      <p>Choose a game in Aura. The bridge includes its own loader and starts nds-bootstrap directly. You don’t need a flashcart or TWiLight Menu++ to play from this SD.</p>
       {#if !status.cfw}
         <p>Check System setup first. Lens couldn’t find boot.firm on this SD.</p>
       {:else}
@@ -68,7 +68,7 @@
           <p role="alert">Lens couldn’t verify the included DS software. Reinstall Lens to prepare this SD. You can still change your launch preference.</p>
         {:else if !staged}
           <strong>Prepare the SD for direct play</strong>
-          <p>Updates Aura.3dsx, stages Aura.cia and the bridge. {status.boot?'Keeps your existing nds-bootstrap.':'Downloads nds-bootstrap.'} {status.runtime?'Keeps the DS loader files.':'Downloads Pico Loader and the TWiLight Menu++ save-size table (GPL-3.0).'} Games and saves stay untouched. If you already use a compatible Aura, save a Slot-1 preference without updating any software.</p>
+          <p>Updates Aura.3dsx, stages Aura.cia and the bridge. {status.boot?'Keeps your existing nds-bootstrap.':'Downloads nds-bootstrap.'} {status.runtime?'Keeps your save-size table.':'Downloads the TWiLight Menu++ save-size table (GPL-3.0).'} Games and saves stay untouched. If you already use a compatible Aura, save a Slot-1 preference without updating any software.</p>
         {:else}
           <strong>One-time setup on the 3DS</strong>
           <ol>
@@ -76,7 +76,7 @@
             <li>In FBI, install the bridge from <code>/gm9/out</code>. Check the title ID is <code>000480044841554C</code>.</li>
             <li>Install <code>/cias/Aura.cia</code> for the HOME Menu, or use the updated Aura in Homebrew Launcher. Open Aura and select a DS game.</li>
           </ol>
-          <p>If you used an older bridge, rebuild and reinstall it. Lens can only check the SD files.</p>
+          <p>Upgrading from an older bridge? Rebuild and reinstall the CIA using the steps above. Lens can check the SD files only.</p>
         {/if}
         {#if message}<p role="status">{message}</p>{/if}
         <footer>

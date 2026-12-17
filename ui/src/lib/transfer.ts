@@ -1,3 +1,4 @@
+import {uncertainReceipt} from './receipt';
 import type { PushKind } from './types';
 
 export const labels: Record<PushKind, string> = {
@@ -24,7 +25,7 @@ export function codeDigits(raw: string) {
 }
 
 export function transferIssue(detail: string, pack: boolean) {
-  if (/UnknownCommit|ACK authentication|Timed out pushing|panicked/i.test(detail)) {
+  if (uncertainReceipt(detail)) {
     return { title: 'Check your 3DS before sending again',
       hint: 'Lens couldn’t confirm the result. The transfer may still be running or the files may already be on the console.' };
   }
@@ -39,4 +40,13 @@ export function transferIssue(detail: string, pack: boolean) {
   }
   return { title: pack ? 'Pack transfer interrupted' : 'Transfer interrupted',
     hint: 'Check that both devices are on the same Wi-Fi network and the receive screen is still open.' };
+}
+
+export function secureAddress(raw:string):string|null {
+  const value=raw.trim();
+  return receiverAddress(value.includes(':')?value:value+':5002');
+}
+export function validSecureKey(raw:string):boolean {
+  const key=raw.replace(/[ -]/g,'').toUpperCase().replace(/O/g,'0').replace(/[IL]/g,'1');
+  return /^[0123456789ABCDEFGHJKMNPQRSTVWXYZ]{25}[048CGMRW]$/.test(key);
 }
