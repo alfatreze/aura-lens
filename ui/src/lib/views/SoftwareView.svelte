@@ -1,4 +1,5 @@
 <script lang="ts">
+  import DsSupport from './DsSupport.svelte';
   import SoftwareArt from '../ui/SoftwareArt.svelte';
   import CommunityView from './CommunityView.svelte';
   import {essentials} from '../community';
@@ -155,6 +156,7 @@
         <b>{consoleSD?'Review setup':'View menus'} <Icon name="arrow-right"/></b>
       </button>
     </div>
+    {#if consoleSD}{#key report.card_path}<DsSupport path={report.card_path} bind:busy disabled={auraBusy} {onChanged}/>{/key}{/if}
     {#if auraResultMessage}<div class="notice success" role="status">{auraResultMessage}</div>{/if}
     {#if auraResultError}<div class="notice danger" role="alert">{auraResultError}</div>{/if}
   {:else}

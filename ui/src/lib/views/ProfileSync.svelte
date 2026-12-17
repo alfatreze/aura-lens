@@ -121,10 +121,10 @@
         <label>Name, portrait and colour<select disabled={busy} bind:value={sel.identity}><option value="keep">Keep each player’s details</option><option value="aura">Use Aura’s details on both</option><option value="lite">Use Aura Lite’s details on both</option></select></label>
       {:else}<p>New players inherit the other player’s name and portrait. They start without a PIN or owner privileges.</p>{/if}
       <label class="check"><input type="checkbox" disabled={busy} bind:checked={sel.games}/> Compare DS saves for matching games</label>
-      <p>Optional. No saves are selected automatically. 3DS titles stay on the console.</p>
+      <p>Only the main DS save is compared. Extra slots stay local. Select the matching player on each device before playing.</p>
     {:else if pair&&step==='saves'}
       <h2>Choose DS saves</h2>
-      <p>Choose the copy to keep for each game. Different saves cannot be merged. Lens backs up the destination on this Mac first.</p>
+      <p>Choose which main save to copy for each game. Different saves cannot be merged. Lens backs up the destination on this Mac first.</p>
       {#each pair.games as g}
         <div class="save"><strong>{g.name}</strong><small>{g.code} · {g.same?'Already identical':g.aura_size&&g.lite_size?'Different progress':'One copy'}</small>
           {#if !g.same}

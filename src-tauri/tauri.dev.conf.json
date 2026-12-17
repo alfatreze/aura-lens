@@ -13,6 +13,11 @@
     ]
   },
   "bundle": {
+    "resources": {
+      "../../aura/Aura.3dsx": "ds/Aura.3dsx",
+      "../../aura/Aura.cia": "ds/Aura.cia",
+      "../../aura/twl-bridge/AURA_TWL_BRIDGE.nds": "ds/AURA_TWL_BRIDGE.nds"
+    },
     "targets": [
       "app"
     ],

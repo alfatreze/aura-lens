@@ -943,8 +943,31 @@ pub fn stage_aura_3ds_bundle_from_paths(
         );
     }
 
-    let _guard = VolumeWriteGuard::acquire(card_path)?;
+    let mut specs: Vec<(&'static str, &Path)> = Vec::new();
+    if let Some(dsx) = dsx_opt {
+        specs.push(("3ds/Aura/Aura.3dsx", dsx));
+    }
+    if let Some(cia) = cia_opt {
+        specs.push(("cias/Aura.cia", cia));
+    }
+    if let Some(bridge) = twl_bridge_opt {
+        specs.push(("_aura/AURA_TWL_BRIDGE.nds", bridge));
+    }
 
+    let files = specs.into_iter().map(|(rel, src)| {
+        fs::read(src).map(|bytes| (rel, bytes))
+            .map_err(|e| format!("Failed reading {}: {e}", src.display()))
+    }).collect::<Result<Vec<_>, _>>()?;
+    let _guard = VolumeWriteGuard::acquire(card_path)?;
+    stage_locked(card_path, files)
+}
+
+/// The caller holds the volume guard through validation, promotion and rollback.
+pub(crate) fn stage_locked(card_path: &Path, specs: Vec<(&'static str, Vec<u8>)>) -> Result<AuraStageReport, String> {
+    for (rel, _) in &specs {
+        crate::batch::directory(card_path, rel, false)?;
+    }
+    crate::batch::directory(card_path, "_aura/staging", false)?;
     let aura_dir = card_path.join("_aura");
     fs::create_dir_all(&aura_dir)
         .map_err(|e| format!("Failed creating {}: {e}", aura_dir.display()))?;
@@ -959,24 +982,11 @@ pub fn stage_aura_3ds_bundle_from_paths(
     fs::create_dir_all(&staging_dir)
         .map_err(|e| format!("Failed creating bundle staging dir {}: {e}", staging_dir.display()))?;
 
-    let mut specs: Vec<(&'static str, &Path)> = Vec::new();
-    if let Some(dsx) = dsx_opt {
-        specs.push(("3ds/Aura/Aura.3dsx", dsx));
-    }
-    if let Some(cia) = cia_opt {
-        specs.push(("cias/Aura.cia", cia));
-    }
-    if let Some(bridge) = twl_bridge_opt {
-        specs.push(("_aura/AURA_TWL_BRIDGE.nds", bridge));
-    }
-
     let outcome: Result<AuraStageReport, String> = (|| {
         let mut items: Vec<BundleStageItem> = Vec::with_capacity(specs.len());
-        for (idx, (rel, src)) in specs.iter().enumerate() {
-            let bytes = fs::read(src)
-                .map_err(|e| format!("Failed reading {}: {e}", src.display()))?;
+        for (idx, (rel, bytes)) in specs.into_iter().enumerate() {
             if bytes.is_empty() {
-                return Err(format!("Refusing to stage empty file {}", src.display()));
+                return Err(format!("Refusing to stage empty file {rel}"));
             }
             let expected_sha: [u8; 32] = Sha256::digest(&bytes).into();
             let staged_path = staging_dir.join(format!("new_{idx}.part"));
@@ -1089,6 +1099,10 @@ pub fn stage_aura_3ds_bundle_from_paths(
         })
     })();
 
+    if outcome.is_err() && fs::read_dir(&staging_dir).is_ok_and(|mut entries|
+        entries.any(|e| e.is_ok_and(|file| file.path().extension().is_some_and(|ext| ext == "prev")))) {
+        return Err(format!("Rollback incomplete. Previous files preserved at {}", staging_dir.display()));
+    }
     let _ = fs::remove_dir_all(&staging_dir);
     outcome
 }

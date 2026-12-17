@@ -252,6 +252,8 @@ try {
   const softScreen = view => render(App,{props:{card:{path:path('N3DS'),report:softwareReport,volumes},view}}).body
     .replace(/<!--.*?-->/gs,'').replace(/<dialog.*?<\/dialog>/gs,'');
   const software = softScreen('software');
+  assert.match(software,/DS game support/);
+  assert.doesNotMatch(await screen('PICO','software'),/DS game support/);
   assert.match(software,/Aura.*Homebrew.*2 of 6 essentials detected.*System setup/s);
   assert.doesNotMatch(software,/Compare|Re-run Move|Card diagnostics|Export PNG|Preview cleanup|GodMode9 v/);
   assert.equal((software.match(/class="choice /g)??[]).length,3);

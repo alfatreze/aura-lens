@@ -6,6 +6,7 @@ pub mod batch;
 pub mod console_saves;
 pub mod details;
 pub mod display_art;
+pub mod ds_support;
 pub mod executor;
 pub mod github;
 pub mod health;

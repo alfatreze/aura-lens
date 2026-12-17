@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod batches;
+mod ds;
 
 use aura_lens_core::{
     BootHotkey, CardReport, CatalogShellSpec, ConsoleCheckInput, ConsoleModel,
@@ -1206,6 +1207,7 @@ pub fn run() {
             inspect_pico_loaders,
             switch_pico_loader,
             batches::review_games, batches::transfer_game,
+            ds::ds_status, ds::ds_setup,
             push_file_to_3ds,
             preview_transfer,
             validate_effect_pack,

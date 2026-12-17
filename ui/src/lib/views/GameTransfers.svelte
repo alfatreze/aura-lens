@@ -1,4 +1,5 @@
 <script lang="ts">
+  import DsSupport from './DsSupport.svelte';
   import {onMount,tick} from 'svelte';
   import {listen} from '@tauri-apps/api/event';
   import {discover3dsReceivers,isTauriRuntime} from '../api';
@@ -24,7 +25,8 @@
   const card=$derived(cards.find(v=>v.path===target));
   const destination=$derived(air?'Air Sync · '+(plan?.receiver||'3DS'):(card?.name??target));
   const stats=$derived(summary(rows,plan?.available??null));
-  const busy=$derived(active!==null||checking||finding);
+  let dsBusy=$state(false);
+  const busy=$derived(active!==null||checking||finding||dsBusy);
   const finished=$derived(started&&stats.verified>0&&!stats.pending.length);
   const endpoint=$derived(receiverAddress(address));
   const paired=$derived(!air||!!codeDigits(code));
@@ -216,7 +218,7 @@
       {:else}
         <div class="between meta">
           <strong><Icon name={air?'wifi':'sd-card'}/> {destination}</strong>
-          {#if !started}<button class="link" onclick={edit}>Edit files or destination</button>{/if}
+          {#if !started}<button class="link" disabled={busy} onclick={edit}>Edit files or destination</button>{/if}
         </div>
         {#if started}
           <div class="between">
@@ -238,7 +240,17 @@
         {#if stats.packages}
           <p class="note">{#if air}Confirm each CIA installation separately in Aura on your 3DS.{:else}CIA files go to /cias. Insert the card in your 3DS and finish installation in Aura or FBI. Allow extra space for installation.{/if}</p>
         {/if}
-        {#if stats.count>stats.packages}<p>DS games go to /roms/nds. Use a compatible DS loader to play them.</p>{/if}
+        {#if stats.count>stats.packages}
+          {#if air}
+            <p>DS games go to /roms/nds on the console SD. Air Sync can’t check DS support. For direct play, connect the SD and open Software → DS game support.</p>
+          {:else if card?.detected_target==='nintendo_3ds' && !started}
+            <DsSupport path={target} bind:busy={dsBusy} transfer onChanged={()=>{changed=target}}/>
+          {:else if card?.detected_target!=='nintendo_3ds'}
+            <p>Open /roms/nds on your flashcart. Choose your player in Aura Lite before starting the game. Saves stay on the flashcart.</p>
+          {:else}
+            <p>Open the games in Aura on your 3DS once DS support is installed.</p>
+          {/if}
+        {/if}
         {#if air&&!finished}
           <div class="pair">
             <label>Pairing code <input disabled={busy} type="password" inputmode="numeric" autocomplete="off" placeholder="6 digits" maxlength="6" bind:value={code}/></label>
@@ -284,7 +296,7 @@
           <button disabled={pause} onclick={()=>pause=true}>Pause after file</button>
         {:else}
           {#if started}<button onclick={edit}>Review remaining</button>{/if}
-          <button class="primary" disabled={!paired||!stats.pending.length||stats.tooLarge||interrupted} onclick={run}>{started?(stats.pending.some(r=>r.error)?'Retry & continue':'Continue'):air?'Send games':'Copy to card'} <Icon name="arrow-right"/></button>
+          <button class="primary" disabled={busy||!paired||!stats.pending.length||stats.tooLarge||interrupted} onclick={run}>{started?(stats.pending.some(r=>r.error)?'Retry & continue':'Continue'):air?'Send games':'Copy to card'} <Icon name="arrow-right"/></button>
         {/if}
       </footer>
     </div>

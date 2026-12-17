@@ -48,14 +48,14 @@ pub struct Plan {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct Mount {
-    target: DeviceTarget,
+pub(crate) struct Mount {
+    pub(crate) target: DeviceTarget,
     #[cfg(unix)]
     identity: (u64, u64),
     #[cfg(not(unix))]
     identity: Option<std::time::SystemTime>,
 }
-fn mount(root: &Path) -> Result<Mount> {
+pub(crate) fn mount(root: &Path) -> Result<Mount> {
     let meta = fs::symlink_metadata(root).map_err(|_| "Reconnect the card and review again.")?;
     if !meta.is_dir() || meta.is_symlink() || root.parent().is_none() {
         return Err("Select the root of a recognized card.".into());
@@ -243,7 +243,7 @@ fn check_item(item: &mut Item, catalog: &Catalog, target: DeviceTarget, wifi: bo
     Ok(())
 }
 
-fn directory(root: &Path, rel: &str, create: bool) -> Result<PathBuf> {
+pub(crate) fn directory(root: &Path, rel: &str, create: bool) -> Result<PathBuf> {
     let mut dir = root.to_owned();
     for part in Path::new(rel).parent().unwrap().components() {
         dir.push(part);
