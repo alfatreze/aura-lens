@@ -43,7 +43,6 @@ import type {
   ConsoleCheckInput,
   ConsoleModel,
   DeviceTarget,
-  Discovered3ds,
   EffectPackValidation,
   ExecutionReport,
   MigrationPhaseId,
@@ -441,7 +440,7 @@ export async function pushEffectPackTo3ds(
         title_id: null,
         bytes_sent: 1024,
         sha256_hex: '4f8d2b1c9e70a3126b44d19f22c8103a8b55d601e4a7f90c231b00aa12345678',
-        server_ack: 'OK (mock Effect Pack Push v2)',
+        server_ack: 'OK (mock Effect Pack Secure Air Sync)',
       },
     ];
   }
@@ -466,7 +465,7 @@ export async function pushFileTo3ds(
       title_id: '000400000A0A0000',
       bytes_sent: 1048576,
       sha256_hex: '4f8d2b1c9e70a3126b44d19f22c8103a8b55d601e4a7f90c231b00aa12345678',
-      server_ack: 'OK (mock Push v2)',
+      server_ack: 'OK (mock Secure Air Sync)',
     };
   }
   return invoke<PushReport>('push_file_to_3ds', {
@@ -474,13 +473,6 @@ export async function pushFileTo3ds(
     pairingCode,
     filePath,
   });
-}
-
-export async function discover3dsReceivers(): Promise<Discovered3ds[]> {
-  if (!isTauriRuntime()) {
-    return [{ ip: '192.168.1.42', tcp_port: 5000, model: 'New 3DS (Mock)' }];
-  }
-  return invoke<Discovered3ds[]>('discover_3ds_receivers');
 }
 
 export async function detectLocalAura3dsBuild(): Promise<[string | null, string | null] | null> {

@@ -1,6 +1,6 @@
 <script lang="ts">
   import {supportSnapshot,saveSupportFile,supportDestination,previewPrivateReport,submitPrivateReport,deletePrivateReport} from '../api';
-  import {decodeProbe,probeAdvice,mayContainPrivateDetails} from '../support';
+  import {dualRoute,decodeProbe,probeAdvice,mayContainPrivateDetails} from '../support';
   import Button from '../ui/Button.svelte';
   import Modal from '../ui/Modal.svelte';
   import Icon from '../ui/Icon.svelte';
@@ -121,7 +121,7 @@
         <strong>2 · Start from the console</strong>
         <p>Open the updated Aura TWL Bridge from the HOME Menu while holding X. If you have an older bridge, prepare the SD again in Software and reinstall the updated bridge first.</p>
       </section>
-      <small>Saving the test app adds one file. The check itself only reads boot files. It never writes to either card. Press START to exit.</small>
+      <small>Saving the test app adds one file. The initial check reads boot files. With two verified DSpico volumes, press A to compare DS games and main saves. Both checks are read-only. Press START to exit.</small>
       {#each codes as _,i}
         {@const result=tests[i]}
         <label>Test code {i+1} <span>Optional</span>
@@ -136,6 +136,7 @@
           <small role="alert">Check the code or clear this field.</small>
         {/if}
       {/each}
+      {#if dualRoute(tests)}<section role="status"><strong>Using both cards</strong><p>{dualRoute(tests)}</p></section>{/if}
       <footer><Button disabled={invalid||loading} onclick={()=>go('details')}>Back to report</Button></footer>
     {:else if step==='send' || step==='delete'}
       <p class="origin">Private support at <strong>{origin}</strong></p>

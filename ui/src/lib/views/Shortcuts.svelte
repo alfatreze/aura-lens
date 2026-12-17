@@ -1,4 +1,5 @@
 <script lang="ts">
+  import AirPairing from '../ui/AirPairing.svelte';
   import {invoke} from '../api';
   import {onMount,tick} from 'svelte';
   import {inspectSwitcher,isTauriRuntime} from '../api';
@@ -97,10 +98,9 @@
   {#if showWifi}
     <form onsubmit={e=>{e.preventDefault();if(!loading&&ready){remote=secureAddress(host)!;refresh()}}}>
       <strong>Read your 3DS settings over Wi-Fi</strong>
-      <p>Open Secure Air Sync in Aura. To include a flashcart, connect its SD card to your Mac too.</p>
+      <p>To include a flashcart, connect its SD card to your Mac too.</p>
+      <AirPairing bind:address={host} bind:code={linkKey} disabled={loading} onedit={()=>{if(remote){remote='';refresh()}}}/>
       <div class="actions">
-        <input bind:value={host} aria-label="Console address and port" placeholder="192.168.1.20:5002" autocomplete="off" spellcheck="false" disabled={loading}/>
-        <input type="password" bind:value={linkKey} maxlength="64" aria-label="Temporary pairing key" autocomplete="off" spellcheck="false" placeholder="26-character pairing key" disabled={loading}/>
         <button class="primary" disabled={!ready||loading}>{remote?'Read again':'Read shortcuts'}</button>
         {#if remote}<button type="button" onclick={forget}>Remove</button>{/if}
       </div>
@@ -177,9 +177,9 @@
   header{justify-content:space-between;margin-bottom:16px}
   h2,h3,p{margin:0}h2{font-size:21px;letter-spacing:-.03em}h3{font-size:16px;letter-spacing:-.02em}
   p,small{font-size:13px;color:var(--note);line-height:1.45}p{margin-top:3px}
-  button,select,input{font:inherit;color:inherit;background:transparent;border:0}
+  button,select{font:inherit;color:inherit;background:transparent;border:0}
   button,select{cursor:pointer;font-weight:600}
-  .actions button,.actions input{border:1px solid var(--rule);background:var(--paper);border-radius:10px;padding:8px 11px;min-height:36px;font-size:13px}
+  .actions button{border:1px solid var(--rule);background:var(--paper);border-radius:10px;padding:8px 11px;min-height:36px;font-size:13px}
   .scope{background:var(--rail);border-radius:12px;padding:4px;gap:2px}
   .scope button{padding:7px 12px;color:var(--note);font-size:13px;border-radius:9px;overflow-wrap:anywhere}
   .scope button[aria-pressed=true]{background:var(--paper);color:var(--ink);box-shadow:0 2px 6px #22232214}

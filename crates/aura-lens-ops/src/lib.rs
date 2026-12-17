@@ -19,6 +19,7 @@ pub mod playcard;
 pub mod profiles;
 pub mod snapshots;
 pub mod push;
+pub mod releases;
 pub mod support;
 pub mod switcher;
 pub mod volumes;

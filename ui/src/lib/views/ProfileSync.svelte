@@ -1,8 +1,12 @@
 <script lang="ts">
+  import CardComparison from '../ui/CardComparison.svelte';
+  import AirPairing from '../ui/AirPairing.svelte';
   import {secureAddress,validSecureKey} from '../transfer';
+  import {isLinked,planSaves,saveReason,automatic} from '../smartSaves';
   import {invoke} from '../api';
   import {pickFolder,revealInFinder} from '../api';
-  import {duration,readPhoto,readSet} from '../players';
+  import {face,cardFace,preparePicture} from '../portableIdentity';
+  import {duration,hasLocalFace} from '../players';
   import {isDsFlashcartTarget,formatBytes,type VolumeInfo} from '../types';
   import {remember,combine,linkFor,type Pair,type Side,type Selection} from '../profileSync';
   import PlayerFace from '../ui/PlayerFace.svelte';
@@ -17,23 +21,40 @@
   let pair=$state.raw<Pair|null>(null);
   let sel=$state<Selection>({aura:'?',lite:'?',identity:'keep',games:false});
   let choices=$state<Record<string,string>>({});
+  let tracked=$state<Record<string,boolean>>({});
+  let quick=$state(false);
+  let conflicts=$state(0);
+  const following=$derived(pair?.games.filter(g=>tracked[g.code]&&(g.same||choices[g.code]||g.tracked))??[]);
   const sides:Side[]=['aura','lite'];
   const labels={aura:'Aura',lite:'Aura Lite'};
+  const gameLanguages=['Japanese','English','French','German','Italian','Spanish'];
   const volumesFor=(side:Side)=>volumes.filter(v=>side==='aura'?v.detected_target==='nintendo_3ds':isDsFlashcartTarget(v.detected_target));
   const selected=$derived(pair?.games.filter(g=>choices[g.code])??[]);
   const liteScope=$derived(volumes.find(v=>v.path===lite)?.scope_id||lite);
+  let sharePicture=$state(false);
+  const sourceSide=$derived(sel.identity==='keep'?null:sel.identity);
+  const origin=$derived(sourceSide ? pair?.[sourceSide].find(p=>p.uid===sel[sourceSide]) : undefined);
+  const originScope=$derived(sourceSide==='lite'?liteScope:pair?.scope??'');
+  function resetSharing(){
+    sharePicture=false;
+    sel.preferences=false;
+    sel.portrait=null;
+    quick=false;
+  }
+  const known=$derived(!!pair&&isLinked(pair,liteScope,sel));
   const records=$derived(pair?.players.length===2?combine(pair.players[0].playtime,pair.players[1].playtime,[],pair.aliases):[]);
   const connection=$derived({aura:wifi?secureAddress(host)||'':aura,lite,wifi,pairing_key:wifi?key:''});
   function start(){
     aura=path&&consoleCard?path:volumesFor('aura')[0]?.path||'';
     lite=path&&!consoleCard?path:volumesFor('lite')[0]?.path||'';
-    key='';host='';wifi=air||!aura;step='connect';error='';pair=null;choices={};open=true;
+    key='';host='';tracked={};quick=false;conflicts=0;wifi=air||!aura;step='connect';error='';pair=null;choices={};open=true;
   }
   async function folder(side:Side){
     const p=await pickFolder('Choose the root of the '+labels[side]+' card');
     if(p){if(side==='aura')aura=p;else lite=p}
   }
   function change(){
+    resetSharing();
     if(!sel.aura)sel.identity='lite';else if(!sel.lite)sel.identity='aura';else sel.identity='keep';
   }
   async function advance(){
@@ -41,10 +62,15 @@
     if(!wifi && aura && aura===lite){error='Choose two different cards for Aura and Aura Lite.';return}
     if(step==='saves'){step='review';return}
     const apply=step==='review';
-    const approval=apply?{token:pair!.token,choices:Object.fromEntries(Object.entries(choices).filter(([,v])=>v))}:null;
+    const approval=apply?{token:pair!.token,tracked:sel.games?following.map(g=>g.code):undefined,choices:Object.fromEntries(Object.entries(choices).filter(([,v])=>v))}:null;
     busy=true;error='';
     try{
-      const data=await invoke<Pair>('sync_players',{connection,selection:step==='connect'?null:sel,approval});
+      if(step==='players'){
+        if(!sourceSide) {sel.preferences=false;sel.portrait=null}
+        else if(!origin) throw new Error('Choose a player to copy from.');
+        else sel.portrait=await preparePicture(originScope,origin,sharePicture);
+      }
+      let data=await invoke<Pair>('sync_players',{connection,selection:step==='connect'?null:sel,approval});
       pair=data;if(apply)key='';
       if(step==='connect'){
         sel={aura:'?',lite:'?',identity:'keep',games:false};
@@ -55,12 +81,32 @@
           const link=linkFor(consoleCard?data.scope:liteScope,uid,source.name);
           if(link&&link.peer===JSON.stringify([consoleCard?liteScope:data.scope,link.player.uid])&&data[other].some(p=>p.uid===link.player.uid&&p.name===link.player.name))sel[other]=link.player.uid;
         }
+        if(!source){
+          const links=data.aura.flatMap(a=>data.lite.map(b=>({...sel,aura:a.uid,lite:b.uid}))).filter(s=>isLinked(data,liteScope,s));
+          if(links.length===1)sel=links[0];
+        }
+        sel.games=isLinked(data,liteScope,sel);
+        resetSharing();
         step='players';
       }else if(apply){
         step='done';
         try{remember(data,liteScope,sel)}catch{error='Card operations completed. Lens could not save the combined history or portrait on this Mac.'}
         onChanged?.();
-      }else{choices=Object.fromEntries(data.games.map(g=>[g.code,'']));step=sel.games?'saves':'review'}
+      }else{
+        const plan=planSaves(data.games,isLinked(data,liteScope,sel));
+        choices=plan.choices;tracked=plan.tracked;conflicts=plan.conflicts;
+        step=sel.games?'saves':'review';
+        // Only a deliberate sync command for an existing pair can skip a second review.
+        if(quick&&sel.identity==='keep'&&sel.games&&isLinked(data,liteScope,sel)&&!conflicts&&data.games.some(g=>g.tracked&&g.trackable)&&!data.games.some(g=>g.tracked&&!g.trackable)){
+          const request={token:data.token,tracked:data.games.filter(g=>g.tracked).map(g=>g.code),choices:Object.fromEntries(Object.entries(plan.choices).filter(([,v])=>v))};
+          step='review';
+          try{data=await invoke<Pair>('sync_players',{connection,selection:sel,approval:request})}
+          catch(e){step='connect';choices={};onChanged?.();throw e}
+          pair=data;step='done';key='';
+          try{remember(data,liteScope,sel)}catch{error='Sync completed. Could not update this Mac’s copy of the history.'}
+          onChanged?.();
+        }
+      }
     }catch(e){error=String(e);if(apply){step='connect';choices={};onChanged?.()}}
     finally{busy=false}
   }
@@ -89,7 +135,7 @@
         {@const list=volumesFor(side)}
         <div class="device"><img src={side==='aura'?'/devices/console.svg':'/devices/flashcart.svg'} alt=""/>
           {#if wifi&&side==='aura'}
-            <label>Aura · Secure Air Sync<input disabled={busy} placeholder="192.168.1.20:5002" bind:value={host}/></label>
+            <AirPairing bind:address={host} bind:code={key} disabled={busy}/>
           {:else}
             <label>{labels[side]} · {side==='aura'?'Console SD':'Flashcart SD'}
               <select disabled={busy} value={current} onchange={e=>{if(side==='aura')aura=e.currentTarget.value;else lite=e.currentTarget.value}}>
@@ -102,11 +148,7 @@
           {/if}
         </div>
       {/each}
-      {#if wifi}
-        <p>In Aura, choose Installer → Receive → Open Secure Air Sync. Keep that screen open. Only enter the key displayed on your 3DS.</p>
-        <label>Pairing key<input type="password" maxlength="40" autocomplete="off" spellcheck="false" disabled={busy} placeholder="26 letters and numbers" bind:value={key}/></label>
-        <small>Profile settings and saves are encrypted. The key expires when you leave Secure Air Sync on the console.</small>
-      {/if}
+
     {:else if pair&&step==='players'}
       <h2>Match the same player</h2>
       <p>Lens combines playtime and launches on this Mac. Each device keeps its own history, PIN and active player.</p>
@@ -114,7 +156,7 @@
         {@const player=pair[side].find(p=>p.uid===sel[side])}
         {@const scope=side==='aura'?pair.scope:liteScope}
         <div class="device">
-          {#if player}<PlayerFace id={player.avatar} set={readSet(scope,player.uid)} photo={readPhoto(scope,player.uid)} size={46}/>{/if}
+          {#if player}<PlayerFace id={player.avatar} {...face(scope,player.uid,player.portrait)} size={46}/>{/if}
           <label>{labels[side]}
             <select disabled={busy} bind:value={sel[side]} onchange={()=>queueMicrotask(change)}>
               <option value="?">Choose a player</option>
@@ -125,47 +167,72 @@
         </div>
       {/each}
       {#if sel.aura&&sel.lite}
-        <label>Name, portrait and colour<select disabled={busy} bind:value={sel.identity}><option value="keep">Keep each player’s details</option><option value="aura">Use Aura’s details on both</option><option value="lite">Use Aura Lite’s details on both</option></select></label>
-      {:else}<p>New players inherit the other player’s name and portrait. They start without a PIN or owner privileges.</p>{/if}
-      <label class="check"><input type="checkbox" disabled={busy} bind:checked={sel.games}/> Compare DS saves for matching games</label>
+        <label>Name, avatar slot and colour<select disabled={busy} onchange={resetSharing} bind:value={sel.identity}><option value="keep">Keep each player’s details</option><option value="aura">Use Aura’s details on both</option><option value="lite">Use Aura Lite’s details on both</option></select></label>
+      {:else}<p>New players inherit the other player’s name, avatar slot and colour. They start without a PIN or owner privileges.</p>{/if}
+      {#if origin && sourceSide}
+        {@const picture=face(originScope,origin.uid,origin.portrait)}
+        <label class="check"><input type="checkbox" disabled={busy} bind:checked={sharePicture}/>
+          <PlayerFace id={origin.avatar} {...picture} size={34}/>
+          Copy this {picture.photo || origin.portrait?.set===255 && !hasLocalFace(originScope,origin.uid)?'personal photo':'picture'} to both cards</label>
+        <small>Replaces both card pictures with a 32 × 32 copy and clears the receiving player’s local picture on this Mac. Anyone with the cards or backups can see it.</small>
+        <label class="check"><input type="checkbox" disabled={busy} bind:checked={sel.preferences}/>
+          Use {labels[sourceSide]}’s theme, backdrop and language on both devices</label>
+        <small>{origin.theme || 'Default theme'} · {origin.backdrop || 'Default backdrop'} · {gameLanguages[origin.language] ?? 'System language'}. PINs, shortcuts and ownership stay local.</small>
+      {/if}
+      <label class="check"><input type="checkbox" disabled={busy} onchange={()=>quick=false} bind:checked={sel.games}/> Compare DS saves for matching games</label>
+      {#if sel.games&&known&&sel.identity==='keep'}
+        <label class="check"><input type="checkbox" disabled={busy} bind:checked={quick}/> Sync tracked games automatically this time</label>
+        <p>Only previously linked games with progress changed on one side will copy. Lens will pause for conflicts and back up files before replacing them.</p>
+      {/if}
       <p>Only the main DS save is compared. Extra slots stay local. Select the matching player on each device before playing.</p>
     {:else if pair&&step==='saves'}
       <h2>Choose DS saves</h2>
-      <p>Choose which main save to copy for each game. Different saves cannot be merged. Lens backs up the destination on this Mac first.</p>
+      {#if pair.inventory}<CardComparison inventory={pair.inventory}/>{/if}
+      <p>Track a game to sync future progress. Lens compares both copies to the last common save and backs up the destination on this Mac.</p>
+      {#if conflicts}<p class="notice warn" role="status">{conflicts} tracked {conflicts===1?'game needs':'games need'} a decision. Skip to keep both copies unchanged.</p>{/if}
+      <strong>{selected.length} to copy · {following.length} tracked</strong>
       {#each pair.games as g}
-        <div class="save"><strong>{g.name}</strong><small>{g.code} · {g.same?'Already identical':g.aura_size&&g.lite_size?'Different progress':'One copy'}</small>
-          {#if !g.same}
-            <select aria-label={'Save for '+g.name} bind:value={choices[g.code]}>
+        <div class="save"><strong>{g.name}</strong><small>{g.code} · {saveReason(g)}</small>
+          {#if !g.same&&(g.aura_size||g.lite_size)}
+            <select disabled={busy} aria-label={'Save for '+g.name} bind:value={choices[g.code]}>
               <option value="">Skip this game</option>
               {#if g.aura_size}<option value="aura">Aura → Aura Lite · {formatBytes(g.aura_size)}</option>{/if}
               {#if g.lite_size}<option value="lite">Aura Lite → Aura · {formatBytes(g.lite_size)}</option>{/if}
             </select>
           {/if}
+          {#if !g.trackable}
+            <small>Manual transfer only. Lens couldn’t confirm a stable match for tracking.</small>
+          {:else if g.same||choices[g.code]||g.tracked}
+            <label class="check"><input type="checkbox" disabled={busy} checked={tracked[g.code]} onchange={e=>{
+              tracked[g.code]=e.currentTarget.checked;
+              if(!tracked[g.code]&&choices[g.code]===automatic(g))choices[g.code]='';
+            }}/> Track this game for future syncs</label>
+          {/if}
           <details><summary>Save locations</summary><p>Aura · {g.aura}</p><p>Aura Lite · {g.lite}</p></details>
         </div>
       {:else}<strong>No matching DS saves found</strong>{/each}
-      <small>Lens compares standard .sav files for unique matching DS games in the card root, rom, roms, Games and nds. {pair.skipped?pair.skipped+' unmatched or ambiguous games skipped.':''}</small>
+      <small>Lens compares standard .sav files for unique matching DS games in the card root, rom, roms, Games and nds.</small>
     {:else if pair}
       <h2>{step==='done'?'Profiles linked':'Review sync'}</h2>
       <div class="summary">
         {#each pair.players as p,i}
-          {@const index=sel.identity==='keep'?i:sel.identity==='aura'?0:1}
-          {@const portraitScope=index?liteScope:pair.scope}
-          {@const portraitUid=pair.players[index].uid}
-          <div><PlayerFace id={p.avatar} set={readSet(portraitScope,portraitUid)} photo={readPhoto(portraitScope,portraitUid)} size={38}/><strong>{p.name}</strong><small>{i?'Aura Lite':'Aura'} · {duration(p.playtime.reduce((n,r)=>n+r.playMinutes,0))}</small></div>{/each}
+          <div><PlayerFace id={p.avatar} {...sel.portrait ? cardFace(sel.portrait) : face(i?liteScope:pair.scope,p.uid,p.portrait)} size={38}/><strong>{p.name}</strong><small>{i?'Aura Lite':'Aura'} · {duration(p.playtime.reduce((n,r)=>n+r.playMinutes,0))}</small></div>{/each}
       </div>
       <strong>{duration(records.reduce((n,r)=>n+r.playMinutes,0))} combined · {records.length} titles</strong>
-      <p>{!sel.aura?'Create a player on Aura.':!sel.lite?'Create a player on Aura Lite.':sel.identity==='keep'?'No changes to names or portraits.':'Use '+labels[sel.identity]+'’s name and portrait on both devices.'} Lens refreshes combined activity each time you sync. This replaces any previous pairing for these players.</p>
+      <p>{!sel.aura?'Create a player on Aura.':!sel.lite?'Create a player on Aura Lite.':sel.identity==='keep'?'No changes to names or portraits.':'Use '+labels[sel.identity]+'’s name, avatar slot and colour on both devices.'} Lens refreshes combined activity each time you sync. This replaces any previous pairing for these players.</p>
+      {#if sel.portrait}<strong>Both cards · {sel.portrait.set===255?'Personal photo':'Illustrated picture'} · 32 × 32</strong>{/if}
+      {#if sel.preferences && sourceSide}<small>Both devices will use {labels[sourceSide]}’s theme, backdrop and language.</small>{/if}
       {#each selected as g}
         <div class="save"><strong>{g.name}</strong><small>{choices[g.code]==='aura'?'Aura → Aura Lite':'Aura Lite → Aura'} · {g.aura_size&&g.lite_size?'Replace existing save':'New copy'}</small></div>
       {:else}<strong>No saves selected</strong>{/each}
+      {#if sel.games}<small>{following.length} tracked for the next sync. Unselected games keep their separate saves. {pair.inventory?.issues.length?pair.inventory.issues.length+' unmatched or ambiguous games skipped.':''}</small>{/if}
       {#if step==='done'&&pair.backup}<Button onclick={()=>revealInFinder(pair!.backup!).catch(e=>error=String(e))}>Show previous files in Finder</Button>{/if}
     {/if}
     {#if error}<p class="notice danger" role="alert">{error}</p>{/if}
     <footer>
       {#if step!=='connect'&&step!=='done'}<Button disabled={busy} onclick={()=>{error='';step=step==='players'?'connect':step==='review'&&sel.games?'saves':'players'}}>Back</Button>{/if}
       {#if step==='done'}<Button variant="primary" onclick={()=>open=false}>Done</Button>
-      {:else}<Button variant="primary" loading={busy} disabled={busy||(step==='connect'?(!connection.aura||!lite||wifi&&!validSecureKey(key)):step==='players'?(sel.aura==='?'||sel.lite==='?'||!sel.aura&&!sel.lite):false)} onclick={advance}>{busy?'Working…':step==='connect'?'Read players':step==='players'&&sel.games?'Compare saves':step==='review'?'Sync profiles':'Review sync'}</Button>{/if}
+      {:else}<Button variant="primary" loading={busy} disabled={busy||(step==='connect'?(!connection.aura||!lite||wifi&&!validSecureKey(key)):step==='players'?(sel.aura==='?'||sel.lite==='?'||!sel.aura&&!sel.lite):false)} onclick={advance}>{busy?'Working…':step==='connect'?'Read players':step==='players'&&sel.games?(quick&&known&&sel.identity==='keep'?'Sync tracked games':'Compare saves'):step==='review'?'Sync profiles':'Review sync'}</Button>{/if}
     </footer>
   </div>
   {/if}
@@ -183,7 +250,7 @@
   .save,label:not(.check){gap:5px;flex:1}
   .save{border-top:1px solid var(--rule);padding:10px 0}
   .device img{width:50px;height:50px;object-fit:contain}
-  select,input:not([type=checkbox]){background:var(--paper);color:inherit;border:1px solid var(--rule);padding:8px 10px;border-radius:8px;font:inherit;width:100%;min-width:0}
+  select{background:var(--paper);color:inherit;border:1px solid var(--rule);padding:8px 10px;border-radius:8px;font:inherit;width:100%;min-width:0}
   select,summary,button,.check{cursor:pointer}
   .mode,.summary{padding:5px;background:var(--rail);border-radius:12px;gap:3px}
   .mode button,.summary>div{flex:1;padding:9px;text-align:center;border:0;background:transparent;color:inherit;font:inherit;font-weight:600;border-radius:8px}

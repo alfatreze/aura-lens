@@ -143,8 +143,12 @@ export function readSet(scope: string, uid: string) {
     return portraitSets.find(set => set.id === id)?.id ?? 'pixel';
   } catch { return 'pixel'; }
 }
-export function writeSet(scope: string, uid: string, id: string) {
-  if (id === 'pixel') localStorage.removeItem(setKey(scope,uid));
+export function hasLocalFace(scope: string, uid: string) {
+  try { return !!readPhoto(scope,uid) || !!localStorage.getItem(setKey(scope,uid)); }
+  catch { return false; }
+}
+export function writeSet(scope: string, uid: string, id: string, explicit = false) {
+  if (id === 'pixel' && !explicit) localStorage.removeItem(setKey(scope,uid));
   else localStorage.setItem(setKey(scope,uid), id);
 }
 

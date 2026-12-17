@@ -36,13 +36,13 @@ const airFixture = `
     step = test.step ?? 'choose';
     file = test.file ?? null;
     address = test.address ?? '';
-    found = test.found ?? null;
     code = test.code ?? '';
     failure = test.failure ?? '';
     sent = test.sent ?? [];
-    test.capture?.({ choose, discover, chooseReceiver, review, send, leave, useManual, acknowledgeReceipt,
+    test.capture?.({ choose, review, send, leave, acknowledgeReceipt,
+      enterAddress: (value: string) => address = value,
       enterCode: (value: string) => code = value,
-      read: () => ({step, guided, file, found, address, code, digits, history, sent, failure}) });
+      read: () => ({step, guided, file, address, code, paired, history, sent, failure}) });
   }
 `;
 const entry = 'virtual:workbench-tests';
@@ -79,14 +79,44 @@ const output = await build({
     if (filename.endsWith('/GameTransfers.svelte')) return {code:content.replace('()=>transferGame(', '()=>(globalThis as any).__batchSend(') + `
       const test=(globalThis as any).__batch;
       if(test){
-        plan=test.plan;target=plan!.selected_card??'air';code='003012';
+        plan=test.plan;target=plan!.selected_card??'air';address=test.address;code=test.code;
         rows=makeQueue(plan!);paths=rows.map(r=>r.source);
         test.capture?.({run,edit,read:()=>({rows,stats,finished,active,code,pause,message,history})});
       }
     `};
     if (filename.endsWith('/AirSyncView.svelte')) return {code:content.replace('() => pushFileTo3ds(', '() => ((globalThis as any).__singleSend || pushFileTo3ds)(').replace('() => pushEffectPackTo3ds(', '() => ((globalThis as any).__singleSend || pushEffectPackTo3ds)(') + airFixture};
+    if (filename.endsWith('/ProfileSync.svelte')) return {code:content.replaceAll("invoke<Pair>('sync_players',", "test.invoke('sync_players',") + `
+      const test=(globalThis as any).__sync;
+      if(test){
+        open=true;step='players';lite='lite';aura='console';
+        sel={aura:'kid1',lite:'kid2',identity:'keep',games:true};
+        pair=test.data;quick=true;
+        if(test.details){sel={...sel,identity:'aura',games:false,preferences:true};sharePicture=test.consent;quick=false;}
+        test.capture({advance,read:()=>({step,error,choices})});
+      }
+    `};
     if (filename.endsWith('/ProfilesView.svelte')) return {code:content + "inventory = (globalThis as any).__players; if ((globalThis as any).__recovery) {openRecovery(inventory!.quarantinedSaves[0]); recipient='owner001'; recoveryReview=(globalThis as any).__recovery;} if ((globalThis as any).__edit) { openEditor(inventory!.items[0].profile); browsingSet = (globalThis as any).__setIndex ?? 0; }"};
-    if (filename.endsWith('/SoftwareView.svelte')) return {code:content + "page=(globalThis as any).__page||'main';"};
+    if (filename.endsWith('/SoftwareView.svelte')) return {code:content + `
+      page=(globalThis as any).__page||'main';
+      const test=(globalThis as any).__updates;
+      if(test){
+        status=test.status??null;
+        test.software=()=>({page,picked});
+      }
+    `};
+    if (filename.endsWith('/CommunityView.svelte')) return {code:content
+      .replace("invoke<Release>('review_homebrew',", "(globalThis as any).__updates.review(") + `
+      const test=(globalThis as any).__updates;
+      if(test&&detail)test.app={check,read:()=>({file,review,error})};
+    `};
+    if (filename.endsWith('/UpdateCentre.svelte')) return {code:content + `
+      const test=(globalThis as any).__updates;
+      if(test){
+        presence=test.presence??null;rows=test.rows??[];files=test.files??[];
+        if(test.slug)openApp(test.slug);
+        test.centre={reviewLauncher,reviewSystem,showReleases,openApp,read:()=>detail};
+      }
+    `};
     if (filename.endsWith('/App.svelte')) return {code:content + fixture};
   } } }), {
     name: 'workbench-fixtures', enforce: 'pre',
@@ -94,6 +124,7 @@ const output = await build({
     load(id) {
       if (id === '\0' + entry) return [
         "export {guide,dsCombo,sources,standardConsole} from '/src/lib/shortcuts.ts'",
+        "export {default as ProfileSync} from '/src/lib/views/ProfileSync.svelte'",
         "export {default as DsSupport} from '/src/lib/views/DsSupport.svelte'",
         "export {default as Support} from '/src/lib/views/Support.svelte'",
         "export {decodeProbe,probeAdvice} from '/src/lib/support.ts'",
@@ -109,7 +140,7 @@ const output = await build({
         "export {default as AirSync} from '/src/lib/views/AirSyncView.svelte'",
         "export {acknowledgeReceipt,awaitReceipt} from '/src/lib/receipt.ts'",
         "export {mayContainPrivateDetails} from '/src/lib/support.ts'",
-        "export {secureAddress, validSecureKey, receiverAddress, codeDigits, transferIssue} from '/src/lib/transfer.ts'",
+        "export {secureAddress, validSecureKey, receiverAddress, transferIssue} from '/src/lib/transfer.ts'",
         "export {default as App} from '/src/App.svelte'",
         "export {inspectProfiles, inspectCard, listVolumes, runBackupCard, browseCard} from '/src/lib/api.ts'",
         "export {backupTask, preferredVolume, device} from '/src/lib/workbench.ts'",
@@ -122,7 +153,7 @@ const output = await build({
 const file = resolve('node_modules/.workbench-' + process.pid + '.mjs');
 await writeFile(file, output.output[0].code);
 try {
-  const { acknowledgeReceipt,awaitReceipt,mayContainPrivateDetails,secureAddress,validSecureKey,DsSupport,Support,decodeProbe,probeAdvice,GameTransfers,makeQueue,moveRow,summary,eligibleCards,guide:shortcutsGuide, dsCombo, sources, standardConsole, combine, remember, linkFor, renameLink, pictureSize, thumbnail, gameInfo, libretroName, compatible, community, targetModel, editValue, currentValue, playStats, duration, portraitSets, playerTitles, separateSaves, readSet, writeSet, inspectProfiles, App, LibraryArtwork, inGroup, libraryItems, AirSync, receiverAddress, codeDigits, transferIssue, inspectCard, browseCard, listVolumes, preferredVolume, device, backupTask, runBackupCard, proposePlansForCard } = await import(pathToFileURL(file));
+  const { ProfileSync,acknowledgeReceipt,awaitReceipt,mayContainPrivateDetails,secureAddress,validSecureKey,DsSupport,Support,decodeProbe,probeAdvice,GameTransfers,makeQueue,moveRow,summary,eligibleCards,guide:shortcutsGuide, dsCombo, sources, standardConsole, combine, remember, linkFor, renameLink, pictureSize, thumbnail, gameInfo, libretroName, compatible, community, targetModel, editValue, currentValue, playStats, duration, portraitSets, playerTitles, separateSaves, readSet, writeSet, inspectProfiles, App, LibraryArtwork, inGroup, libraryItems, AirSync, receiverAddress, transferIssue, inspectCard, browseCard, listVolumes, preferredVolume, device, backupTask, runBackupCard, proposePlansForCard } = await import(pathToFileURL(file));
   assert.equal(decodeProbe('D1-3FE-64').distinct,true);
   assert.equal(decodeProbe('D1-3FE-64').cart,'loader');
   assert.equal(decodeProbe('D1-2FE-71').cart,'boot');
@@ -369,6 +400,38 @@ try {
   const guestB={uid:'kid2',name:'Al',playtime:[{id:'fat:/roms/nds/Kart.nds',playMinutes:12,playCount:1}]};
   const historyPair={scope:'console',players:[guestA,guestB],games:[],aliases:[{'games/kart.nds':'AMCE'},{'roms/nds/kart.nds':'AMCE'}]};
   remember(historyPair,'lite',{identity:'keep',games:false});
+  for(const conflict of [true,false]){
+    let flow;
+    const calls=[];
+    const data={...historyPair,token:'reviewed',aura:[guestA],lite:[guestB],games:[
+      {name:'Race',code:'AMCE',trackable:true,tracked:true,same:false,state:conflict?'conflict':'lite_changed',suggested:conflict?null:'lite',aura_size:64,lite_size:64}]};
+    globalThis.__sync={data,capture:f=>flow=f,invoke:async(method,args)=>{calls.push(args.approval);return data}};
+    void render(ProfileSync).body;
+    await flow.advance();
+    assert.equal(flow.read().error,'');
+    assert.equal(flow.read().step,conflict?'saves':'done');
+    assert.equal(calls.length,conflict?1:2);
+    if(!conflict)assert.deepEqual(calls[1],{token:'reviewed',tracked:['AMCE'],choices:{AMCE:'lite'}});
+    delete globalThis.__sync;
+  }
+  for(const consent of [false,true]){
+    let flow;
+    const calls=[];
+    const portrait={set:255,pixels:Buffer.alloc(2048,255).toString('base64')};
+    const data={...historyPair,token:'matched',aura:[{...guestA,avatar:1,portrait}],lite:[guestB]};
+    globalThis.__sync={data,details:true,consent,capture:f=>flow=f,invoke:async(method,args)=>{calls.push(structuredClone(args));return data}};
+    assert.match(render(ProfileSync).body,/personal photo/);
+    await flow.advance();
+    assert.equal(flow.read().step,'review');
+    assert.deepEqual(calls[0].selection.portrait,consent?portrait:null);
+    assert.equal(calls[0].selection.preferences,true);
+    await flow.advance();
+    assert.equal(flow.read().step,'done');
+    assert.deepEqual(calls[1].selection,calls[0].selection);
+    assert.equal(calls[1].approval.token,'matched');
+    assert(!JSON.stringify([...storage]).includes(portrait.pixels));
+    delete globalThis.__sync;
+  }
   const guestLink=linkFor('lite','kid2','Al');
   assert.deepEqual(combine(guestB.playtime,guestLink.player.playtime,[],guestLink.aliases),[{id:'AMCE',playMinutes:21,playCount:3}]);
   renameLink('lite','kid2','Al','遊び');
@@ -392,12 +455,110 @@ try {
   assert.equal(grouped.byPlayer.get('guest001')[0].game.code,'AMCE');
   assert.equal(grouped.byPlayer.get('owner001')[0].path,'Game.sav');
   assert.equal(grouped.paired.has('other.sav'),false);
-  const softwareReport = {...await inspectCard(path('N3DS')),cfw:'luma3ds',has_boot_firm:true,
+  const softwareReport = {...await inspectCard(path('N3DS')),root_token:'test-mount',cfw:'luma3ds',has_boot_firm:true,
     has_godmode9:true,luma_version:'13.1',godmode9_version:'2.1',likely_emunand_migrated:true,
     has_emunand_split:true,has_aura_3dsx:true,installed_modern_titles:['Checkpoint','FBI'],homebrew_apps:[]};
   const softScreen = view => render(App,{props:{card:{path:path('N3DS'),report:softwareReport,volumes},view}}).body
     .replace(/<!--.*?-->/gs,'').replace(/<dialog.*?<\/dialog>/gs,'');
   const software = softScreen('software');
+  assert.match(software,/Update Centre/);
+  {
+    globalThis.__page='updates';
+    const updates=globalThis.__updates={};
+    const reopen=()=>softScreen('software');
+    const page=reopen();
+    assert.match(page,/Update Centre.*Aura Lens.*Releases.*Aura.*Luma3DS.*GodMode9.*Homebrew on this card.*Checkpoint.*FBI/s);
+    assert.doesNotMatch(page,/Up to date|Update available|Install all/);
+    const events=[];
+    const priorWindow=globalThis.window;
+    try {
+      globalThis.window={dispatchEvent:event=>events.push(event.type)};
+      updates.centre.showReleases();
+      assert.deepEqual(events,['lens:releases']);
+    } finally {if(priorWindow===undefined)delete globalThis.window;else globalThis.window=priorWindow}
+    updates.centre.reviewLauncher();
+    assert.equal(updates.software().picked,'aura-3ds-signature');
+    reopen();updates.centre.reviewSystem();
+    assert.match(updates.software().picked,/^(luma-quick-update|update-luma-keep-emunand)$/);
+    const versions={cfw_state:'up_to_date',luma_installed_version:'13',luma_latest_version:'13',godmode9_installed_version:'2.1',godmode9_latest_version:'2.1',aura_outdated_files:[]};
+    updates.status=versions;
+    assert.match(reopen(),/Up to date/);
+    updates.status={...versions,luma_latest_version:null};
+    assert.doesNotMatch(reopen(),/Up to date/);
+    updates.status={...versions,cfw_state:'update_available'};
+    assert.match(reopen(),/Update available/);
+    updates.status={...versions,cfw_state:'installed_offline'};
+    assert.match(reopen(),/Offline/);
+    updates.status=null;
+    updates.files=[{label:'Installer',path:'cias/Aura.cia',status:'different'}];
+    const differs=reopen();
+    assert.match(differs,/Files differ.*Installer.*cias\/Aura.cia/s);
+    assert.doesNotMatch(differs,/Update available|Up to date/);
+    updates.files=[{label:'Aura',path:'3ds/Aura/Aura.3dsx',status:'same'}];
+    assert.match(reopen(),/Matches bundle/);
+    updates.files=[];
+    const flashUpdates=await screen('PICO','software');
+    assert.match(flashUpdates,/Update Centre.*Aura Lite.*Pico-Launcher.*DSpico.*USB bootloader/s);
+    assert.doesNotMatch(flashUpdates,/Luma3DS|GodMode9/);
+    updates.centre.reviewLauncher();
+    assert.equal(updates.software().picked,'aura-lite-signature');
+    const uf2=await screen('RPI-RP2');
+    assert.match(uf2,/Update Centre.*DSpico firmware.*Review firmware/s);
+    assert.doesNotMatch(uf2,/Homebrew on this card|Aura Lite|Luma3DS/);
+    updates.centre.reviewSystem();
+    assert.equal(updates.software().page,'main');
+    updates.rows=[
+      {title:'Example',slug:'installed',systems:['3DS'],ids:[12345],files:['Example.3dsx'],version:'1.2',categories:['utility']},
+      {title:'Example',slug:'staged',systems:['3DS'],ids:[],files:['Extra.cia'],categories:['utility']},
+    ];
+    updates.presence={id:'reviewed-card',files:['cias/staged-Extra.cia'],installed:[12345*256],menu:false};
+    const appList=reopen();
+    assert.match(appList,/Example.*HOME Menu · Catalog 1.2.*Review release/s);
+    updates.centre.openApp('staged');
+    assert.equal(updates.centre.read(),null);
+    updates.centre.openApp('installed');
+    const active=updates.centre.read();
+    assert.equal(active.app.slug,'installed');
+    assert.equal(active.presence.id,'reviewed-card');
+    active.onclose();
+    assert.equal(updates.centre.read(),null);
+    updates.slug='installed';
+    const focused=render(App,{props:{card:{path:path('N3DS'),report:softwareReport,volumes},view:'software'}}).body;
+    assert.match(focused,/Example.*Example.3dsx.*Check release &amp; review update/s);
+    assert.doesNotMatch(focused,/Refresh catalog|Extra.cia|Back up &amp; replace file/);
+    const requested=[];
+    updates.review=async args=>{requested.push(args);return {same:true}};
+    await updates.app.check();
+    assert.equal(requested.length,1);
+    assert.deepEqual(requested[0],{cardPath:softwareReport.card_path,wifi:null,linkKey:null,slug:'installed',
+      file:'Example.3dsx',model:'unknown',expectedId:'test-mount'});
+    updates.rows[0].requirements={'Example.3dsx':'new'};
+    const modelSpecific=render(App,{props:{card:{path:path('N3DS'),report:softwareReport,volumes},view:'software'}}).body;
+    assert.match(modelSpecific,/Target console model.*New 3DS only.*Choose your console model/s);
+    await updates.app.check();
+    assert.equal(requested.length,1);
+    updates.presence=null;
+    updates.slug='checkpoint';
+    updates.rows.push({title:'Checkpoint',slug:'checkpoint',systems:['3DS'],files:['Checkpoint.3dsx'],ids:[56789],categories:['utility']});
+    const offline=render(App,{props:{card:{path:path('N3DS'),report:softwareReport,volumes},view:'software'}}).body;
+    assert.doesNotMatch(offline,/Check release &amp; review update/);
+    assert.match(offline,/verify its identity/);
+    await updates.app.check();
+    assert.equal(requested.length,1);
+    // DS flashcarts have no 3DS ID. A successful scan still permits a DS file review.
+    updates.rows=[{title:'Cart utility',slug:'cart-util',systems:['DS'],ids:[],files:['Cart.nds'],categories:['utility']}];
+    updates.presence={id:'',files:['Homebrew/Cart.nds'],installed:[],menu:false};
+    updates.slug='cart-util';
+    const cart=await screen('PICO','software');
+    assert.match(cart,/Cart utility.*Homebrew\/Cart.nds.*Review release/s);
+    await updates.app.check();
+    assert.equal(requested.length,2);
+    assert.equal(requested[1].slug,'cart-util');
+    assert.equal(requested[1].file,'Cart.nds');
+    assert.equal(requested[1].cardPath,path('PICO'));
+    delete globalThis.__updates;
+    delete globalThis.__page;
+  }
   assert.match(software,/DS game support/);
   assert.doesNotMatch(await screen('PICO','software'),/DS game support/);
   assert.match(software,/Aura.*Homebrew.*2 of 6 essentials detected.*System setup/s);
@@ -494,7 +655,7 @@ try {
   assert.match(consoleView, /Add games/);
   assert.match(air, /Copy saves from a 3DS.*Secure Air Sync/s);
   assert.match(air, /Backdrop effect/);
-  assert.match(air, /Receive games and artwork/);
+  assert.match(air, /Open Secure Air Sync/);
   assert.doesNotMatch(air, /SD card|Library artwork|3DS Address|pairing code|UDP|HMAC|Push v2/i);
   assert.match(consoleView, /Manage covers/);
   assert.doesNotMatch(consoleView, /Sync library covers|Create a custom cover/);
@@ -522,7 +683,7 @@ try {
   assert.ok(titles.every(t => !inGroup(t,'games') || !inGroup(t,'homebrew')));
   assert.equal(titles.find(t => t.name === 'Mario Kart DS').save, 'Games/MarioKartDS.sav');
   assert.equal(titles.some(t => t.name === 'GodMode9.firm'), false);
-  assert.equal(receiverAddress(' 192.168.1.13 '), '192.168.1.13:5000');
+  assert.equal(receiverAddress(' 192.168.1.13 '), '192.168.1.13:5002');
   assert.equal(receiverAddress('169.254.1.1:5123'), '169.254.1.1:5123');
   for(const bad of ['console.local:5123','127.0.0.1:5000','1.2.3.4:5000','192.168.9.9:80','172.32.0.1:5000']) assert.equal(receiverAddress(bad),null);
   for (const bad of ['', ':5000', '192.168.500.1', 'host:0', 'host:90000', 'http://example.test', 'host/path']) {
@@ -537,15 +698,15 @@ try {
   assert.ok(!validSecureKey(testSecret.slice(0,-1)+'1'));
   assert.ok(mayContainPrivateDetails(testSecret));
   assert.ok(mayContainPrivateDetails('a'.repeat(64)));
-  assert.equal(codeDigits('012 345'), '012345');
-  assert.equal(codeDigits('1234567'), '');
-  assert.equal(codeDigits('123x456'), '');
+  assert.ok(!validSecureKey('123x456'));
+  assert.ok(!validSecureKey(testSecret.replace('0','U')));
+  assert.equal(secureAddress('192.168.1.50:5100'),'192.168.1.50:5100');
   assert.match(transferIssue('UnknownCommit', false).title, /before sending again/);
   {
   const files=['one.cia','two.nds','three.cia','four.nds','other.3ds'].map((name,index)=>({
     name,source:'/source/'+name,destination:'',bytes:4096,cia:name.endsWith('cia'),issue:index===4?'Cartridge image':null,
   }));
-  const airPlan={id:1,items:files,ignored:1,receiver:'192.168.1.12:5000',selected_card:null,available:null};
+  const airPlan={id:1,items:files,ignored:1,receiver:'192.168.1.12:5002',selected_card:null,available:null};
   const directPlan={...airPlan,receiver:null,selected_card:'/Volumes/N3DS',available:1e9};
   const q=makeQueue(directPlan);
   assert.deepEqual(q.map(r=>r.index),[1,3,0,2,4]);
@@ -556,17 +717,24 @@ try {
   assert.equal(eligibleCards([{detected_target:'unknown'},{detected_target:'dspico_uf2'},
     {detected_target:'nintendo_3ds',media_kind:'nvme'},{detected_target:'dspico_sd'}]).length,1);
   let actions;
-  function showBatch(plan){
-    globalThis.__batch={plan,capture: value=>actions=value};
+  function showBatch(plan,code=testSecret,address=plan.receiver??''){
+    globalThis.__batch={plan,code,address,capture: value=>actions=value};
     try{return render(GameTransfers,{props:{volumes:[],visible:true}}).body;}
     finally{delete globalThis.__batch}
   }
-  assert.match(showBatch(airPlan),/4 selected.*1 skipped.*Pairing code.*Send games/s);
+  const batchReview=showBatch(airPlan,'');
+  assert.match(batchReview,/4 selected.*1 skipped.*Pairing key.*Send games/s);
+  assert.doesNotMatch(batchReview,/Find 3DS|Pairing code|:5000/);
+  const readyBatch=showBatch(airPlan);
+  assert.match(readyBatch,/Change pairing key/);
+  assert.ok(!readyBatch.includes(testSecret));
+  assert.doesNotMatch(showBatch(directPlan),/Pairing key/);
   assert.match(showBatch(directPlan),/4 selected.*1 skipped.*Copy to card/s);
   const sent=[];
   let fail=true;
+  const keys=[];
   globalThis.__batchSend=async(id,index,code)=>{
-    assert.equal(id,1);sent.push(index);
+    assert.equal(id,1);sent.push(index);keys.push(code);
     if(fail&&index===3){fail=false;throw Error('Disconnected')}
     return code?{filename:files[index].name}:null;
   };
@@ -576,14 +744,19 @@ try {
   await actions.run();
   assert.deepEqual(sent,[1,3,3,0,2]);
   assert.ok(actions.read().finished);
-  sent.length=0;
-  showBatch(airPlan);
+  assert.ok(keys.every(key=>key===''));
+  sent.length=keys.length=0;
+  showBatch(airPlan,'123 456');
   await actions.run();
-  assert.deepEqual(sent,[1,3,0]);
-  assert.ok(actions.read().pause);
+  showBatch(airPlan,testSecret,'192.168.1.22');
   await actions.run();
+  assert.equal(sent.length,0);
+  showBatch(airPlan,testSecret,'192.168.1.12');
+  await actions.run();
+  assert.equal(actions.read().pause,false);
   assert.deepEqual(sent,[1,3,0,2]);
   assert.equal(actions.read().history.length,4);
+  assert.deepEqual(keys,Array(4).fill(testSecret));
   assert.equal(actions.read().code,'');
   globalThis.__batchSend=async()=>{throw Error('Timed out pushing')};
   showBatch(airPlan);
@@ -609,19 +782,23 @@ try {
     assert.equal(flow.read().file.kind, pack ? 'effect_json' : 'cia');
     flow.review();
     assert.equal(flow.read().step, 'console');
-    assert.match(transfer({...flow.read(), found:[]}), /No 3DS found/);
-    await flow.discover();
-    assert.equal(flow.read().address, '192.168.1.42:5000');
-    assert.match(transfer(flow.read()), /Six-digit pairing code/);
+    const consoleStep=transfer(flow.read());
+    assert.match(consoleStep,/Secure Air Sync.*Console address.*Pairing key/s);
+    assert.doesNotMatch(consoleStep,/Find my 3DS|Six-digit pairing code|:5000/);
+    flow.enterAddress('192.168.1.50');
     flow.enterCode('123 456');
-    flow.chooseReceiver('192.168.1.50:5000');
-    assert.equal(flow.read().digits, '');
-    flow.enterCode('012 345');
+    flow.review();
+    assert.equal(flow.read().step,'console');
+    flow.enterCode(testSecret);
+    flow.enterAddress('127.0.0.1');
+    flow.review();
+    assert.equal(flow.read().step,'console');
+    flow.enterAddress('192.168.1.50');
     flow.review();
     const review = transfer(flow.read());
     assert.match(review, /Review transfer/);
-    assert.match(review, /192.168.1.50:5000/);
-    assert.doesNotMatch(review, /012 345|012345/);
+    assert.match(review, /192.168.1.50:5002/);
+    assert.ok(!review.includes(testSecret));
     const sending = {...flow.read(), step:'sending'};
     assert.match(transfer(sending), /Preparing transfer/);
     assert.match(transfer(sending, {progress:{kind:'push', bytes_done:1, bytes_total:2}}), /50%/);
@@ -639,12 +816,14 @@ try {
   }
   for (const pack of [false,true]) {
     let single,attempts=0;
-    globalThis.__singleSend=async()=>{attempts++;throw Error(pack?'PartialPack':'UnknownCommit')};
+    let submitted;
+    globalThis.__singleSend=async(host,key)=>{submitted=[host,key];attempts++;throw Error(pack?'PartialPack':'UnknownCommit')};
     transfer({capture:a=>single=a});
     await single.choose(pack);
-    await single.discover();
-    single.enterCode('123456'); single.review();
+    single.enterAddress('192.168.1.12:5100');
+    single.enterCode(testSecret); single.review();
     await single.send();
+    assert.deepEqual(submitted,['192.168.1.12:5100',testSecret]);
     assert.equal(single.read().step,'failed');
     assert.equal(single.read().code,'');
     assert.match(transfer(single.read()),/I checked the destination/);

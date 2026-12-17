@@ -14,7 +14,7 @@ Run `npm ci` in `ui` if dependencies are missing, then `npm run preview:offline`
 | ARCHIVE | Check the same choices with files present. Expand Advanced for Identify card or console SD setup. |
 | EXTERNAL | Expand Other drives. A fixed drive has no card actions. |
 | RPI-RP2 | See USB firmware without SD library, player or backup actions. |
-| Air Sync | Choose a single file or a backdrop effect pack. Find a 3DS, enter a six-digit demo code and review the transfer. |
+| Air Sync | Choose a single file or a backdrop effect pack. Enter a private console address and test key to review the transfer. |
 | Library → Manage covers | Sync covers or prepare a custom cover for the selected card. |
 
 The browser simulates operations and does not persist card changes. The native app uses the existing device APIs and can write to real cards after confirmation.
@@ -57,6 +57,10 @@ Files & settings → Card tools contains diagnostics, storage checks, cleanup pr
 
 Keep interdependent system components in tested bundles. Make optional components individually selectable only if they have independent compatibility checks, a known file set, a recovery path and tests against the supported device profiles. Avoid exposing individual loader files or generating arbitrary combinations of system components.
 
+## Update Centre
+
+Open Software to review the connected card. A different file may be older or customised. Review its origin and destination before replacing it. The centre opens each component’s existing review flow. The installed homebrew list requires a completed scan and a compatible target. Lens releases are available independently of a mounted card. Checking a channel requires a build configured with a trusted feed and verification key. A previous signed package requires a separate rollback choice. Downloading leaves the running app in place.
+
 ## Profiles
 
 Selecting a player changes the view only. Check the live and saved copies of a title, inspect DS saves, or expand the card-wide backup section. DS transfers default to copy. Live 3DS switching and restoration take place in Aura on the console. Only a verified Aura v2 snapshot can be copied into an empty slot of a different player who does not own the live save. Moves archive the source after verification and are disabled for the live owner. Recovery journals or uncertain ownership block the transfer. Profile backups include matched DS files, stored 3DS snapshots and their manifests. Encrypted live saves with a unique match are included as console-bound archives. Unassigned files are available through Browse saves.
@@ -73,11 +77,13 @@ Choose a recovered save in Profiles, select a player and review the proposed sna
 
 ### Sync profiles
 
-Open Sync profiles in Profiles or Air Sync. Connect the Aura Lite flashcart through a reader. For Aura, choose the 3DS SD card or open Secure Air Sync on the console. Match the same player explicitly. Keep separate settings or copy one name, portrait and colour to both. A new player is a guest without a PIN. Existing PINs, owner flags, active players and system preferences stay local.
+Open Sync profiles in Profiles or Air Sync. Connect the Aura Lite flashcart through a reader. For Aura, choose the 3DS SD card or open Secure Air Sync on the console. Match the same player explicitly. Keep separate details or choose one name, avatar slot and colour for both. A new player is a guest without a PIN. Existing PINs, owner flags, shortcuts and active players stay local.
+
+Optionally copy the selected source’s theme, backdrop and language. Picture sharing is a separate choice and starts off, including for previously linked profiles. Confirming the picture writes a 32 × 32 opaque RGB555 thumbnail to both profiles. The Mac retains the source thumbnail. The receiving profile uses the new card picture in place of its previous local override. Backups and both cards can contain the shared picture. Anyone with access to them can see it. Leaving the option off skips both picture files. A previously shared picture tied to a different avatar slot stays hidden until its slot matches again.
 
 Lens combines the current history with the other player’s last sync on this Mac. Linking another player replaces the old link. Unlink removes the combined view without touching either history. Matching includes the profile ID and name, the console data folder identity and the flashcart mount path. Renaming a player or mounting under a different name can require linking again. Histories that had already been duplicated outside Lens may include overlapping activity.
 
-To copy progress, enable Compare DS saves. Lens checks the DS headers on both cards and skips ambiguous games. It compares standard .sav files for the owner and canonical profile saves for guests. Each game starts on Skip. You choose the direction for each copy. Review before continuing. Live 3DS and encrypted saves, legacy slots and game files are excluded. Stats are viewable in Lens and never written over the launchers’ own counters.
+To copy progress, enable Compare DS saves. Lens checks the DS headers on both cards and skips ambiguous games. It compares standard .sav files for the owner and canonical profile saves for guests. Start by choosing a direction or comparing identical saves. Tick **Track this game** for any games that should follow future progress. After a successful sync, Lens records their common content fingerprints on this Mac. Choose **Sync tracked games automatically this time** on a linked pair to copy tracked saves changed on only one side. This explicit action skips a second confirmation for safe changes. Both copies must exist and match in size. If both changed, one is missing or the pair cannot be verified, compare them manually. No deletion propagates. Uncheck tracking to stop future automatic selection for that game. The last common content matters, regardless of timestamp. Live 3DS and encrypted saves, legacy slots and game files are excluded. Stats are viewable in Lens and never written over the launchers’ own counters.
 
 ## Game transfers
 
@@ -85,7 +91,7 @@ Open **Library → Add games**, **Air Sync → Add games** or **Transfers**. In 
 
 - DS games go to `roms/nds`. They need a compatible DS loader. Base 3DS application packages go to `cias` on the console SD. Finish installation in Aura or FBI on the 3DS. Flashcarts accept DS games only.
 - Lens skips duplicates within a selection. On mounted cards it also checks destination names, exact file contents and installed 3DS title folders. Other paths, other filenames and remote installed titles may not be detected. Saves and source files stay untouched. Raw 3DS images, update, DLC and system packages are excluded.
-- Air Sync uses the existing Aura Receive screen and Push v2. Enter the pairing code at review and accept each file on the 3DS. When another file follows a CIA, handle the installation prompt before pressing Continue in Lens. A verified receipt confirms delivery only. The receiver controls installation and cleanup.
+- Open Secure Air Sync in Aura and accept each file on the 3DS. Installation of verified CIAs requires separate confirmation after closing the receiver. A receipt only confirms delivery.
 - Pause after the current file, retry a failed file or exclude it and continue. Check the console if its final receipt is missing. **Save & close** retains the queue. After restarting, Lens uses saved local source paths and the destination choice to prepare a fresh review. It never saves the pairing code or automatically starts sending. Cancel remaining or Clear all removes the draft without deleting files.
 - Select up to 1,000 candidate files in a folder tree of at most 20,000 entries and 24 levels. Hidden entries and links are skipped. Single themes, artwork and effect packs retain their separate Air Sync actions.
 
@@ -93,13 +99,19 @@ Open **Library → Add games**, **Air Sync → Add games** or **Transfers**. In 
 
 Both routes use the same Rust review and queue. Lens uses the pinned [Tau Omega engine](../vendor/tau-omega/README.md) for type resolution, header detection, layout, path validation, streaming SHA-256 and reconciliation. The local adapter checks format and hardware compatibility. It does not open Omega’s database. Tauri retains the reviewed plan, accepts only the plan ID and row number for execution, and serializes writes per destination. Staged card writes are verified before exclusive promotion. A partial batch never rolls back earlier verified files.
 
+### Using both cards
+
+In Sync profiles, compare DS saves and expand the matching games summary. This includes games without saves. Lens lists console-only and flashcart-only games, duplicate copies, and different header revisions separately. It reads both cards through two Mac readers or through Secure Air Sync and one flashcart reader. The 3DS radio alone does not provide flashcart access.
+
+In Help & diagnostics, compare the standalone AuraProbe result with the result from the updated bridge. A stable DSpico result can enable a limited on-device comparison in DS mode. Read-only results never authorize a save write or establish support in 3DS mode.
+
 ## Air Sync
 
 ### Encrypted sessions
 
-On the updated 3DS app, open **Installer → Receive → Open Secure Air Sync**. In Lens, enter the console address and temporary 26-character key for the operation. Spaces and dashes are optional. The default port is 5002. Keep the screen open for the entire transfer. Press B to close it. A session lasts up to 15 minutes. A new session requires a fresh key. Treat the key as private and keep it out of screenshots and reports.
+On the updated 3DS app, open **Installer → Air Sync → Open Secure Air Sync**. In Lens, enter the console address and temporary 26-character key for the operation. Spaces and dashes are optional. The default port is 5002. Keep the screen open for the entire transfer. Press B to close it. Pairing lasts up to 15 minutes. An approved game or asset can finish after the pairing window closes. A new session requires a fresh key. Treat the key as private and keep it out of screenshots and reports. Choose **Verify and reuse key** to share it between tasks in memory for up to 15 minutes. On the next task choose **Use session**. **Clear shared key** clears the reusable copy. Close the receiver on the console to revoke access for all tasks immediately.
 
-- **Sync profiles** compares player data and the saves you select with the flashcart in your Mac. Review the direction for each save. There is no unattended sync.
+- **Sync profiles** compares player data and the saves you select with the flashcart in your Mac. Start each sync yourself. Tracked games can copy automatically during that sync.
 - **Copy saves from a 3DS** is a read-only backup. Wireless inventory omits the private library index, so some titles show IDs. Encrypted Nintendo saves remain bound to the console.
 - **Homebrew** checks hardware generation and available bytes on the 3DS. A new file needs room alongside the original plus a 128 MiB reserve. A CIA still needs additional space for installation. Lens rechecks before writing. On interruption, reconnect and review recovery before installing again.
 - **Shortcuts** reads supported menu and button settings. The flashcart requires its own reader.
@@ -108,14 +120,14 @@ For writes, Lens verifies the console identity and staged content. Prior version
 
 ### Game and file delivery
 
-The separate six-digit Push v2 flow uses authenticated receipts. It does not provide the encrypted profile session. If a final receipt is missing, check the destination before confirming. Both the single-file guide and game queue remember an uncertain delivery across restarts. Acknowledging a warning never resends a file.
+Games and artwork use the same encrypted receiver as profiles. Update Aura before transferring. Lens will not fall back to the old six-digit protocol. If a final receipt is missing, check the destination before confirming. Both the single-file guide and game queue remember an uncertain delivery across restarts. Acknowledging a warning never resends a file.
 
 For individual themes, images and effect packs, Air Sync also sends files from this Mac to a Nintendo 3DS. A mounted card is optional and is never the wireless destination. The initial choices open the system picker. Canceling keeps the workbench open. Local checks cover supported types, file size, wire filenames and effect assets.
 
 | Stage | Action and result |
 | --- | --- |
-| Console | Open Aura → Installer → Receive → Receive games and artwork. Search only on request. Check the single result or select among matches. Use manual entry when needed. |
-| Pairing | Enter the six digits on the selected console. Changing the address clears the code. A saved address is available only through manual entry. |
+| Console | Open Aura → Installer → Air Sync → Open Secure Air Sync. |
+| Pairing | Enter the current temporary key. Optional address bookmarks store up to eight private addresses on this Mac. Changing the address clears the entered key. Addresses may change or be reused, so always check the console. |
 | Review | Check the selection, total size and destination. Back preserves the choice. Only Send to 3DS requests approval on the console. |
 | Transfer | Tap Accept on the 3DS. Progress reflects the current file. Keep the receiver open for all files in an effect pack. |
 | Result | Verified transfers appear in the session history. Installation requires separate console confirmation. If the result is uncertain, check the console before retrying. |

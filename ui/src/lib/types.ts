@@ -781,6 +781,7 @@ export interface QuarantinedSaveEntry {
 }
 
 export interface ProfileInventoryItem {
+  portrait?: import('./portableIdentity').Portrait | null;
   profile: UserProfile;
   playtime_entries: number;
   playtime?: { id: string; playCount: number; playMinutes: number }[];

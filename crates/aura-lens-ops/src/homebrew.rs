@@ -495,7 +495,7 @@ pub async fn prepare(
     }
     let mut remote = None;
     let mount = if wifi.is_none() {
-        Some(batch::mount(root)?)
+        Some(batch::reviewed_mount(root, expected_id.as_deref())?)
     } else {
         None
     };
@@ -962,6 +962,9 @@ mod tests {
         fs::write(root.join("luma/config.ini"), b"[boot]").unwrap();
         fs::write(root.join("boot.firm"), b"Luma3DS v13.5").unwrap();
         assert_eq!(target(root).unwrap(), DeviceTarget::Nintendo3ds);
+        let token = aura_lens_core::inspect::root_token(root).unwrap();
+        assert!(batch::reviewed_mount(root, Some(&token)).is_ok());
+        assert!(batch::reviewed_mount(root, None).is_err());
         let source = journal.path().join("demo.3dsx");
         let before = b"3DSXold";
         let after = b"3DSXnew";
@@ -1017,6 +1020,7 @@ mod tests {
         fs::write(root.join("luma/config.ini"), b"[boot]").unwrap();
         fs::write(root.join("boot.firm"), b"Luma3DS v13.5").unwrap();
         assert_eq!(target(root).unwrap(), DeviceTarget::Nintendo3ds);
+        assert!(batch::reviewed_mount(root, Some(&token)).is_err());
         assert!(
             pending
                 .apply(root, "ok", journal.path(), None)

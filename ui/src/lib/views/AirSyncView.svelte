@@ -1,9 +1,11 @@
 <script lang="ts">
   import { tick } from 'svelte';
   import {pendingReceipt, acknowledgeReceipt, awaitReceipt} from '../receipt';
-  import { discover3dsReceivers, pickFolder, pickPushFile, previewTransfer, pushEffectPackTo3ds, pushFileTo3ds } from '../api';
-  import { labels, codeDigits, receiverAddress, transferIssue } from '../transfer';
-  import { formatBytes, type Discovered3ds, type ProgressEvent, type PushReport, type TransferPreview } from '../types';
+  import { pickFolder, pickPushFile, previewTransfer, pushEffectPackTo3ds, pushFileTo3ds } from '../api';
+  import { labels, validSecureKey, secureAddress, transferIssue } from '../transfer';
+  import { formatBytes, type ProgressEvent, type PushReport, type TransferPreview } from '../types';
+  import {sharedAir,clearAir} from '../airSession';
+  import AirPairing from '../ui/AirPairing.svelte';
   import Icon from '../ui/Icon.svelte';
   import Shortcuts from './Shortcuts.svelte';
   import ProfileSync from './ProfileSync.svelte';
@@ -14,6 +16,7 @@
   import Spinner from '../ui/Spinner.svelte';
 
   type Step = 'choose' | 'console' | 'review' | 'sending' | 'failed' | 'complete';
+  let pairOpen=$state(false),pairHost=$state(''),pairKey=$state('');
   let store=$state(false),shortcuts=$state(false);
   let {volumes=[],onRefresh,onGames,onChanged, copying = $bindable(false), guided = $bindable(false), history = $bindable([]), progress = $bindable(null) }: {
     volumes?:VolumeInfo[]; onRefresh?:()=>void|Promise<void>; onGames?:()=>void; onChanged?:()=>void; copying?:boolean;
@@ -22,30 +25,23 @@
     progress?: ProgressEvent | null;
   } = $props();
 
+  $effect(()=>{if($sharedAir||step!=='choose'||store||shortcuts){pairKey='';pairOpen=false}});
   let step = $state<Step>('choose');
   let heading = $state<HTMLElement>();
   let checking = $state(false);
   let fileError = $state('');
   let file = $state<(TransferPreview & { path: string; name: string }) | null>(null);
-  let manual = $state(false);
   let address = $state('');
   let code = $state('');
-  let finding = $state(false);
-  let found = $state<Discovered3ds[] | null>(null);
-  let searchError = $state('');
   let failure = $state('');
   let sent = $state<PushReport[]>([]);
-  let searchId = 0;
-  const endpoint = $derived(receiverAddress(address));
-  const digits = $derived(codeDigits(code));
-  const receiver = $derived(!manual && found?.find(d => d.ip + ':' + d.tcp_port === endpoint));
-  const consoleName = $derived(receiver ? receiver.model : 'Nintendo 3DS');
+  const endpoint = $derived(secureAddress(address));
+  const paired = $derived(!!endpoint && validSecureKey(code));
   const current = $derived(step === 'sending' && progress?.kind === 'push' ? progress : null);
   const bytes = $derived(current?.bytes_done ?? 0);
   const total = $derived(current?.bytes_total ?? 0);
   const pct = $derived(total ? Math.min(100, Math.floor(100 * bytes / total)) : 0);
   const sprites = $derived(file?.effect?.sprite_paths ?? []);
-  const storageKey = 'aura-lens:3ds-host-port';
 
   async function go(to: Step) {
     step = to;
@@ -57,10 +53,8 @@
 
   function leave() {
     if (step === 'sending' || checking) return;
-    searchId++;
-    finding = manual = false;
-    address = code = searchError = failure = fileError = '';
-    found = file = null;
+    address = code = failure = fileError = '';
+    file = null;
     sent = [];
     void go('choose');
   }
@@ -73,6 +67,9 @@
       const path = pack ? await pickFolder('Choose the effect folder containing effect.json') : await pickPushFile();
       if (!path) return;
       const preview = await previewTransfer(path);
+      if(preview.kind==='effect_sprite'&&!/^.+__.+\.png$/i.test(path.split('/').pop()||'')){
+        fileError='Choose the whole effect folder or use the filename effect_id__sprite.png.';return;
+      }
       file = { ...preview, path, name: preview.effect?.name || path.split('/').pop() || path };
       void go('console');
     } catch (e) {
@@ -82,46 +79,14 @@
     }
   }
 
-  function chooseReceiver(value: string) {
-    address = value;
-    code = '';
-  }
-
-  function useManual(value: boolean) {
-    manual = value;
-    chooseReceiver('');
-    if (manual) {
-      try { address = localStorage.getItem(storageKey) ?? ''; } catch { /* Optional preference. */ }
-    }
-  }
-
-  async function discover() {
-    if (finding || step !== 'console') return;
-    const id = ++searchId;
-    finding = true;
-    found = null;
-    searchError = '';
-    useManual(false);
-    try {
-      const results = await discover3dsReceivers();
-      if (id !== searchId) return;
-      found = results.filter(d => receiverAddress(d.ip + ':' + d.tcp_port));
-      if (found.length === 1) chooseReceiver(found[0].ip + ':' + found[0].tcp_port);
-    } catch (e) {
-      if (id === searchId) searchError = e instanceof Error ? e.message : String(e);
-    } finally {
-      if (id === searchId) finding = false;
-    }
-  }
-
   function review() {
-    if (!$pendingReceipt && step === 'console' && endpoint && digits && !finding && file) void go('review');
+    if (!$pendingReceipt && step === 'console' && paired && file) void go('review');
   }
 
   async function send() {
-    if ($pendingReceipt || step !== 'review' || !file || !endpoint || !digits) return;
+    if ($pendingReceipt || step !== 'review' || !file || !endpoint || !paired) return;
     const dest = endpoint;
-    const pairing = digits;
+    const pairing = code;
     code = failure = '';
     progress = null;
     void go('sending');
@@ -132,7 +97,6 @@
         : [await awaitReceipt('file', () => pushFileTo3ds(dest, pairing, selection.path))];
       sent = reports;
       history = [...reports, ...history].slice(0, 8);
-      try { localStorage.setItem(storageKey, dest); } catch { /* Optional preference. */ }
       void go('complete');
     } catch (e) {
       failure = e instanceof Error ? e.message : String(e);
@@ -144,7 +108,7 @@
 {#snippet instructions()}
   <div class="instructions">
     <strong>On your 3DS</strong>
-    <p>In Aura, go to <b>Installer → Receive → Receive games and artwork</b>. Keep that screen open.</p>
+    <p>In Aura, go to <b>Installer → Air Sync → Open Secure Air Sync</b>. Keep that screen open.</p>
   </div>
 {/snippet}
 
@@ -155,6 +119,7 @@
       <div>
         <strong title={file.path}>{file.name}</strong>
         <small>{labels[file.kind]} · {formatBytes(file.total_bytes)}</small>
+        {#if file.kind==='effect_sprite'}<small>Temporary sprite. Send the matching effect before closing Air Sync.</small>{/if}
         {#if file.effect}<small>{file.effect.layer_count} layers · {sprites.length + 1} {sprites.length ? 'files' : 'file'}</small>{/if}
       </div>
     </div>
@@ -178,6 +143,14 @@
         <button disabled={checking||copying} onclick={()=>shortcuts=true}><Icon name="gamepad" size={19}/> Shortcuts</button>
       </div>
       <p>Sync players, manage homebrew or send files to your 3DS.</p>
+      {#if $sharedAir}
+        <div class="quick"><span>{$sharedAir.info} · {$sharedAir.host}</span><button onclick={clearAir}>Clear shared key</button></div>
+      {:else}
+        <button class="link" disabled={copying||checking} aria-expanded={pairOpen} onclick={()=>{pairOpen=!pairOpen;pairKey=''}}><Icon name="wifi"/>{pairOpen?'Close pairing':'Pair once for multiple tasks'}</button>
+        {#if pairOpen}
+          <AirPairing bind:address={pairHost} bind:code={pairKey} disabled={checking||copying}/>
+        {/if}
+      {/if}
     </header>
     {#if $pendingReceipt}
       <div class="notice warn" role="alert">
@@ -253,60 +226,22 @@
         {#if step === 'console'}
           <section class="left">
             <img class="console" src="/devices/console.svg" alt="" />
-            {@render instructions()}
             <p>Your Mac and 3DS need to be on the same Wi‑Fi network.</p>
           </section>
           <section>
-            <h1 tabindex="-1" bind:this={heading}>Choose your 3DS</h1>
+            <h1 tabindex="-1" bind:this={heading}>Pair your 3DS</h1>
             {@render fileSummary()}
-            {#if !manual}
-              <button class:primary={!endpoint} class:secondary={!!endpoint} disabled={finding} onclick={discover}>
-                {#if finding}<Spinner /> Looking for consoles…{:else}<Icon name="wifi" size={19}/> {found || searchError ? 'Search again' : 'Find my 3DS'}{/if}
-              </button>
-              <div role="status">
-                {#if searchError}
-                  <p class="warning">Couldn’t search the network. Check your connection or enter the address manually.</p>
-                  <details><summary>Technical details</summary>{searchError}</details>
-                {:else if found && !found.length}
-                  <p class="warning">No 3DS found. Check the receive screen and Wi-Fi network, then search again.</p>
-                {:else if found}
-                  <p>{found.length === 1 ? 'One console found. Check its address.' : 'Choose the address shown on your console.'}</p>
-                {/if}
-              </div>
-              {#each found ?? [] as console}
-                {@const addr = console.ip + ':' + console.tcp_port}
-                <button class="receiver" aria-pressed={address === addr} onclick={() => chooseReceiver(addr)}>
-                  <strong>{console.model}</strong><small>{addr}</small>
-                  {#if address === addr}<Icon name="check-circle" size={20}/>{/if}
-                </button>
-              {/each}
-            {:else}
-              <label for="address">Console address</label>
-              <input id="address" type="text" autocomplete="off" spellcheck="false" placeholder="192.168.1.42:5000"
-                bind:value={address} oninput={() => code = ''} aria-describedby="address-help" />
-              <p id="address-help" class:warning={address && !endpoint}>{address && !endpoint ? 'Enter a valid address and optional port.' : 'Use the address shown in Aura. The default port is 5000.'}</p>
-            {/if}
-            <button class="link switch" disabled={finding} onclick={() => useManual(!manual)}>
-              {manual ? 'Search over Wi-Fi instead' : 'Enter address manually'}
-            </button>
-            {#if endpoint}
-              <form onsubmit={(e) => { e.preventDefault(); review(); }}>
-                <label for="code">Six-digit pairing code</label>
-                <div class="pair">
-                  <input id="code" type="text" inputmode="numeric" spellcheck="false" autocomplete="off"
-                    placeholder="000 000" bind:value={code} aria-describedby="code-help" />
-                  <button type="submit" class="primary" disabled={!digits}>Review <Icon name="arrow-right" /></button>
-                </div>
-                <p id="code-help" class:warning={code.length >= 6 && !digits}>{code.length >= 6 && !digits ? 'Enter all six digits shown on your 3DS.' : 'Find this code below the address on your 3DS.'}</p>
-              </form>
-            {/if}
+            <AirPairing bind:address bind:code disabled={checking || !!$pendingReceipt}/>
+            <div class="actions">
+              <button class="primary" disabled={!paired || !!$pendingReceipt} onclick={review}>Review <Icon name="arrow-right" /></button>
+            </div>
           </section>
         {:else if step === 'review'}
           <section class="left">
             <img class="console" src="/devices/console.svg" alt="" />
             <h2>Accept on your 3DS</h2>
             <p>After you send, check the filename and size on your console, then tap <b>Accept</b>.</p>
-            {#if file.kind === 'cia'}<p>You’ll confirm installation separately on the console.</p>{/if}
+            {#if file.kind === 'cia'}<p>After the transfer, close Secure Air Sync and confirm installation in Aura.</p>{/if}
             {#if sprites.length}<p>Accept each sprite and the effect file as they arrive.</p>{/if}
           </section>
           <section>
@@ -319,11 +254,11 @@
               </details>
             {/if}
             <div class="item destination"><Icon name="wifi" size={26} />
-              <div><strong>{consoleName}</strong><small>{endpoint}</small></div>
+              <div><strong>Nintendo 3DS</strong><small>{endpoint}</small></div>
             </div>
             <div class="actions">
               <button class="link" onclick={() => go('console')}><Icon name="arrow-left" />Back</button>
-              <button class="primary" disabled={!!$pendingReceipt} onclick={send}>Send to 3DS <Icon name="arrow-right" /></button>
+              <button class="primary" disabled={!paired || !!$pendingReceipt} onclick={send}>Send to 3DS <Icon name="arrow-right" /></button>
             </div>
           </section>
         {:else}
@@ -331,7 +266,7 @@
             {#if step === 'sending'}
               <div class="symbol"><Spinner size={34} /></div>
               <h1 tabindex="-1" bind:this={heading} aria-live="polite">{!total ? 'Preparing transfer' : bytes < total ? 'Sending to your 3DS' : 'Waiting for confirmation'}</h1>
-              <p>{file.name} → {consoleName} · {endpoint}</p>
+              <p>{file.name} → Nintendo 3DS · {endpoint}</p>
               {#if total}
                 <progress aria-label="Current file" value={bytes} max={total}></progress>
                 <small>{formatBytes(bytes)} of {formatBytes(total)} · {pct}%</small>
@@ -342,7 +277,7 @@
               <div class="symbol warning"><Icon name="warning" size={36}/></div>
               <h1 tabindex="-1" bind:this={heading}>{issue.title}</h1>
               <p role="alert">{issue.hint}</p>
-              <p>{file.name} → {consoleName} · {endpoint}</p>
+              <p>{file.name} → Nintendo 3DS · {endpoint}</p>
               {#if sprites.length}<p>Some sprites may already have arrived. Check the console before retrying.</p>{/if}
               <details><summary>Technical details</summary>{failure}</details>
               <div class="actions">
@@ -356,9 +291,9 @@
             {:else}
               <div class="symbol"><Icon name="check-circle" size={44} /></div>
               <h1 tabindex="-1" bind:this={heading}>Transfer verified</h1>
-              <p>{consoleName} confirmed receipt of <b>{file.name}</b>.</p>
+              <p>Your 3DS confirmed receipt of <b>{file.name}</b>.</p>
               <small>{sent.length} {sent.length === 1 ? 'file' : 'files'} · {formatBytes(sent.reduce((sum, r) => sum + r.bytes_sent, 0))} · {endpoint}</small>
-              {#if file.kind === 'cia'}<p>Confirm installation on your 3DS when ready.</p>{/if}
+              {#if file.kind === 'cia'}<p>Close Secure Air Sync and confirm installation in Aura.</p>{/if}
               <button class="primary" onclick={leave}>Send another <Icon name="arrow-right" /></button>
             {/if}
           </section>
@@ -397,7 +332,7 @@
   .shelf small {color:#465650;font-size:12px;margin-bottom:clamp(14px,2.5vh,28px)}
   .shelf b {display:flex;align-items:center;gap:12px;background:var(--action);color:white;margin-top:auto;padding:11px 20px;font-size:15px;font-weight:600;border-radius:10px}
   .shelf button:hover:not(:disabled) {box-shadow:inset 0 0 0 2px var(--action)}
-  .inline,.tip,.history summary,.item,.flow header,.flow header small,.actions,.pair,.flow li {display:flex;align-items:center;gap:12px}
+  .inline,.tip,.history summary,.item,.flow header,.flow header small,.actions,.flow li {display:flex;align-items:center;gap:12px}
   .tip {gap:20px;padding:18px 0 26px}
   .tip img {width:86px}
   .instructions strong {font-size:19px}
@@ -435,25 +370,11 @@
   .item div {min-width:0}
   .destination {padding-top:6px}
   .destination div {margin-left:8px}
-  .primary,.secondary,.receiver {min-height:46px;padding:11px 20px;border-radius:10px;font-size:15px}
+  .primary {min-height:46px;padding:11px 20px;border-radius:10px;font-size:15px}
   .primary {background:var(--accent-solid);color:var(--accent-on-solid)}
-  .secondary {background:var(--bg-btn)}
-  .receiver {width:100%;margin:4px 0;justify-content:start;border:1px solid var(--border);font-size:14px;text-align:left;flex-wrap:wrap}
-  .receiver strong {flex:1;min-width:100px;font-size:15px}
-  .receiver small {margin-top:0}
-  .receiver[aria-pressed=true] {border-color:var(--accent);background:var(--accent-soft-bg);color:var(--accent)}
   .primary:hover:not(:disabled) {background:#d6ffe5}
-  .secondary:hover:not(:disabled),.receiver:hover {background:var(--bg-hover)}
-  .switch {display:flex;margin-top:6px;font-size:14px;color:var(--text-secondary)}
   .flow details {color:var(--text-secondary);margin:8px 0 22px}
   .flow details summary {font-weight:600}
-  .flow label {font-weight:600;font-size:15px;display:block;margin:12px 0 10px}
-  .flow input {width:100%;min-width:0;height:48px;color:white;font:500 16px ui-monospace,Menlo,monospace;border-radius:9px;padding:0 15px;border-color:#78968d}
-  .flow input::placeholder {color:#93aaa2}
-  .flow .pair input {font-size:20px;letter-spacing:.14em;flex:1 1 152px;width:auto}
-  .pair button {flex:none;white-space:nowrap;min-height:48px}
-  .pair {flex-wrap:wrap}
-  .flow form p,#address-help {font-size:14px}
   .flow .warning {color:#ffcb98}
   .actions {justify-content:space-between;margin-top:25px;flex-wrap:wrap}
   .outcome {grid-column:1/-1;width:min(100%,550px);text-align:center;margin:3vh auto}

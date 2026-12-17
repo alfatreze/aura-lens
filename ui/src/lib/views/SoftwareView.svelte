@@ -1,4 +1,5 @@
 <script lang="ts">
+  import UpdateCentre from './UpdateCentre.svelte';
   import DsSupport from './DsSupport.svelte';
   import SoftwareArt from '../ui/SoftwareArt.svelte';
   import CommunityView from './CommunityView.svelte';
@@ -31,7 +32,7 @@
   const warning=$derived(safetyNoticeForTarget(report.target));
   const checkable=$derived(consoleSD && report.is_3ds_card && report.cfw==='luma3ds');
   const apps=essentials.map(a=>a[1]);
-  let page=$state<'main'|'apps'|'system'>('main');
+  let page=$state<'main'|'apps'|'system'|'updates'>('main');
   const canBrowse=$derived(!usb && report.detected_target!=='unknown');
   const hub=$derived(page==='main' && canBrowse);
   let top=$state<HTMLDivElement>();
@@ -90,6 +91,12 @@
       return 'Detected';
     }
     if(p.id==='finalize-refresh')return report.has_finalize_script?'Finish on 3DS':'Review guide';
+    if(p.id==='aura-3ds-signature'){
+      if(status?.aura_outdated_files.length)return 'Files differ';
+      if(status?.aura_3dsx_matches && status.aura_cia_matches && status.aura_twl_bridge_matches)return 'Files match';
+      if(report.has_aura_cia_staged&&!installed(p))return 'Installer on card';
+      return installed(p)?'Detected':'Review';
+    }
     if(p.updateAvailable)return 'Update available';
     if(p.isUpToDate)return 'Files match';
     if(installed(p))return 'Installed';
@@ -103,7 +110,7 @@
   }
   $effect(()=>{
     const path=report.card_path;
-    softwareStatusRefreshKey; refresh;
+    report.root_token; softwareStatusRefreshKey; refresh;
     status=null; checkError=false;
     checking=checkable;
     if(!checkable)return;
@@ -117,14 +124,24 @@
 
 <div class="software view-enter" bind:this={top}>
   {#if page!=='main'}
-    <button class="link" disabled={busy} onclick={()=>go('main')}><Icon name="arrow-left"/>Software</button>
+    <button class="link" disabled={busy||auraBusy} onclick={()=>go('main')}><Icon name="arrow-left"/>Software</button>
   {/if}
-  {#if page==='apps'}
+  {#if page==='updates'}
+    {#key report.root_token}
+      <UpdateCentre {report} {inventory} {plans} {aura} {system} {status} {checking}
+        disabled={auraBusy} bind:busy {onChanged} revision={softwareStatusRefreshKey}
+        refreshStatus={()=>refresh++} review={(id)=>picked=id} openSystem={()=>go(usb?'main':'system')}/>
+    {/key}
+    {#if auraResultMessage}<div class="notice success" role="status">{auraResultMessage}</div>{/if}
+    {#if auraResultError}<div class="notice danger" role="alert">{auraResultError}</div>{/if}
+  {:else if page==='apps'}
     <CommunityView {report} {inventory} bind:busy {onChanged}/>
   {:else}
   <header>
     <h2>{usb?'Review firmware':hub?'Software':consoleSD?'System setup':'Startup software'}</h2>
-    {#if checkable && !hub}
+    {#if hub||usb}
+      <Button disabled={busy||auraBusy} onclick={()=>go('updates')}><Icon name="download" size={16}/>Update Centre</Button>
+    {:else if checkable}
       <Button variant="ghost" loading={checking} disabled={auraBusy} onclick={()=>refresh++}>
         {#if !checking}<Icon name="refresh"/>{/if}{checking?'Checking versions…':'Check for updates'}
       </Button>
@@ -222,7 +239,10 @@
       {:else if current.id==='aura-3ds-signature'}
         <div class="intro"><span class="art"><SoftwareArt kind="launcher" native={iconFor('Aura')}/></span><div><strong>{description(current)}</strong><p>Choose a player, browse the library and keep separate progress in supported games.</p></div></div>
         <p>Copy Aura, its installer and the DS bridge from this Mac. Open Aura in Homebrew Launcher or finish the HOME Menu installation on the 3DS.</p>
-        {#if status}<p>{status.aura_detail}</p>{/if}
+        {#if status?.aura_outdated_files.length}
+          <p>These files differ from the Lens bundle and could be newer or customized. Review them before replacing them.</p>
+          <p class="mono">{status.aura_outdated_files.join(' · ')}</p>
+        {/if}
       {:else if current.id==='aura-lite-signature'}
         <p>Use Lumen in Startup to manage Aura Lite and choose which menu opens on your DS.</p>
       {:else}

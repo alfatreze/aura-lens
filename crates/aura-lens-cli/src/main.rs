@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod secure_key;
+
 use aura_lens_core::{
     BootHotkey, BootWithoutSdResult, ConsoleCheckInput, ConsoleModel, DeviceTarget,
     MigrationPhaseId, Region, ResolvedArtifact, ShellFamily, build_migration_plan, inspect_card,
@@ -26,9 +28,9 @@ USAGE:
   aura-lens setup-switcher <card_path> <dspico|m3ds>
   aura-lens loaders <card_path> [--switch <id>] [--json]
   aura-lens flash-uf2 <uf2_volume>
-  aura-lens discover
-  aura-lens push <3ds_ip[:5000]> <file_path> --code <6-digits>
-  aura-lens push-effect <3ds_ip[:5000]> <effect_dir_or_json> --code <6-digits>
+  aura-lens push <3ds_ip[:5002]> <file_path>
+  aura-lens push-effect <3ds_ip[:5002]> <effect_dir_or_json>
+    Both commands read the 26-character Secure Air Sync key from standard input.
   aura-lens health <card_path> [--sweep] [--json]
   aura-lens saves <card_path> [--json]
   aura-lens compile-art <card_path> --code <GAMEID> --front <png_or_https_url> [--spine <path>] [--back <path>]
@@ -409,77 +411,37 @@ fn main() {
                 process::exit(1);
             }
         }
-        "discover" => {
-            match push::discover_3ds_receivers(std::time::Duration::from_millis(1200)) {
-                Ok(found) if found.is_empty() => {
-                    println!("No open Aura 3DS Receive sheets responded on UDP 5001.");
-                }
-                Ok(found) => {
-                    for d in found {
-                        println!("{}:{} ({})", d.ip, d.tcp_port, d.model);
-                    }
-                }
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    process::exit(1);
-                }
-            }
-        }
-        "push" => {
-            let (Some(host_arg), Some(file_arg)) = (args.get(1), args.get(2)) else {
-                print_help();
+        "push" | "push-effect" => {
+            let [command, host, file] = args.as_slice() else {
+                eprintln!("Supply only the console address and the file or pack path. Enter the key at the prompt.");
                 process::exit(2);
             };
-            let code_arg = args
-                .windows(2)
-                .find(|w| w[0] == "--code")
-                .map(|w| w[1].as_str())
-                .unwrap_or("");
-            if !push::is_valid_pairing_code(code_arg) {
-                eprintln!("Error: Missing or invalid --code <6-digits> shown on the 3DS Receive sheet.");
+            let path = Path::new(file);
+            let host = push::normalize_host_port(host).unwrap_or_else(|e| {
+                eprintln!("{e}");
                 process::exit(2);
-            }
-            match push::push_file_to_3ds(host_arg, code_arg, Path::new(file_arg), |done, total| {
+            });
+            let key = secure_key::read().unwrap_or_else(|e| {
+                eprintln!("{e}");
+                process::exit(2);
+            });
+            let progress = |done, total| {
                 if done == total {
-                    println!("Uploaded {done}/{total} bytes — verifying SHA-256 on Aura 3DS...");
+                    println!("Sent {total} bytes. Waiting for verification on the 3DS…");
                 }
-            }) {
-                Ok(rep) => {
-                    println!(
-                        "Pushed {} ({:?}, {} bytes, sha256={}) -> {} [{}]",
-                        rep.filename, rep.kind, rep.bytes_sent, rep.sha256_hex, rep.host_port, rep.server_ack
-                    );
-                }
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    process::exit(1);
-                }
-            }
-        }
-        "push-effect" => {
-            let (Some(host_arg), Some(fx_arg)) = (args.get(1), args.get(2)) else {
-                print_help();
-                process::exit(2);
             };
-            let code_arg = args
-                .windows(2)
-                .find(|w| w[0] == "--code")
-                .map(|w| w[1].as_str())
-                .unwrap_or("");
-            if !push::is_valid_pairing_code(code_arg) {
-                eprintln!("Error: Missing or invalid --code <6-digits> shown on the 3DS Receive sheet.");
-                process::exit(2);
-            }
-            match push::push_effect_pack_v2(host_arg, code_arg, Path::new(fx_arg), |done, total| {
-                if done == total {
-                    println!("Uploaded {done}/{total} bytes...");
-                }
-            }) {
-                Ok(reps) => {
-                    for rep in reps {
+            let result = if command == "push-effect" {
+                push::push_effect_pack(&host, &key, path, progress)
+            } else {
+                push::push_file_to_3ds(&host, &key, path, progress).map(|report| vec![report])
+            };
+            drop(key);
+            match result {
+                Ok(reports) => {
+                    for report in reports {
                         println!(
-                            "Pushed effect asset {} ({:?}, {} bytes) -> {} [{}]",
-                            rep.filename, rep.kind, rep.bytes_sent, rep.host_port, rep.server_ack
+                            "Received {} ({:?}, {} bytes) on {} [{}]",
+                            report.filename, report.kind, report.bytes_sent, report.host_port, report.server_ack
                         );
                     }
                 }

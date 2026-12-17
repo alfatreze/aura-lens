@@ -1,4 +1,5 @@
 <script lang="ts">
+  import AirPairing from '../ui/AirPairing.svelte';
   import {secureAddress, validSecureKey} from '../transfer';
   import { scanSaves, identifySave, type Save } from '../consoleSaves';
   import { formatBytes, type ProfilesInventory } from '../types';
@@ -62,14 +63,9 @@
 
 <Modal {open} locked={busy} title={cardPath?'3DS saves on this card':'Copy saves over Wi-Fi'} onclose={close}>
   {#if !cardPath}
-    <p>Open Secure Air Sync in Aura on your 3DS. Keep that screen open until the backup finishes. Lens reads your saves over an encrypted connection and leaves the originals on the console.</p>
+    <p>Lens reads your saves over an encrypted connection and leaves the originals on the console.</p>
     <form onsubmit={event=>{event.preventDefault();if(!loading&&!busy&&ready)void scan();}}>
-      <label>Console address
-        <input placeholder="192.168.1.25:5002" autocomplete="off" spellcheck="false" bind:value={address} disabled={loading||busy} oninput={clearSelection}/>
-      </label>
-      <label>Pairing key
-        <input type="password" placeholder="26 characters" autocomplete="off" spellcheck="false" bind:value={pairingKey} disabled={loading||busy} oninput={clearSelection}/>
-      </label>
+      <AirPairing bind:address bind:code={pairingKey} disabled={loading||busy} onedit={clearSelection}/>
       <Button variant="primary" type="submit" disabled={!ready||busy||loading}>{saves?'Scan again':'Find saves'}</Button>
     </form>
   {/if}
@@ -112,7 +108,7 @@
   input[type=checkbox] {width:17px;height:17px;accent-color:var(--accent)}
   .list {max-height:42vh;overflow:auto;margin-top:12px}
   form {align-items:end;flex-wrap:wrap;margin-bottom:16px}
-  form label {display:grid;gap:6px;flex:1;min-width:145px}
+
   .list label {cursor:pointer;padding:9px 8px;border-top:1px solid var(--rule)}
   .list label:hover {background:var(--rail)}
   .cover {width:40px;height:40px;border-radius:6px}

@@ -10,7 +10,7 @@ export function receiverAddress(raw: string): string | null {
   const match = raw.trim().match(/^([a-z0-9.-]+)(?::([0-9]{1,5}))?$/i);
   if (!match) return null;
   const host = match[1];
-  const port = Number(match[2] ?? 5000);
+  const port = Number(match[2] ?? 5002);
   if (port < 1024 || port > 65535) return null;
   const parts = host.split('.');
   if (parts.length !== 4 || parts.some(p => !/^(0|[1-9]\d{0,2})$/.test(p) || +p > 255)) return null;
@@ -19,18 +19,13 @@ export function receiverAddress(raw: string): string | null {
   return host + ':' + port;
 }
 
-export function codeDigits(raw: string) {
-  const digits = raw.replace(/[ -]/g, '');
-  return /^\d{6}$/.test(digits) ? digits : '';
-}
-
 export function transferIssue(detail: string, pack: boolean) {
   if (uncertainReceipt(detail)) {
     return { title: 'Check your 3DS before sending again',
       hint: 'Lens couldn’t confirm the result. The transfer may still be running or the files may already be on the console.' };
   }
   if (/authenticat|pairing|code|HMAC/i.test(detail)) {
-    return { title: 'Check the pairing code', hint: 'Use the current six digits on the selected 3DS.' };
+    return { title: 'Check the pairing key', hint: 'Use the current 26-character key shown in Secure Air Sync.' };
   }
   if (/declined by user/i.test(detail)) {
     return { title: 'Transfer declined', hint: 'To try again, keep the receive screen open and tap Accept when prompted.' };

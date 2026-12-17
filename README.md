@@ -25,7 +25,7 @@
 - **M3 DS Real & Universal Flashcarts**: Stages M3 boot shims (`SYSTEM/g6dsload.*`), **AKMenu-Next**, **Pico-Launcher**, **Wood R4**, **TWiLight Menu++**, and **YSMenu** with **hard brick-risk guards** that refuse YSMenu installs on incompatible clones (`Ace3DS+`, `R4iLS`, `BL2CK`, `M3i Zero G003`, etc.).
 - **Aura Preferred & Built-In Lumen Switcher**: Highlights **[Aura](https://github.com/alfatreze/aura)** (3DS) and **[Aura Lite](https://github.com/alfatreze/aura-lite)** (DS) as signature Aura setups with one-click verified SD staging (`/3ds/Aura/Aura.3dsx`, `/cias/Aura.cia`, `/_aura/AURA_TWL_BRIDGE.nds`) plus [Lumen](https://github.com/alfatreze/lumen) side-by-side shell switching.
 - **Resumable Streaming Backups & Integrity**: Atomic temp writes, SHA-256 read-back verification, AppleDouble (`._*`) FAT32 sweeps, and resumable full/essential card backups that refuse to write inside the source card.
-- **Authenticated Wireless Push v2 (`aura-lens discover` / `push`)**: UDP LAN discovery (`5001`), 6-digit pairing code + `HMAC-SHA256` handshake, Tap-to-Accept confirmation on [Aura](https://github.com/alfatreze/aura), and SHA-256 payload verification (`.cia`, `.nds`, `.json` themes, `.bmp` covers up to `4 GiB − 1`).
+- **Secure Air Sync** encrypts games, artwork, profile transfers, save backups, shortcuts and homebrew. Use the updated Aura receiver. Files sent through `aura-lens push` require approval on the console.
 
 ---
 
@@ -39,7 +39,7 @@
 | **Plan Execution with Physical Symlink Containment + Rollback Intent** | Executor tests verifying `plan_id` / summary consistency, physical symlink escape rejection, protected-path guards, and rollback intent journaling |
 | **Dual-Target Artwork Compilation with Selective Retry** | Synthetic PNG compilation to DS BMP and 3DS T3X/manifest with `.bak` preservation and selective retry on partial target failure |
 | **Save Export Preservation + Provenance** | Export tests verifying relative-path preservation, hidden save-state retention, junk inventorying, and conflict refusal |
-| **Push v2 CSPRNG + Authenticated ACK** | Wire-vector parity and loopback TCP tests verifying CSPRNG nonces, `HMAC-SHA256` pairing/ACK verification, and tampered-ACK rejection |
+| **Secure Air Sync** | The encrypted receiver and sender share a loopback interoperability test. Physical console checks are still required. |
 | **Profile & Quarantine Tools** | Golden parity tests for `FNV32`/save-tree digests, UTF-8 profile clamping, v2 `.meta.json` writes, live-owner deletion guards, and quarantine reconciliation |
 | **Embedded Lumen SHA Verification** | Deterministic verification of embedded `packs/lumen/LUMEN_SWITCHER.nds` against `packs/lumen/manifest.json` and [`packs/PROVENANCE.json`](packs/PROVENANCE.json) |
 
@@ -51,7 +51,7 @@
 
 - **Live UF2 Flash Auto-Eject Cycle**: End-to-end `RPI-RP2` RP2040 USB bootloader write and hardware auto-eject/reboot cycle on physical DSpico hardware.
 - **Real microSD Card Write / Eject Cycles**: Multi-file FAT32 extraction, volume write locking, and clean OS eject cycles on physical microSD media.
-- **Physical 3DS Push v2 Reception & CIA Installation**: End-to-end LAN UDP discovery, Tap-to-Accept pairing on a physical Nintendo 3DS running Aura, and on-device `.cia` installation.
+- **Physical Secure Air Sync checks** cover file acceptance, verified receipts and subsequent CIA installation on original and New hardware.
 
 ---
 

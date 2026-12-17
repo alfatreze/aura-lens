@@ -49,6 +49,7 @@ pub async fn transfer_game(
     index: usize,
     code: String,
 ) -> Result<Option<PushReport>, String> {
+    let code = zeroize::Zeroizing::new(code);
     let started = std::time::Instant::now();
     let plan = pending
         .0

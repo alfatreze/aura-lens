@@ -1,14 +1,16 @@
-import {readPhoto,readSet,writePhoto,writeSet,titleId} from './players';
+import type {Portrait} from './portableIdentity';
+import {writePhoto,writeSet,titleId} from './players';
 import type {ProfileInventoryItem} from './types';
 import type {LibraryItem} from './library';
 
 type Row = NonNullable<ProfileInventoryItem['playtime']>[number];
-export type Player={name:string;avatar:number;uid:string;owner:boolean;playtime:Row[];minutes_only:boolean};
-export type Game={code:string;name:string;aura:string;lite:string;aura_size:number;lite_size:number;same:boolean};
+export type Player={portrait?:Portrait|null;theme:string;backdrop:string;language:number;name:string;avatar:number;uid:string;owner:boolean;playtime:Row[];minutes_only:boolean};
+export type Game={code:string;name:string;aura:string;lite:string;aura_size:number;lite_size:number;same:boolean;trackable:boolean;tracked:boolean;state:string;suggested:Side|null};
 type Aliases=[Record<string,string>,Record<string,string>];
-export type Pair={aliases:Aliases;aura:Player[];lite:Player[];scope:string;token:string;games:Game[];players:Player[];skipped:number;backup:string|null};
+export type DualInventory={matched:number;issues:{code:string;reason:'only_aura'|'only_lite'|'revision'|'duplicate';aura:string[];lite:string[]}[]};
+export type Pair={inventory?:DualInventory;aliases:Aliases;aura:Player[];lite:Player[];scope:string;token:string;games:Game[];players:Player[];skipped:number;backup:string|null};
 export type Side='aura'|'lite';
-export type Selection={aura:string;lite:string;identity:Side|'keep';games:boolean};
+export type Selection={aura:string;lite:string;identity:Side|'keep';games:boolean;preferences?:boolean;portrait?:Portrait|null};
 type RecordLink={key:string;peer:string;player:Player;name:string;time:number;aliases:Aliases|Record<string,string>};
 const storage='lens.pairs.v1';
 function all():RecordLink[]{try{return JSON.parse(localStorage.getItem(storage)||'[]')}catch{return []}}
@@ -36,14 +38,15 @@ export function remember(pair:Pair,lite:string,s:Selection){
   const ids=players.map((p,i)=>key(scopes[i],p.uid));
   const links=all().filter(l=>!ids.includes(l.key)&&!ids.includes(l.peer));
   for(const [i,p] of players.entries()){
-    links.push({key:ids[i],peer:ids[1-i],player:players[1-i],name:p.name,time:Date.now(),aliases:[pair.aliases[i],pair.aliases[1-i]]});
+    const {portrait: _private, ...peer} = players[1-i];
+    links.push({key:ids[i],peer:ids[1-i],player:peer,name:p.name,time:Date.now(),aliases:[pair.aliases[i],pair.aliases[1-i]]});
   }
   localStorage.setItem(storage,JSON.stringify(links));
-  if(s.identity!=='keep'){
-    const n=s.identity==='aura'?0:1;
-    const dest=players[1-n].uid,src=players[n].uid;
-    writeSet(scopes[1-n],dest,readSet(scopes[n],src));
-    writePhoto(scopes[1-n],dest,readPhoto(scopes[n],src));
+  // The receiving card is authoritative. Never cache its photo in link history.
+  if(s.identity!=='keep' && s.portrait){
+    const target=s.identity==='aura'?1:0;
+    writeSet(scopes[target],players[target].uid,'pixel');
+    writePhoto(scopes[target],players[target].uid,'');
   }
 }
 // Always rebuild from two original histories. Never add a previous combined result.

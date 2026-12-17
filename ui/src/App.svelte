@@ -1,5 +1,13 @@
 <script lang="ts">
   import Support from './lib/views/Support.svelte';
+  import Releases from './lib/views/Releases.svelte';
+  let showReleases=$state(false);
+  onMount(()=>{
+    const show=()=>{showReleases=true};
+    window.addEventListener('lens:releases',show);
+    return ()=>window.removeEventListener('lens:releases',show);
+  });
+  import { sharedAir, clearAir } from './lib/airSession';
   import { onMount } from 'svelte';
   import {
     browseCard,
@@ -87,7 +95,7 @@
   let support=$state<{path:string|null;screen:string}|null>(null);
   let batchOpen=$state(false),queuedGames=$state(0);
   function openGames(destination:string|null=null,drop:string[]=[]){
-    if(!support&&!busy&&!selectedPlan&&!choosingSetup&&!transferGuided&&!packOpen&&!confirmAura)batchView?.show(destination,drop);
+    if(!showReleases&&!support&&!busy&&!selectedPlan&&!choosingSetup&&!transferGuided&&!packOpen&&!confirmAura)batchView?.show(destination,drop);
   }
   let transferGuided = $state(false);
   let transferHistory = $state<PushReport[]>([]);
@@ -724,8 +732,10 @@
       <div class="rail-head">Other connections</div>
       <button class="utility" class:active={activeTab === 'push3ds'} aria-current={activeTab === 'push3ds' ? 'page' : undefined} disabled={busy}
         onclick={() => activeTab = 'push3ds'}><Icon name="wifi"/> Air Sync</button>
+      {#if $sharedAir}<button class="utility" onclick={clearAir}><Icon name="x"/> Clear shared key</button>{/if}
       <button class="utility" disabled={busy} onclick={()=>openGames(selectedVolume?.path)}><Icon name="swap"/> Transfers {#if queuedGames}<span class="alert-count">{queuedGames}</span>{/if}</button>
       <div class="spacer"></div>
+      <button class="utility" disabled={busy} onclick={()=>showReleases=true}><Icon name="download"/> Lens updates</button>
       <button class="utility" disabled={busy} onclick={()=>support={
         path:selectedVolume && !['unknown','dspico_uf2'].includes(selectedVolume.detected_target)?selectedVolume.path:null,
         screen:activeTab
@@ -734,6 +744,7 @@
     </aside>
   {/if}
 
+  {#if showReleases}<Releases close={()=>showReleases=false}/>{/if}
   <main bind:this={mainEl}>
     {#if pendingJob}<p role="status">A card operation is still running. Keep the card connected.</p>{/if}
     <div class="workspace" inert={pendingJob}>

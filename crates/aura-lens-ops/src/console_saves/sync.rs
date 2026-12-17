@@ -1,7 +1,13 @@
 //! Two independent profile stores. No clock-based winners or cross-device playtime writes.
+mod inventory;
+mod portrait;
+pub use portrait::{card_portrait, Portrait};
+mod tracking;
+#[cfg(test)]
+mod tracking_tests;
 use super::{
+    linked::{backup_dir, Device},
     Result,
-    linked::{Device, backup_dir},
 };
 use crate::executor::VolumeWriteGuard;
 use aura_lens_core::*;
@@ -27,23 +33,34 @@ pub struct Selection {
     lite: String,
     identity: String,
     games: bool,
+    #[serde(default)]
+    preferences: bool,
+    #[serde(default)]
+    portrait: Option<Portrait>,
 }
 #[derive(Deserialize)]
 pub struct Approval {
     token: String,
     choices: BTreeMap<String, String>,
+    #[serde(default)]
+    tracked: Option<Vec<String>>,
 }
 #[derive(Serialize, Clone)]
 struct Player {
     uid: String,
     name: String,
     avatar: u8,
+    portrait: Option<Portrait>,
+    theme: String,
+    backdrop: String,
+    language: i8,
     owner: bool,
     playtime: Vec<ProfilePlaytimeEntry>,
     minutes_only: bool,
 }
 #[derive(Serialize)]
 pub struct Pair {
+    inventory: inventory::Inventory,
     aura: Vec<Player>,
     lite: Vec<Player>,
     scope: String,
@@ -63,6 +80,10 @@ struct Game {
     aura_size: usize,
     lite_size: usize,
     same: bool,
+    trackable: bool,
+    tracked: bool,
+    suggested: Option<String>,
+    state: String,
 }
 struct Side {
     d: Device,
@@ -134,6 +155,10 @@ impl Side {
             uid: p.uid8.clone(),
             name: p.display_name.clone(),
             avatar: p.avatar_id,
+            portrait: portrait::read(&mut self.d, p),
+            theme: p.theme_id.clone(),
+            backdrop: p.backdrop_fx_id.clone(),
+            language: p.language_override,
             owner: p.is_owner,
             playtime: vec![],
             minutes_only: false,
@@ -197,6 +222,7 @@ impl Side {
         &mut self,
         uid: &str,
         src: &UserProfile,
+        preferences: bool,
         i: usize,
         changes: &mut Vec<Change>,
     ) -> Result<UserProfile> {
@@ -245,6 +271,13 @@ impl Side {
         dst.display_name = src.display_name.clone();
         dst.avatar_id = src.avatar_id;
         dst.accent_color = src.accent_color.clone();
+        let mut keys = vec!["displayName", "avatarId", "accentColor"];
+        if preferences {
+            dst.theme_id = src.theme_id.clone();
+            dst.backdrop_fx_id = src.backdrop_fx_id.clone();
+            dst.language_override = src.language_override;
+            keys.extend(["themeId", "backdropFxId", "languageOverride"]);
+        }
         if self.m.profiles.iter().any(|q| {
             q.uid8 != dst.uid8 && q.display_name.to_lowercase() == dst.display_name.to_lowercase()
         }) {
@@ -267,7 +300,7 @@ impl Side {
                 .iter_mut()
                 .find(|q| q["uid8"] == uid)
                 .ok_or("Profile changed.")?;
-            for key in ["displayName", "avatarId", "accentColor"] {
+            for &key in &keys {
                 q[key] = profile[key].clone()
             }
         }
@@ -282,8 +315,10 @@ impl Side {
             if prior["uid8"] != dst.uid8 {
                 return Err("Player folder belongs to a different profile.".into());
             }
-            for (k, v) in mirror.as_object().unwrap() {
-                prior[k] = v.clone()
+            // The mirror can contain additional per-device settings and PINs.
+            // Only the fields shown in this review are shared between devices.
+            for key in keys {
+                prior[key] = mirror[key].clone()
             }
             mirror = prior;
         }
@@ -339,7 +374,7 @@ fn roms(d: &mut Device) -> Result<Roms> {
                     "launcher.nds" | "boot.nds" | "_picoboot.nds" | "ysmenu.nds"
                 )
             {
-                if result.len() > 2048 {
+                if result.len() >= 2048 {
                     return Err("Too many games to compare in one session.".into());
                 }
                 let header = d.header(&path)?;
@@ -366,6 +401,7 @@ struct SaveFile {
     owner: bool,
     meta: Option<String>,
     sha: Option<String>,
+    legacy: bool,
 }
 fn save(d: &mut Device, p: &UserProfile, code: &str, rom: &str) -> Result<SaveFile> {
     let path =
@@ -399,27 +435,32 @@ fn save(d: &mut Device, p: &UserProfile, code: &str, rom: &str) -> Result<SaveFi
         ));
     }
     let bytes = d.get(&path, SAVE)?;
-    if bytes.is_none() {
-        if p.is_owner {
-            let other = if parent.is_empty() {
-                format!("saves/{name}")
-            } else {
-                format!("{parent}/saves/{name}")
-            };
-            if d.exists(&other)? {
+    let mut legacy = false;
+    if p.is_owner {
+        let other = if parent.is_empty() {
+            format!("saves/{name}")
+        } else {
+            format!("{parent}/saves/{name}")
+        };
+        if d.exists(&other)? {
+            if bytes.is_none() {
                 return Err(format!(
                     "Found {other}. Import this save before syncing {code}, or compare without saves."
                 ));
             }
-        } else {
-            for legacy in
-                enumerate_legacy_crc8_ds_sav_rel_paths(&p.uid8, code, rom).map_err(|e| e.message)?
-            {
-                if d.exists(&legacy)? {
+            legacy = true;
+        }
+    } else {
+        for old in
+            enumerate_legacy_crc8_ds_sav_rel_paths(&p.uid8, code, rom).map_err(|e| e.message)?
+        {
+            if d.exists(&old)? {
+                if bytes.is_none() {
                     return Err(format!(
                         "An older save exists for {code}. Migrate it in Aura first, or compare without saves."
                     ));
                 }
+                legacy = true;
             }
         }
     }
@@ -448,7 +489,9 @@ fn save(d: &mut Device, p: &UserProfile, code: &str, rom: &str) -> Result<SaveFi
             ));
         }
     }
+    legacy |= sha.is_some() || (!p.is_owner && bytes.is_some() && meta.is_none());
     Ok(SaveFile {
+        legacy,
         path,
         bytes,
         rom: canon,
@@ -515,10 +558,20 @@ fn history_aliases(d: &mut Device, player: &Player) -> BTreeMap<String, String> 
 }
 
 pub fn run(
+    c: Connection,
+    selection: Option<Selection>,
+    approval: Option<Approval>,
+    journal: &Path,
+) -> Result<Pair> {
+    run_with_identity(c, selection, approval, journal, tracking::volume_id)
+}
+
+fn run_with_identity(
     mut c: Connection,
     selection: Option<Selection>,
     approval: Option<Approval>,
     journal: &Path,
+    volume_id: fn(&str) -> Option<String>,
 ) -> Result<Pair> {
     let pairing_key = zeroize::Zeroizing::new(std::mem::take(&mut c.pairing_key));
     if c.wifi {
@@ -569,6 +622,7 @@ pub fn run(
     }
     let mut sides = [Side::open(aura)?, Side::open(lite)?];
     let mut pair = Pair {
+        inventory: inventory::Inventory::default(),
         aura: sides[0].people()?,
         lite: sides[1].people()?,
         scope,
@@ -586,21 +640,37 @@ pub fn run(
         return Ok(pair);
     };
     let mut changes = vec![];
+    if s.identity == "keep" && (s.preferences || s.portrait.is_some()) {
+        return Err("Choose a player to share a portrait or preferences.".into());
+    }
     let (a, b) = match s.identity.as_str() {
         "aura" => {
             let a = sides[0].profile(&s.aura)?;
-            let b = sides[1].merge(&s.lite, &a, 1, &mut changes)?;
+            let b = sides[1].merge(&s.lite, &a, s.preferences, 1, &mut changes)?;
             (a, b)
         }
         "lite" => {
             let b = sides[1].profile(&s.lite)?;
-            let a = sides[0].merge(&s.aura, &b, 0, &mut changes)?;
+            let a = sides[0].merge(&s.aura, &b, s.preferences, 0, &mut changes)?;
             (a, b)
         }
         "keep" => (sides[0].profile(&s.aura)?, sides[1].profile(&s.lite)?),
         _ => return Err("Choose which player details to keep.".into()),
     };
     pair.players = vec![sides[0].player(&a)?, sides[1].player(&b)?];
+    if let Some(portrait) = &s.portrait {
+        let source = usize::from(s.identity == "lite");
+        if sides[source].raw.is_none() {
+            return Err(
+                "Open the source launcher once to create the player list before sharing portraits."
+                    .into(),
+            );
+        }
+        portrait::plan(&mut sides, [&a, &b], portrait, &mut changes)?;
+        for p in &mut pair.players {
+            p.portrait = Some(portrait.clone());
+        }
+    }
     let mut hashes = vec![fingerprint(&sides[0].raw), fingerprint(&sides[1].raw)];
     for change in &changes {
         hashes.push(change.old.clone())
@@ -609,17 +679,23 @@ pub fn run(
         .as_ref()
         .map(|r| r.choices.clone())
         .unwrap_or_default();
+    let mut tracker = if s.games
+        && sides.iter().all(|side| side.raw.is_some())
+        && !s.aura.is_empty()
+        && !s.lite.is_empty()
+    {
+        tracking::Tracker::open(journal, &pair.scope, volume_id(&ids[0]), [&a, &b])?
+    } else {
+        tracking::Tracker::default()
+    };
     if !s.games {
         for (i, side) in sides.iter_mut().enumerate() {
             pair.aliases[i] = history_aliases(&mut side.d, &pair.players[i]);
         }
     } else {
         let lite = roms(&mut sides[1].d)?;
-        let aura = if lite.is_empty() {
-            Roms::new()
-        } else {
-            roms(&mut sides[0].d)?
-        };
+        let aura = roms(&mut sides[0].d)?;
+        pair.inventory = inventory::compare(&aura, &lite);
         let keys = aura.keys().chain(lite.keys()).collect::<BTreeSet<_>>();
         let mut paths = BTreeSet::new();
         let mut volume = 0usize;
@@ -646,9 +722,6 @@ pub fn run(
             {
                 return Err("Ambiguous save paths. Compare without saves.".into());
             }
-            if x.bytes.is_none() && y.bytes.is_none() {
-                continue;
-            }
             let sizes = [
                 x.bytes.as_ref().map_or(0, Vec::len),
                 y.bytes.as_ref().map_or(0, Vec::len),
@@ -657,16 +730,39 @@ pub fn run(
             if volume > 256 * 1024 * 1024 {
                 return Err("More than 256 MB of saves. Sync profiles without saves.".into());
             }
+            let same = x.bytes.is_some() && x.bytes == y.bytes;
+            let source_hashes = [fingerprint(&x.bytes), fingerprint(&y.bytes)];
+            let mut game = Game {
+                code: code.into(),
+                name: Path::new(&left[0])
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                aura: x.path.clone(),
+                lite: y.path.clone(),
+                aura_size: sizes[0],
+                lite_size: sizes[1],
+                same,
+                trackable: false,
+                tracked: false,
+                suggested: None,
+                state: String::new(),
+            };
+            tracker.observe(&mut game, key, [&x, &y], source_hashes.clone())?;
+            if !game.tracked && sizes == [0, 0] {
+                continue;
+            }
+            hashes.extend(source_hashes);
             hashes.extend([
                 Some(key.clone()),
-                fingerprint(&x.bytes),
-                fingerprint(&y.bytes),
+                Some(x.rom.clone()),
+                Some(y.rom.clone()),
                 x.meta.clone(),
                 x.sha.clone(),
                 y.meta.clone(),
                 y.sha.clone(),
             ]);
-            let same = x.bytes == y.bytes;
             if let Some(from) = choices.remove(code) {
                 if same {
                     return Err("Saves changed. Compare again.".into());
@@ -683,26 +779,15 @@ pub fn run(
                     &mut changes,
                 )?;
             }
-            pair.games.push(Game {
-                code: code.into(),
-                name: Path::new(&left[0])
-                    .file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned(),
-                aura: x.path,
-                lite: y.path,
-                aura_size: sizes[0],
-                lite_size: sizes[1],
-                same,
-            })
+            pair.games.push(game);
         }
     }
-    pair.token = sha256_hex(&json(&(&c, &s, &pair, &hashes, &ids))?);
+    pair.token = sha256_hex(&json(&(&c, &s, &pair, &hashes, &ids, tracker.seal()))?);
     if let Some(approval) = approval {
         if approval.token != pair.token || !choices.is_empty() {
             return Err("Players, history or saves changed. Compare again.".into());
         }
+        tracker.plan(&pair.games, &approval)?;
         if !changes.is_empty() {
             let dir = backup_dir(journal)?;
             for ch in &changes {
@@ -711,8 +796,10 @@ pub fn run(
                     crate::volumes::check_reviewed_root(root)?;
                 }
                 let device = &mut sides[ch.dest].d;
-                if let Err(e) = device
-                    .replace(&ch.path, ch.old.as_deref(), &ch.data, &dir.join(target))
+                if let Err(e) = portrait::check_slot(device, ch)
+                    .and_then(|_| {
+                        device.replace(&ch.path, ch.old.as_deref(), &ch.data, &dir.join(target))
+                    })
                     .and_then(|_| match &ch.retire_checksum {
                         Some(hash) => device.retire_checksum(&ch.path, hash),
                         None => Ok(()),
@@ -728,6 +815,12 @@ pub fn run(
                 pair.backup = Some(dir.display().to_string())
             }
         }
+        for root in roots.into_iter().flatten() {
+            crate::volumes::check_reviewed_root(root)?;
+        }
+        tracker.publish(&pair,&mut sides).map_err(|e|format!(
+            "Couldn’t update remembered saves. {e} Some files may already have copied. Compare again."
+        ))?;
     }
     Ok(pair)
 }
@@ -748,9 +841,10 @@ pub(super) fn profile_interop(device: Device, root: &Path, backup: &Path) -> Dev
     assert!(list.values().flatten().any(|p| p == "Root Game.nds"));
     let mut guest = default_owner_profile();
     guest.display_name = "Sky".into();
+    guest.avatar_id = 3;
     guest.pin_combo = "ABAB".into();
     let mut changes = vec![];
-    let dst = side.merge("", &guest, 0, &mut changes).unwrap();
+    let dst = side.merge("", &guest, false, 0, &mut changes).unwrap();
     assert!(!dst.is_owner && dst.pin_combo.is_empty());
     assert_eq!(changes.len(), 2);
     for change in changes {
@@ -760,6 +854,25 @@ pub(super) fn profile_interop(device: Device, root: &Path, backup: &Path) -> Dev
     }
     let mut side = Side::open(side.d).unwrap();
     assert_eq!(side.people().unwrap().len(), 2);
+    let texture = portrait::fixture();
+    let path = format!("_aura/p/{}/portrait.bin", dst.uid8);
+    let data = texture.encode(&dst).unwrap();
+    side.d.replace(&path, None, &data, backup).unwrap();
+    assert!(portrait::read(&mut side.d, &dst).as_ref() == Some(&texture));
+    let personal = Portrait {
+        set: 255,
+        ..texture
+    };
+    side.d
+        .replace(
+            &path,
+            Some(&sha256_hex(&data)),
+            &personal.encode(&dst).unwrap(),
+            backup,
+        )
+        .unwrap();
+    assert!(portrait::read(&mut side.d, &dst).as_ref() == Some(&personal));
+    assert_eq!(fs::read(backup.join(path)).unwrap(), data);
     let missing = save(&mut side.d, &dst, "AMCE", "Root Game.nds").unwrap();
     assert!(missing.bytes.is_none());
     side.d
@@ -777,12 +890,12 @@ pub(super) fn profile_interop(device: Device, root: &Path, backup: &Path) -> Dev
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn put(root: &Path, path: &str, data: &[u8]) {
+    pub(super) fn put(root: &Path, path: &str, data: &[u8]) {
         let f = root.join(path);
         fs::create_dir_all(f.parent().unwrap()).unwrap();
         fs::write(f, data).unwrap();
     }
-    fn connection(root: &Path) -> Connection {
+    pub(super) fn connection(root: &Path) -> Connection {
         let a = root.join("console");
         let b = root.join("flash");
         fs::create_dir_all(a.join("Nintendo 3DS/00000000000000000000000000000000")).unwrap();
@@ -812,18 +925,21 @@ mod tests {
             pairing_key: String::new(),
         }
     }
-    fn select() -> Selection {
+    pub(super) fn select() -> Selection {
         Selection {
             aura: "owner001".into(),
             lite: "owner001".into(),
             identity: "keep".into(),
             games: true,
+            preferences: false,
+            portrait: None,
         }
     }
     fn approval(pair: Pair) -> Approval {
         Approval {
             token: pair.token,
             choices: BTreeMap::from([("AMCE".into(), "aura".into())]),
+            tracked: None,
         }
     }
     #[test]
@@ -831,12 +947,10 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let mut c = connection(t.path());
         c.wifi = true;
-        assert!(
-            run(c, None, None, t.path())
-                .err()
-                .unwrap()
-                .contains("pairing key")
-        );
+        assert!(run(c, None, None, t.path())
+            .err()
+            .unwrap()
+            .contains("pairing key"));
     }
     #[test]
     fn mutable_saves_tolerate_stale_checksums_but_preserve_recovery_evidence() {
@@ -862,22 +976,18 @@ mod tests {
         let mut p = default_owner_profile();
         let rom = "roms/nds/First.nds";
         put(t.path(), "roms/nds/saves/First.sav", b"old");
-        assert!(
-            save(&mut d, &p, "AMCE", rom)
-                .err()
-                .unwrap()
-                .contains("saves/")
-        );
+        assert!(save(&mut d, &p, "AMCE", rom)
+            .err()
+            .unwrap()
+            .contains("saves/"));
         p.is_owner = false;
         p.uid8 = "kid".into();
         let legacy = enumerate_legacy_crc8_ds_sav_rel_paths(&p.uid8, "AMCE", rom).unwrap();
         put(t.path(), &legacy[0], b"prior");
-        assert!(
-            save(&mut d, &p, "AMCE", rom)
-                .err()
-                .unwrap()
-                .contains("older")
-        );
+        assert!(save(&mut d, &p, "AMCE", rom)
+            .err()
+            .unwrap()
+            .contains("older"));
     }
     #[test]
     fn metadata_only_sync_links_rom_paths_without_touching_saves() {
@@ -972,30 +1082,26 @@ mod tests {
         let plan = run(c.clone(), Some(select()), None, t.path()).unwrap();
         put(a, "Games/First.sav", b"newer");
         assert!(run(c.clone(), Some(select()), Some(approval(plan)), t.path()).is_err());
-        assert!(
-            run(
-                Connection {
-                    lite: c.aura.clone(),
-                    ..c.clone()
-                },
-                None,
-                None,
-                t.path()
-            )
-            .is_err()
-        );
-        assert!(
-            run(
-                c.clone(),
-                Some(Selection {
-                    aura: "other001".into(),
-                    ..select()
-                }),
-                None,
-                t.path()
-            )
-            .is_err()
-        );
+        assert!(run(
+            Connection {
+                lite: c.aura.clone(),
+                ..c.clone()
+            },
+            None,
+            None,
+            t.path()
+        )
+        .is_err());
+        assert!(run(
+            c.clone(),
+            Some(Selection {
+                aura: "other001".into(),
+                ..select()
+            }),
+            None,
+            t.path()
+        )
+        .is_err());
         put(a, PROFILE_SWAP_JOURNAL_REL, b"pending");
         assert!(run(c.clone(), None, None, t.path()).is_err());
     }
@@ -1012,12 +1118,10 @@ mod tests {
             "Games/Duplicate.nds",
             &fs::read(a.join("Games/Second.nds")).unwrap(),
         );
-        assert!(
-            run(c, Some(select()), None, t.path())
-                .unwrap()
-                .games
-                .is_empty()
-        );
+        assert!(run(c, Some(select()), None, t.path())
+            .unwrap()
+            .games
+            .is_empty());
     }
     #[test]
     #[ignore = "read-only check against a mounted 3DS"]

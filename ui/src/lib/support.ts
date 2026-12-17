@@ -43,3 +43,13 @@ export function mayContainPrivateDetails(text:string):boolean {
   if (/\b[a-f\d]{64}\b|\b[A-Z0-9]{5}(?:[ -]?[A-Z0-9]{5}){3}[ -]?[A-Z0-9]{6}\b/i.test(text)) return true;
   return /(?:\/(?:Users|home|Volumes|private|var)\/|\b[a-z]:[\\/]|\b(?:\d{1,3}\.){3}\d{1,3}\b|\b\d{3}[ -]?\d{3}\b|\b(?:pin|password|pairing code|passcode|token)\s*[:=]?\s*\S{3,}|\b[^\s@]+@[^\s@]+\.[^\s@]+\b)/i.test(text);
 }
+
+export function dualRoute(results:ReturnType<typeof decodeProbe>[]) {
+  const valid=results.filter(r=>r!==null);
+  if(valid.length<2)return '';
+  if(valid[0].source===valid[1].source)return 'Both codes came from the same launch path. Run the other test to compare.';
+  const reads=valid.filter(r=>r.distinct&&r.stable&&r.driver==='DSpico'&&r.mode==='TWL');
+  if(!reads.length)return 'Neither test verified two separate cards through DSpico. Use a Mac reader for the flashcart and Air Sync or a second reader for the console.';
+  const route=reads.length===2?'either test':reads[0].source==='bridge'?'the console bridge':'AuraProbe on the flashcart';
+  return 'Dual read available through '+route+'. Press A on that test screen to compare games and main saves. To sync a player, connect the flashcart to Lens and open Sync profiles.';
+}

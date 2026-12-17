@@ -2,6 +2,8 @@
 
 mod batches;
 mod ds;
+mod versions;
+mod release;
 mod support;
 
 use aura_lens_core::{
@@ -448,6 +450,18 @@ async fn community_apps(app: AppHandle, force: bool) -> Result<homebrew::Catalog
 #[tauri::command]
 async fn community_page(app: AppHandle, slug: String) -> Result<(), String> {
     homebrew::open_page(&app_cache_dir(&app)?, &slug)
+}
+
+#[tauri::command]
+async fn verify_air(
+    jobs: tauri::State<'_, ActiveVolumeJobs>,
+    address: String,
+    key: String,
+) -> Result<(aura_lens_core::ConsoleModel, u64), String> {
+    run_tracked_blocking_job(&jobs, &air_key(&address), "air_sync", None, move || {
+        console_saves::verify_air(&address, key)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -989,6 +1003,7 @@ async fn push_file_to_3ds(
     pairing_code: String,
     file_path: String,
 ) -> Result<PushReport, String> {
+    let pairing_code = zeroize::Zeroizing::new(pairing_code);
     run_tracked_blocking_job(&jobs, &air_key(&host_port), "air_sync", None, move || {
         push::push_file_to_3ds(
             &host_port,
@@ -1036,13 +1051,14 @@ async fn push_effect_pack_to_3ds(
     pairing_code: String,
     effect_path: String,
 ) -> Result<Vec<PushReport>, String> {
+    let pairing_code = zeroize::Zeroizing::new(pairing_code);
     run_tracked_blocking_job(
         &jobs,
         &air_key(&host_port),
         "air_sync_effect",
         None,
         move || {
-            push::push_effect_pack_v2(
+            push::push_effect_pack(
                 &host_port,
                 &pairing_code,
                 Path::new(&effect_path),
@@ -1071,16 +1087,7 @@ async fn push_effect_pack_to_3ds(
 
 #[tauri::command]
 async fn discover_3ds_receivers() -> Result<Vec<Discovered3ds>, String> {
-    let started = std::time::Instant::now();
-    let task = tauri::async_runtime::spawn_blocking(|| {
-        push::discover_3ds_receivers(Duration::from_millis(1200))
-    });
-    let result = match tokio::time::timeout(Duration::from_secs(5), task).await {
-        Ok(Ok(res)) => res,
-        Ok(Err(e)) => Err(format!("UDP discovery panicked: {e}")),
-        Err(_) => Err("Timed out scanning LAN for Aura 3DS receivers.".into()),
-    };
-    support::finish("air_sync_discovery", started, result)
+    Err("In Aura, open Secure Air Sync and enter its address in Lens.".into())
 }
 
 #[tauri::command]
@@ -1354,10 +1361,19 @@ async fn export_library_play_card(
 async fn inspect_profiles(
     jobs: tauri::State<'_, ActiveVolumeJobs>,
     card_path: String,
-) -> Result<ProfilesInventory, String> {
+) -> Result<serde_json::Value, String> {
     let key = card_path.clone();
     run_tracked_blocking_job(&jobs, &key, "read_inspect_profiles", Some(30), move || {
-        aura_lens_ops::profiles::inspect_profiles_inventory(Path::new(&card_path))
+        let root = Path::new(&card_path);
+        let inventory = aura_lens_ops::profiles::inspect_profiles_inventory(root)?;
+        let mut data = serde_json::to_value(&inventory).map_err(|e| e.to_string())?;
+        for (i, item) in inventory.items.iter().enumerate() {
+            if let Some(portrait) = console_saves::sync::card_portrait(root, &item.profile) {
+                data["items"][i]["portrait"] =
+                    serde_json::to_value(portrait).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(data)
     })
     .await
 }
@@ -1516,6 +1532,7 @@ pub fn run() {
             list_volumes,
             inspect_card,
             sync_players,
+            verify_air,
             shortcut_scan,
             homebrew_presence,
             community_apps,
@@ -1552,6 +1569,8 @@ pub fn run() {
             batches::review_games,
             batches::transfer_game,
             ds::ds_status,
+            versions::launcher_versions,
+            release::lens_release,
             ds::ds_setup,
             support::support_snapshot,
             support::save_support_file,

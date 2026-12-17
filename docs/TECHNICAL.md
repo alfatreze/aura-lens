@@ -34,7 +34,7 @@ aura-lens/
 | `aura-lens plan <card_path> --phase <phase1\|phase2\|phase3\|update-luma> [--boots-to-home-menu] [--firmware <ver>] [--cleanup] [--json]` | Prints a deterministic dry-run migration plan |
 | `aura-lens setup-switcher <card_path> <dspico\|m3ds>` | Idempotently installs Lumen, target Pico-Loader, M3 shims (for `m3ds`), Aura Lite + themes, AKMenu-Next, and Pico-Launcher |
 | `aura-lens flash-uf2 <uf2_volume>` | Fetches/verifies `DSpico_Hybrid_B9S-1.3_GCD.uf2`, validates `UF2\n` header, and flashes `RPI-RP2` |
-| `aura-lens push <3ds_ip[:5000]> <file_path> --code <6-digits>` | Air Sync uses Push v2 with a 96-byte header, SHA-256 payload hash and authenticated acceptance and receipt. Check the console if the final receipt is missing. |
+| `aura-lens push <3ds_ip[:5002]> <file_path>` or `aura-lens push-effect <3ds_ip[:5002]> <effect_dir_or_json>` | Enter the temporary key on standard input. Secure Air Sync encrypts games and artwork. Check the console if the final receipt is missing. |
 
 Shared cache & journal paths on macOS match the desktop app (`~/Library/Caches/dev.tau.auralens/downloads` and `~/Library/Application Support/dev.tau.auralens/journals`).
 

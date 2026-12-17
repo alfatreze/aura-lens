@@ -6,7 +6,8 @@
   import type {Save} from '../consoleSaves';
   import { onDestroy } from 'svelte';
   import type { Snippet } from 'svelte';
-  import { titleId, playStats, duration, portraitSets, readSet, writeSet, readPhoto, writePhoto, thumbnail, playerTitles, separateSaves } from '../players';
+  import { face } from '../portableIdentity';
+  import { titleId, playStats, duration, portraitSets, writeSet, writePhoto, thumbnail, playerTitles, separateSaves } from '../players';
   import { displayItems, type LibraryItem } from '../library';
   import type { CardInventory } from '../types';
   import CopySave from '../ui/CopySave.svelte';
@@ -334,9 +335,10 @@
       pinCombo:'', themeId:'sakura', backdropFxId:'prism-rays', languageOverride:-1,
       exitComboKeys:0x0b80, isOwner:false,
     };
-    pickedSet = profile ? readSet(scope,profile.uid8) : 'pixel';
+    const picture = profile && face(scope,profile.uid8,inventory?.items.find(i=>i.profile.uid8===profile.uid8)?.portrait);
+    pickedSet = picture?.set ?? 'pixel';
     browsingSet = portraitSets.findIndex(s => s.id === pickedSet);
-    photo = profile ? readPhoto(scope,profile.uid8) : '';
+    photo = picture?.photo ?? '';
     errorMsg = successMsg = null;
   }
 
@@ -372,6 +374,9 @@
         inventory = await updateProfile(cardPath,payload);
         onChanged?.();
       }
+      for (const item of inventory.items) {
+        item.portrait ??= previous.find(i=>i.profile.uid8===item.profile.uid8 && i.profile.avatarId===item.profile.avatarId)?.portrait;
+      }
       draft = null;
       selectedUid = uid;
       if (!uid) { errorMsg = 'Player created. Reopen the profile to choose a picture.'; return; }
@@ -381,8 +386,11 @@
           renameLink(scope, uid, current.displayName, storedName);
           linkedRevision++;
         }
-        if (photo !== readPhoto(scope,uid)) writePhoto(scope,uid,photo);
-        if (pickedSet !== readSet(scope,uid)) writeSet(scope,uid,pickedSet);
+        const original = face(scope,uid,previous.find(i=>i.profile.uid8===uid)?.portrait);
+        if (!current || original.photo !== photo || original.set !== pickedSet || current.avatarId !== payload.avatarId) {
+          writePhoto(scope,uid,photo);
+          writeSet(scope,uid,pickedSet,true);
+        }
         successMsg = 'Saved ' + storedName + '’s profile.';
       } catch {
         errorMsg = 'Could not store the picture on this Mac. Check available storage and choose the picture again.';
@@ -416,7 +424,9 @@
     errorMsg = null;
     successMsg = null;
     try {
+      const prior = inventory?.items;
       inventory = await deleteProfile(cardPath, uid);
+      for (const item of inventory.items) item.portrait ??= prior?.find(i=>i.profile.uid8===item.profile.uid8)?.portrait;
       confirmDeleteUid = null;
       selectedUid = '';
       try { unlink(scope,uid); writePhoto(scope,uid,''); writeSet(scope,uid,'pixel'); }
@@ -539,7 +549,7 @@
         {@const player = item.profile}
         <button class="person" aria-pressed={selected === item} onclick={() => {selectedUid = player.uid8;thisCardOnly=false}}>
           {#key pictureRevision}
-            <PlayerFace id={player.avatarId} set={readSet(scope,player.uid8)} photo={readPhoto(scope,player.uid8)} size={58}/>
+            <PlayerFace id={player.avatarId} {...face(scope,player.uid8,item.portrait)} size={58}/>
           {/key}
           <span><strong>{player.displayName}</strong>
             <small>{player.isOwner ? 'Owner' : 'Player'}{inventory.manifest.activeUid === player.uid8 && inventory.manifest_exists ? ' · Active' : ''}</small>
@@ -672,7 +682,7 @@
             </button>
           {/each}
         </div>
-        <p>Pictures and photos stay on this Mac. Aura uses the matching avatar slot and colour on the card.</p>
+        <p>This picture stays on this Mac until you choose to copy it in Profile Sync. The card stores your avatar slot and colour.</p>
       </section>
       <details>
         <summary>Console theme &amp; button PIN</summary>

@@ -6,6 +6,7 @@ license.workspace = true
 description = "Tauri 2 desktop host for Aura Lens."
 
 [dependencies]
+zeroize = "1"
 tempfile = "3"
 aura-lens-core = { path = "../crates/aura-lens-core" }
 aura-lens-ops = { path = "../crates/aura-lens-ops" }

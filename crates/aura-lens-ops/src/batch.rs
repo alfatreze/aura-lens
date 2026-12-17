@@ -50,8 +50,16 @@ pub struct Plan {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Mount {
     pub(crate) target: DeviceTarget,
-    identity:String,
+    identity: String,
 }
+pub(crate) fn reviewed_mount(root: &Path, expected: Option<&str>) -> Result<Mount> {
+    let current = mount(root)?;
+    if expected != Some(current.identity.as_str()) || current.identity.is_empty() {
+        return Err("The card changed. Refresh the card and review again.".into());
+    }
+    Ok(current)
+}
+
 pub(crate) fn mount(root: &Path) -> Result<Mount> {
     let meta = fs::symlink_metadata(root).map_err(|_| "Reconnect the card and review again.")?;
     if !meta.is_dir() || meta.is_symlink() || root.parent().is_none() {
@@ -61,7 +69,7 @@ pub(crate) fn mount(root: &Path) -> Result<Mount> {
     if matches!(target, DeviceTarget::Unknown | DeviceTarget::DspicoUf2) {
         return Err("Choose a recognized console SD or flashcart.".into());
     }
-    let identity=aura_lens_core::inspect::root_token(root).map_err(|e|e.message)?;
+    let identity = aura_lens_core::inspect::root_token(root).map_err(|e| e.message)?;
     Ok(Mount { target, identity })
 }
 
@@ -415,6 +423,14 @@ pub fn review(
         };
         let mut check = || -> Result<()> {
             check_item(&mut item, &catalog, target)?;
+            if receiver.is_some() {
+                let kind = if item.cia {
+                    push::PushKind::Cia
+                } else {
+                    push::PushKind::NdsRom
+                };
+                push::check_wire_file(kind, &item.name, item.bytes)?;
+            }
             if let Some(root) = root {
                 reconcile(root, &item)?;
                 if let Some(id) = &item.title_id
@@ -466,13 +482,18 @@ impl Plan {
         code: &str,
         progress: impl FnMut(u64, u64),
     ) -> Result<Option<push::PushReport>> {
-        self.transfer_via(index, code, push::connect_receiver, progress)
+        self.transfer_via(
+            index,
+            code,
+            crate::console_saves::secure::Channel::open,
+            progress,
+        )
     }
-    fn transfer_via<R: Read, W: Write>(
+    fn transfer_via(
         &self,
         index: usize,
         code: &str,
-        connect: impl FnOnce(&str) -> Result<(R, W)>,
+        connect: impl FnOnce(&str, &str) -> Result<crate::console_saves::secure::Channel>,
         mut progress: impl FnMut(u64, u64),
     ) -> Result<Option<push::PushReport>> {
         let item = self.items.get(index).ok_or("Unknown transfer.")?;
@@ -626,7 +647,7 @@ pub(crate) mod tests {
         fs::write(&file, make_nds(0)).unwrap();
         for (local, remote) in [
             (Some(tmp.path().display().to_string()), None),
-            (None, Some("192.168.1.1:5000".into())),
+            (None, Some("192.168.1.1:5002".into())),
         ] {
             let plan = review(
                 vec![file.display().to_string()],
@@ -752,72 +773,45 @@ pub(crate) mod tests {
         let p = card(d);
         assert!(p.items.iter().all(|i| i.issue.is_some()));
     }
-    #[cfg(unix)]
     #[test]
     fn two_files_use_separate_authenticated_receipts() {
-        use sha2::{Digest, Sha256};
-        use std::{os::unix::net::UnixStream, thread};
+        use crate::console_saves::secure::mock::{self, KEY, Reply};
         let tmp = fixture();
         let d = tmp.path();
 
         let p = review(
             vec![d.join("in").display().to_string()],
             None,
-            Some("192.168.1.45:5000".into()),
+            Some("192.168.1.45:5002".into()),
             |_, _, _| {},
         )
         .unwrap();
         for (i, kind) in [2, 1].into_iter().enumerate() {
-            let (mut client, host) = UnixStream::pair().unwrap();
-            let rx = thread::spawn(move || {
-                let mut h = [0; 96];
-                client.read_exact(&mut h).unwrap();
-                assert_eq!(h[5], kind);
-                let mut name = vec![0; u16::from_be_bytes([h[6], h[7]]) as usize];
-                client.read_exact(&mut name).unwrap();
-                let nonce = h[24..32].try_into().unwrap();
-                let sha = h[32..64].try_into().unwrap();
-                writeln!(
-                    client,
-                    "{}",
-                    push::expected_push_accept("123456", &nonce, &sha)
-                )
-                .unwrap();
-                let mut payload =
-                    vec![0; u64::from_be_bytes(h[8..16].try_into().unwrap()) as usize];
-                client.read_exact(&mut payload).unwrap();
-                assert_eq!(Sha256::digest(&payload)[..], sha);
-                writeln!(
-                    client,
-                    "{}",
-                    push::expected_push_ack("123456", &nonce, &sha)
-                )
-                .unwrap();
-            });
+            let (channel, rx) = mock::receiver(Reply::Ok);
             let report = p
                 .transfer_via(
                     i,
-                    "123456",
-                    |_| {
+                    KEY,
+                    |_, _| {
                         // Replace the source pathname after hashing. The sender must
                         // retain the already-verified handle for the entire transfer.
                         if i == 0 {
                             fs::rename(d.join("in/a.nds"), d.join("in/previous")).unwrap();
                             fs::write(d.join("in/a.nds"), make_nds(99)).unwrap();
                         }
-                        Ok((host.try_clone().unwrap(), host))
+                        Ok(channel)
                     },
                     |_, _| {},
                 )
                 .unwrap()
                 .unwrap();
-            rx.join().unwrap();
+            assert_eq!(rx.join().unwrap(), (kind, p.items[i].name.clone()));
             assert_eq!(report.filename, p.items[i].name);
             assert_eq!(report.sha256_hex, p.items[i].hash);
         }
         fs::write(d.join("in/a.nds"), make_nds(3)).unwrap();
         assert!(
-            p.transfer(0, "123456", |_, _| {})
+            p.transfer(0, KEY, |_, _| {})
                 .unwrap_err()
                 .contains("changed")
         );

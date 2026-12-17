@@ -1,6 +1,6 @@
 //! Read-only 3DS and DS saves. A save is never evidence of a particular player's ownership.
 pub(crate) mod linked;
-mod secure;
+pub(crate) mod secure;
 pub mod sync;
 use crate::executor::resolve_confined_card_path;
 use aura_lens_core::{
@@ -459,6 +459,14 @@ fn reader(card: Option<&Path>, connection: Option<(&str, &str)>) -> Result<Reade
     };
     Ok(Reader { store, requests: 0 })
 }
+/// Verify the current receiver before sharing a temporary key across tools.
+/// Neither the key nor the endpoint is included in the reply.
+pub fn verify_air(address: &str, key: String) -> Result<(aura_lens_core::ConsoleModel, u64)> {
+    let secret = zeroize::Zeroizing::new(key);
+    let channel = secure::Channel::open(address, &secret)?;
+    Ok((channel.model()?, channel.free_bytes()?))
+}
+
 pub fn scan(card: Option<&Path>, connection: Option<(&str, &str)>) -> Result<Vec<Save>> {
     reader(card, connection)?.search(connection.is_some())
 }

@@ -1,7 +1,8 @@
 <script lang="ts">
+  import AirPairing from '../ui/AirPairing.svelte';
   import {secureAddress,validSecureKey} from '../transfer';
   import {invoke} from '../api';
-  import {onMount} from 'svelte';
+  import {onMount,untrack} from 'svelte';
   import Gallery from "../ui/Gallery.svelte";
   import {compatible,targetModel,platformName,requirement,type Presence,community, categories, type Listing, type CommunityApp, type Release} from '../community';
   import {formatBytes,type CardInventory,type CardReport} from '../types';
@@ -11,7 +12,8 @@
   import Icon from '../ui/Icon.svelte';
   import Modal from '../ui/Modal.svelte';
 
-  let {report,inventory,wireless=false,onChanged,busy=$bindable(false)}:{
+  let {report,inventory,detail,wireless=false,onChanged,busy=$bindable(false)}:{
+    detail?:{app:CommunityApp;presence:Presence|null;onclose:()=>void};
     wireless?:boolean;report?:CardReport; inventory:CardInventory|null; onChanged:()=>void; busy?:boolean;
   }=$props();
   let rows=$state.raw<Listing[]>([]);
@@ -57,6 +59,8 @@
   const model=$derived(!consoleSD?'ds':targetModel(wireless,detected,declared,observed));
   const target=$derived({cardPath:wireless?'secure:'+connection:report?.card_path||'',wifi:wireless?connection:null,linkKey:wireless?linkKey:null});
   const ready=$derived(!wireless||!!connection&&!!presence);
+  // Flashcart scans carry no 3DS console ID. The mounted volume identifies the card.
+  const unverifiedDetail=$derived(!!detail&&(!presence||(consoleSD&&!presence.id)));
   const rule=$derived(selected&&file?requirement(selected,file):'');
   async function inspect(){
     if(detecting||!isTauriRuntime())return;
@@ -84,7 +88,14 @@
     }catch(e){banner=String(e)}
     finally{fetching=false;}
   }
-  onMount(()=>{void load();if(!wireless)void inspect()});
+  // The card identity and app come from a single Update Centre scan.
+  untrack(()=>{
+    if(detail){
+      presence=detail.presence;
+      choose(detail.app);
+    }
+  });
+  onMount(()=>{if(!detail){void load();if(!wireless)void inspect()}});
   function reset(){category=platform=query='';installedOnly=false;limit=30}
   function choose(a:CommunityApp){
     selected=a;
@@ -96,9 +107,9 @@
     error=success=backup='';review=null;
   }
   async function check(){
-    if(!selected||!file||busy||!compatible(rule,model)||!ready)return;
+    if(!selected||!file||busy||!compatible(rule,model)||!ready||unverifiedDetail)return;
     busy=true;error=success=backup='';review=null;trusted=false;
-    try{review=await invoke<Release>('review_homebrew',{...target,slug:selected.slug,file,model:model==='ds'?'unknown':model,expectedId:presence?.id??null})}
+    try{review=await invoke<Release>('review_homebrew',{...target,slug:selected.slug,file,model:model==='ds'?'unknown':model,expectedId:wireless?presence?.id??null:report?.root_token??null})}
     catch(e){error=String(e)}
     finally{busy=false}
   }
@@ -108,7 +119,7 @@
     try{
       backup=await invoke<string|null>('apply_homebrew',{cardPath:target.cardPath,token:review.token,linkKey:target.linkKey})||'';
       success=review.recovery?'Recovery files backed up on this Mac. Check the release again before installing.':file.endsWith('.cia')?'Installer copied and verified. Finish in FBI on the 3DS.':wireless?'Copied and verified on the connected 3DS.':'Copied and verified on this card.';
-      onChanged();void inspect();
+      onChanged();if(!detail)void inspect();
     }catch(e){error=String(e);review=null}
     finally{busy=false}
   }
@@ -124,30 +135,7 @@
   {/if}
 {/snippet}
 
-<div class="catalog">
-  <header><h2>Homebrew</h2><Button variant="ghost" loading={fetching} onclick={()=>load(true)}><Icon name="refresh"/>Refresh catalog</Button></header>
-  {#if wireless}
-    <div class="receiver">
-      <strong>Secure Air Sync</strong>
-      {#if ready}
-        <p>Connected to {connection} · Keep Aura open until the transfer finishes.</p>
-        <Button size="sm" onclick={()=>{connection='';address='';linkKey='';review=null;presence=null;declared='unknown';installedOnly=false}}>Disconnect</Button>
-      {:else}
-        <p>Open Secure Air Sync in Aura on your 3DS. Enter the address and temporary key shown there.</p>
-        <div class="filters">
-          <label><input disabled={detecting} bind:value={address} aria-label="Console address" placeholder="192.168.1.20:5002" spellcheck="false" autocomplete="off"/></label>
-          <label class="key"><input type="password" disabled={detecting} bind:value={linkKey} maxlength="64" aria-label="Temporary pairing key" autocomplete="off" spellcheck="false" placeholder="26-character pairing key"/></label>
-          <Button loading={detecting} disabled={!canConnect||detecting} onclick={inspect}>{detecting?'Checking apps…':'Connect'}</Button>
-        </div>
-        <small>Spaces and dashes are optional. Lens forgets this key when you leave Homebrew.</small>
-      {/if}
-    </div>
-  {/if}
-  {#if wireless}
-    {#if ready}
-      <p class="model">{model==='unknown'?'Console model unverified · Model-specific releases are blocked.':model==='new3ds'?'New 3DS family · Verified by Aura':'Original 3DS family · Verified by Aura'}</p>
-    {/if}
-  {:else if consoleSD&&detected==='unknown'}
+{#snippet modelChoice()}
     <div class="model"><span>Target model</span>
       <select aria-label="Target console model" bind:value={declared} disabled={busy} onchange={()=>{review=null;trusted=false}}>
         <option value="unknown">Unknown · Block model-specific apps</option>
@@ -160,6 +148,32 @@
     {:else if modern && report && report.model!=='unknown'}
       <small>Older setup files suggest {report.model==='new3ds'?'New 3DS':'Original 3DS'}. Confirm the current console before installing model-specific apps.</small>
     {/if}
+{/snippet}
+
+{#if !detail}
+<div class="catalog">
+  <header><h2>Homebrew</h2><Button variant="ghost" loading={fetching} onclick={()=>load(true)}><Icon name="refresh"/>Refresh catalog</Button></header>
+  {#if wireless}
+    <div class="receiver">
+      <strong>Secure Air Sync</strong>
+      {#if ready}
+        <p>Connected to {connection} · Keep Aura open until the transfer finishes.</p>
+        <Button size="sm" onclick={()=>{connection='';address='';linkKey='';review=null;presence=null;declared='unknown';installedOnly=false}}>Disconnect</Button>
+      {:else}
+        <div class="filters">
+          <AirPairing bind:address bind:code={linkKey} disabled={detecting}/>
+          <Button loading={detecting} disabled={!canConnect||detecting} onclick={inspect}>{detecting?'Checking apps…':'Connect'}</Button>
+        </div>
+
+      {/if}
+    </div>
+  {/if}
+  {#if wireless}
+    {#if ready}
+      <p class="model">{model==='unknown'?'Console model unverified · Model-specific releases are blocked.':model==='new3ds'?'New 3DS family · Verified by Aura':'Original 3DS family · Verified by Aura'}</p>
+    {/if}
+  {:else if consoleSD&&detected==='unknown'}
+    {@render modelChoice()}
   {:else if consoleSD}<p>Target · {detected==='new3ds'?'New 3DS':'Original 3DS'}</p>{/if}
   {#if deviceError}<p class="notice warn" role="alert">{deviceError}</p>{/if}
   {#if detecting&&!wireless}<p role="status">Checking installed titles…</p>{/if}
@@ -195,10 +209,15 @@
   <p class="credit">Data from Universal-DB · Versions shown are catalog releases. Check an app to compare its files.</p>
 </div>
 
-<Modal open={!!selected} locked={busy} title={selected?.title||'Homebrew'} onclose={()=>selected=null}>
+{/if}
+
+<Modal open={!!selected} locked={busy} title={selected?.title||'Homebrew'} onclose={()=>{selected=null;detail?.onclose()}}>
   {#if selected}
     {@const a=selected}
     <div class="detail">
+      {#if detail&&consoleSD&&detected==='unknown'&&a.files.some(f=>['new','old'].includes(requirement(a,f)))}
+        {@render modelChoice()}
+      {/if}
       <div class="hero"><span class="icon">{@render tile(a)}</span><div><strong>{a.title}</strong>
         <p>{a.description}</p></div></div>
       {#if a.slug==='homebrew_launcher_dummy'}
@@ -227,7 +246,9 @@
         </label>
         <p>{file.endsWith('.cia')?'Copies an installer to the card. Open it in FBI on the 3DS to install or update the HOME Menu app.':file.endsWith('.nds')?'Copies a DS app to the Homebrew folder. Open it from a compatible DS menu.':'Open this copy from Homebrew Launcher. A separate HOME Menu installation stays unchanged.'}</p>
         <small>Only the selected file is copied. Check the project for any required data files.</small>
-        {#if !compatible(rule,model)}
+        {#if unverifiedDetail}
+          <p role="status">Close this review and refresh the card to verify its identity before checking downloads.</p>
+        {:else if !compatible(rule,model)}
           <p role="alert" class="notice warn">{platformName(rule)}. {model==='unknown'?(wireless?'Connect to a console that reports its model in Secure Air Sync.':'Choose your console model before installing.'):'This build is incompatible with the current target.'}</p>
         {:else if !ready}<p>Connect to Secure Air Sync in Aura to install or check for updates.</p>
         {:else if review}
@@ -275,7 +296,6 @@
   .model{display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:13px;color:var(--note)}
   .receiver{display:grid;gap:10px;font-size:14px;padding:16px;border-radius:14px;background:var(--rail)}
   .receiver p{line-height:1.45}
-  .receiver .filters .key {flex:1.4;min-width:200px}
   .catalog,.detail {display:grid;gap:16px;min-width:0}
   header,.filters,label,.hero {display:flex;align-items:center;gap:10px;flex-wrap:wrap}
   header,.format {justify-content:space-between}

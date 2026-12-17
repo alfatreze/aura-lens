@@ -1,10 +1,13 @@
 //! Aura Secure Air Sync v1. The pairing secret is independent of the short Push
 //! code and never travels over the wire. No automatic retry or FTP downgrade.
+mod send;
 use super::{Entry, MAX_FILE, Result, safe};
 use ring::{
     aead, hkdf,
     rand::{SecureRandom, SystemRandom},
 };
+#[cfg(test)]
+pub(crate) use send::mock;
 use std::{
     cell::RefCell,
     io::{Read, Write},
@@ -22,7 +25,7 @@ const CHUNK: usize = 16 * 1024;
 const MAGIC: &[u8; 4] = b"ASL1";
 const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
-pub(super) fn decode(raw: &str) -> Result<Zeroizing<[u8; 16]>> {
+pub(crate) fn decode(raw: &str) -> Result<Zeroizing<[u8; 16]>> {
     let mut secret = Zeroizing::new([0u8; 16]);
     let mut bits = 0usize;
     for ch in raw.bytes().filter(|b| !matches!(b, b' ' | b'-')) {
@@ -166,7 +169,7 @@ impl Session {
 
 pub(crate) struct Channel(RefCell<Session>);
 impl Channel {
-    pub(super) fn open(address: &str, key: &str) -> Result<Self> {
+    pub(crate) fn open(address: &str, key: &str) -> Result<Self> {
         let secret = decode(key)?;
         let address: SocketAddrV4 = address
             .parse()
@@ -385,6 +388,32 @@ mod tests {
         link.rename("Root Game.sav", "Root Game.sav.lens-bak")
             .unwrap();
         drop(link);
+        let game = crate::batch::tests::make_nds(33);
+        let source = backup.path().join("Demo.nds");
+        fs::write(&source, &game).unwrap();
+        let receive = || {
+            crate::push::push_via(
+                "192.168.10.11:5002",
+                key,
+                &source,
+                crate::push::PushKind::NdsRom,
+                "Demo.nds".into(),
+                None,
+                |_, _| Channel::authenticate(socket(), &*secret),
+                |_, _| {},
+            )
+        };
+        let marker = card.path().join(".decline");
+        fs::write(&marker, b"decline").unwrap();
+        assert!(receive().unwrap_err().contains("declined"));
+        let dest = card.path().join("roms/nds/Demo.nds");
+        assert!(!dest.exists());
+        fs::remove_file(marker).unwrap();
+        let report = receive().unwrap();
+        assert_eq!(report.bytes_sent, game.len() as u64);
+        assert_eq!(fs::read(&dest).unwrap(), game);
+        assert!(receive().unwrap_err().contains("already exists"));
+        assert_eq!(fs::read(dest).unwrap(), game);
         assert!(child.wait().unwrap().success());
         assert_eq!(
             fs::read(card.path().join("Root Game.sav")).unwrap(),

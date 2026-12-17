@@ -3,10 +3,11 @@
   import DsSupport from './DsSupport.svelte';
   import {onMount,tick} from 'svelte';
   import {listen} from '@tauri-apps/api/event';
-  import {discover3dsReceivers,isTauriRuntime} from '../api';
-  import {codeDigits,receiverAddress,transferIssue} from '../transfer';
-  import {formatBytes,type VolumeInfo,type PushReport,type Discovered3ds} from '../types';
+  import {isTauriRuntime} from '../api';
+  import {validSecureKey,secureAddress,transferIssue} from '../transfer';
+  import {formatBytes,type VolumeInfo,type PushReport} from '../types';
   import {eligibleCards,makeQueue,summary,moveRow,chooseSources,reviewGames,transferGame,type GamePlan,type QueueItem} from '../batch';
+  import AirPairing from '../ui/AirPairing.svelte';
   import Icon from '../ui/Icon.svelte';
   import Spinner from '../ui/Spinner.svelte';
 
@@ -16,11 +17,10 @@
   const storage='aura-lens:pending-games-v1';
   const cards=$derived(eligibleCards(volumes));
   let paths=$state<string[]>([]),target=$state('air'),address=$state(''),code=$state('');
-  let message=$state(''),checking=$state(false),finding=$state(false),checked=$state('');
-  let receivers=$state<Discovered3ds[]>([]);
+  let message=$state(''),checking=$state(false),refreshing=$state(false),checked=$state('');
   let plan=$state<GamePlan|null>(null),rows=$state<QueueItem[]>([]);
   let active=$state<number|null>(null),bytes=$state(0),started=$state(false),pause=$state(false);
-  let localInterruption=$state(false);
+  let localInterruption=$state(false),editingKey=$state(false);
   let space=$state<HTMLElement>(),heading=$state<HTMLElement>();
   let changed=$state('');
   let previousFocus:HTMLElement|null=null;
@@ -30,10 +30,10 @@
   const destination=$derived(air?'Air Sync · '+(plan?.receiver||'3DS'):(card?.name??target));
   const stats=$derived(summary(rows,plan?.available??null));
   let dsBusy=$state(false);
-  const busy=$derived(active!==null||checking||finding||dsBusy);
+  const busy=$derived(active!==null||checking||refreshing||dsBusy);
   const finished=$derived(started&&stats.verified>0&&!stats.pending.length);
-  const endpoint=$derived(receiverAddress(address));
-  const paired=$derived(!air||!!codeDigits(code));
+  const endpoint=$derived(secureAddress(address));
+  const paired=$derived(!air||(!!endpoint&&endpoint===plan?.receiver&&validSecureKey(code)));
   const current=$derived(rows.find(r=>r.index===active));
   const completed=$derived(stats.bytes-stats.remaining+bytes);
   const totalPercent=$derived(stats.bytes?Math.min(100,Math.floor(completed*100/stats.bytes)):0);
@@ -108,21 +108,12 @@
     void tick().then(()=>{if(!visible&&restore?.isConnected)restore.focus()});
     if(changed){onChanged(changed);changed=''}
   }
-  async function search(){
-    finding=true;receivers=[];message='';
-    try{
-      receivers=(await discover3dsReceivers()).filter(r=>receiverAddress(r.ip+':'+r.tcp_port));
-      if(!receivers.length)message='No consoles found. Open Receive games and artwork in Aura or enter the address below.';
-      if(receivers.length===1)setReceiver(receivers[0]);
-    }catch(e){message=String(e)}finally{finding=false}
-  }
-  function setReceiver(r:Discovered3ds){address=r.ip+':'+r.tcp_port;code='';message=''}
   async function review(){
     if(!paths.length||busy||(air?!endpoint:!card))return;
     checking=true;message='';checked='Reading game files…';
     try{
       plan=await reviewGames(paths,air?null:target,air?endpoint:null);
-      rows=makeQueue(plan);remember();void top();
+      rows=makeQueue(plan);editingKey=false;remember();void top();
     }catch(e){message=String(e)}finally{checking=false;checked=''}
   }
   function toggle(r:QueueItem){
@@ -132,25 +123,22 @@
   async function run(){
     if(!plan||busy||!paired||stats.tooLarge||!stats.pending.length||finished||interrupted)return;
     const batch=plan;
-    started=true;pause=false;message='';void top();
+    const pairing=air?code:'';
+    started=true;pause=false;editingKey=false;message='';void top();
     for(const row of stats.pending){
       if(pause)break;
       row.error='';active=row.index;bytes=0;remember(true);
       try{
-        const sendRow=()=>transferGame(batch.id,row.index,air?codeDigits(code):'');
+        const sendRow=()=>transferGame(batch.id,row.index,pairing);
         const receipt=air?await awaitReceipt('game',sendRow):await sendRow();
         if(receipt)history=[receipt,...history];
         if(batch.selected_card)changed=batch.selected_card;
         row.done=true;
-        if(air&&row.cia&&stats.pending.length){
-          message='Finish the installation prompt on your 3DS, then return to Receive before continuing.';
-          pause=true;
-        }
       }catch(e){
         row.error=String(e);
         const info=transferIssue(row.error,false);
         message=air?info.title+'. '+info.hint:'Transfer paused. Check the file or card, then retry or uncheck this file.';
-        if(air&&$pendingReceipt)code='';
+        if(air)code='';
         pause=true;
       }finally{
         bytes=0;active=null;remember();
@@ -203,11 +191,11 @@
             {/each}
           </div>
           <div>
-            <div class="between"><h2>Destination</h2><button class="link" aria-label="Refresh cards" title="Refresh cards" disabled={busy} onclick={async()=>{finding=true;try{await refresh()}finally{finding=false}}}><Icon name="refresh"/></button></div>
+            <div class="between"><h2>Destination</h2><button class="link" aria-label="Refresh cards" title="Refresh cards" disabled={busy} onclick={async()=>{refreshing=true;try{await refresh()}finally{refreshing=false}}}><Icon name="refresh"/></button></div>
             <div class="destinations">
               {#each cards as v}
                 {@const consoleCard=v.detected_target==='nintendo_3ds'}
-                <button class="dest" aria-pressed={target===v.path} disabled={busy} onclick={()=>{target=v.path;message='';remember()}}>
+                <button class="dest" aria-pressed={target===v.path} disabled={busy} onclick={()=>{target=v.path;code='';message='';remember()}}>
                   <img alt="" src={consoleCard?'/devices/console.svg':'/devices/flashcart.svg'}/>
                   <span><strong>{v.name}</strong><small>{consoleCard?'Console SD':'Flashcart · DS games only'} · {formatBytes(v.available_bytes)} free</small></span>
                   {#if target===v.path}<Icon name="check-circle" size={21}/>{/if}
@@ -220,14 +208,8 @@
               </button>
             </div>
             {#if air}
-              <p>In Aura, open Installer → Receive → Receive games and artwork. Keep both devices on the same Wi-Fi.</p>
-              <div class="buttons">
-                <input aria-label="3DS address and port" placeholder="192.168.1.20:5000" value={address} disabled={busy} oninput={e=>{address=e.currentTarget.value;code='';message=''}}/>
-                <button onclick={search} disabled={busy}>{finding?'Finding…':'Find 3DS'}</button>
-              </div>
-              {#if receivers.length>1}
-                {#each receivers as r}<button class="link" disabled={busy} onclick={()=>setReceiver(r)}>{r.model} · {r.ip}</button>{/each}
-              {/if}
+              <p>Keep both devices on the same Wi-Fi network.</p>
+              <AirPairing bind:address bind:code disabled={busy} onedit={()=>message=''}/>
             {:else if !card}
               <p class="warning">Reconnect {short(target)} and refresh, or choose another destination.</p>
             {:else}
@@ -257,7 +239,7 @@
           {#if plan.ignored}<p>{plan.ignored} unrelated or hidden entries ignored.</p>{/if}
         {/if}
         {#if stats.packages}
-          <p class="note">{#if air}Confirm each CIA installation separately in Aura on your 3DS.{:else}CIA files go to /cias. Insert the card in your 3DS and finish installation in Aura or FBI. Allow extra space for installation.{/if}</p>
+          <p class="note">{#if air}After all transfers finish, close Secure Air Sync on your 3DS and confirm each CIA installation in Aura.{:else}CIA files go to /cias. Insert the card in your 3DS and finish installation in Aura or FBI. Allow extra space for installation.{/if}</p>
         {/if}
         {#if stats.count>stats.packages}
           {#if air}
@@ -271,9 +253,12 @@
           {/if}
         {/if}
         {#if air&&!finished}
-          <div class="pair">
-            <label>Pairing code <input disabled={busy} type="password" inputmode="numeric" autocomplete="off" placeholder="000 000" maxlength="7" bind:value={code}/></label>
-            <p>Tap Accept for each file. Aura checks space and existing filenames on the console.</p>
+          {#if editingKey||!paired}
+            <AirPairing bind:address bind:code lockedAddress disabled={busy||interrupted} onedit={()=>{editingKey=true;message=''}}/>
+          {/if}
+          <div class="between">
+            <p>Check each filename and tap Accept on your 3DS.</p>
+            {#if !editingKey&&paired&&!busy}<button class="link" onclick={()=>editingKey=true}>Change pairing key</button>{/if}
           </div>
         {/if}
         {#if stats.tooLarge}<p class="warning">Select fewer games. Leave at least 128 MB free on the card.</p>{/if}
@@ -326,7 +311,7 @@
   .batch{position:fixed;inset:0;z-index:40;overflow:auto;background:#111d1b;color:#f6faf8;color-scheme:dark;--mint:#b3f5c9;--line:#354944;--quiet:#b1c8bf;--accent:var(--mint)}
   .page{max-width:950px;margin:auto;padding:0 36px;min-height:100%;display:flex;flex-direction:column}
   button,input{font:inherit;border:1px solid #49615a;border-radius:10px;padding:11px 15px;color:inherit;background:#253a35;min-width:0}
-  button,.buttons,.between,.entry,.pair,.row,.status,header,footer,.meta strong,label{display:flex;align-items:center;gap:10px}
+  button,.buttons,.between,.entry,.row,.status,header,footer,.meta strong{display:flex;align-items:center;gap:10px}
   button{font-weight:620;cursor:pointer;justify-content:center;min-height:40px;line-height:1.3}
   button:hover:not(:disabled){background:#354f48}
   button:disabled{opacity:.42;cursor:default}
@@ -357,12 +342,9 @@
   .dest[aria-pressed=true]{color:var(--mint);border-color:var(--mint);background:#1d4434}
   .dest img,.wifi{display:grid;place-items:center;width:50px;height:50px}
   .wifi{border-radius:12px;background:#162822}
-  .buttons input{flex:1;background:#0f1917}
   .meta{margin-bottom:16px;color:var(--mint)}
   .note,.warning{padding:12px 16px;border-radius:12px;background:#203632;color:#d4efdf}
   .warning,.warn{color:#ffdc95}.warning{background:#402f1d}
-  .pair{margin:10px 0;gap:20px}.pair input{width:102px;letter-spacing:.08em}
-  .pair p{flex:1}
   .list{margin:12px 0 30px;border-top:1px solid var(--line)}
   .detail,.status{min-width:0;flex:1}
   .row{padding-inline:8px;gap:14px}
@@ -373,5 +355,5 @@
   progress{width:100%;margin-top:14px;accent-color:var(--mint)}
   footer{bottom:0;margin-top:auto;border-top:1px solid var(--line);padding:20px 0}
   .status{color:var(--quiet);line-height:1.45;overflow-wrap:anywhere}
-  @media(max-width:760px){.columns{grid-template-columns:1fr}.page{padding:0 18px}.buttons,.pair{flex-wrap:wrap}}
+  @media(max-width:760px){.columns{grid-template-columns:1fr}.page{padding:0 18px}.buttons{flex-wrap:wrap}}
 </style>

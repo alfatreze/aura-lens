@@ -10,10 +10,14 @@ name = "aura-lens"
 path = "src/main.rs"
 
 [dependencies]
+zeroize = "1"
 aura-lens-core = { path = "../aura-lens-core" }
 aura-lens-ops = { path = "../aura-lens-ops" }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["termios"] }
 
 [lints]
 workspace = true

@@ -18,7 +18,7 @@ The illustration uses the New 3DS layout when the 3DS model is unknown. Select O
 
 ## Wi-Fi and detection limits
 
-Use **Add 3DS** or **Air Sync → Shortcuts**. In Aura, go to **Installer → Receive → Open Secure Air Sync**. Enter the console address and temporary 26-character key, then choose **Read shortcuts**. Connect the flashcart to a separate reader to include both. Press B in Aura when finished.
+Use **Add 3DS** or **Air Sync → Shortcuts**. In Aura, go to **Installer → Air Sync → Open Secure Air Sync**. Enter the console address and temporary 26-character key, then choose **Read shortcuts**. Connect the flashcart to a separate reader to include both. Press B in Aura when finished.
 
 Lens reads supported startup files, menu assignments and loader settings. A detected file cannot confirm that a console will boot it successfully. Check the source under the illustration for a configured mapping or a documented default. Unreadable settings, missing Lumen targets and ambiguous startup keys can produce warnings. The guide excludes controls used only inside individual applications.
 
