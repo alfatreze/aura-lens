@@ -385,11 +385,11 @@ export async function pickPushFile(): Promise<string | null> {
   const result = await open({
     directory: false,
     multiple: false,
-    title: 'Select 3DS CIA, DS ROM (.nds), Theme/Effect (.json), Cover (.bmp), or Sprite (.png)',
+    title: 'Select a theme, cover or sprite',
     filters: [
       {
-        name: 'Aura 3DS Packages & FX',
-        extensions: ['cia', 'nds', 'json', 'bmp', 'png'],
+        name: 'Aura themes and artwork',
+        extensions: ['json', 'bmp', 'png'],
       },
     ],
   });

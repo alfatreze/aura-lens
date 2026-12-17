@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod batches;
+
 use aura_lens_core::{
     BootHotkey, CardReport, CatalogShellSpec, ConsoleCheckInput, ConsoleModel,
     DeviceTarget, MigrationPhaseId, MigrationPlan, PackBundle, PicoLoaderInventory,
@@ -1171,6 +1173,7 @@ pub fn run() {
     tauri::Builder::default()
         .manage(ActiveVolumeJobs::default())
         .manage(PendingApp::default())
+        .manage(batches::Pending::default())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             get_builtin_pack,
@@ -1202,6 +1205,7 @@ pub fn run() {
             remove_shell,
             inspect_pico_loaders,
             switch_pico_loader,
+            batches::review_games, batches::transfer_game,
             push_file_to_3ds,
             preview_transfer,
             validate_effect_pack,

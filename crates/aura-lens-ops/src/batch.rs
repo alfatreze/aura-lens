@@ -1,0 +1,753 @@
+//! Reviewed game transfers. Both transports use the same immutable plan. Only
+//! the native host holds the plan used to execute a row.
+use crate::{executor, push};
+use aura_lens_core::{DeviceTarget, inspect::detect_card_target};
+use serde::Serialize;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+use tau_engine::{
+    filetypes::{Catalog, Choices, extension_of},
+    layout::{DestRequest, library_dest},
+    offline_intent as omega,
+    rom_header::inspect_rom_header,
+};
+
+static NEXT: AtomicU64 = AtomicU64::new(1);
+type Result<T> = std::result::Result<T, String>;
+const MAX_ENTRIES: usize = 20000;
+const MAX_FILES: usize = 1000;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Item {
+    pub source: String,
+    pub name: String,
+    pub bytes: u64,
+    pub destination: String,
+    pub cia: bool,
+    pub title_id: Option<String>,
+    pub issue: Option<String>,
+    #[serde(skip)]
+    hash: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Plan {
+    pub id: u64,
+    pub items: Vec<Item>,
+    pub ignored: usize,
+    pub available: Option<u64>,
+    pub selected_card: Option<String>,
+    pub receiver: Option<String>,
+    #[serde(skip)]
+    mount: Option<Mount>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Mount {
+    target: DeviceTarget,
+    #[cfg(unix)]
+    identity: (u64, u64),
+    #[cfg(not(unix))]
+    identity: Option<std::time::SystemTime>,
+}
+fn mount(root: &Path) -> Result<Mount> {
+    let meta = fs::symlink_metadata(root).map_err(|_| "Reconnect the card and review again.")?;
+    if !meta.is_dir() || meta.is_symlink() || root.parent().is_none() {
+        return Err("Select the root of a recognized card.".into());
+    }
+    let target = detect_card_target(root);
+    if matches!(target, DeviceTarget::Unknown | DeviceTarget::DspicoUf2) {
+        return Err("Choose a recognized console SD or flashcart.".into());
+    }
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(not(unix))]
+    let identity = meta.created().ok();
+    Ok(Mount { target, identity })
+}
+
+// Bounded, deterministic traversal. Never descend into hidden directories or links.
+fn collect(paths: Vec<String>, catalog: &Catalog) -> Result<(BTreeSet<PathBuf>, usize)> {
+    let mut files = BTreeSet::new();
+    let mut stack: Vec<_> = paths.into_iter().map(|p| (PathBuf::from(p), 0)).collect();
+    let mut ignored = 0;
+    let mut visited = 0;
+    while let Some((path, depth)) = stack.pop() {
+        visited += 1;
+        if visited > MAX_ENTRIES || depth > 24 || !path.is_absolute() {
+            return Err("Choose a smaller folder or individual game files.".into());
+        }
+        let meta = fs::symlink_metadata(&path).map_err(|e| format!("{} · {e}", path.display()))?;
+        if meta.is_symlink()
+            || path
+                .file_name()
+                .is_none_or(|n| n.as_encoded_bytes().starts_with(b"."))
+        {
+            ignored += 1;
+        } else if meta.is_dir() {
+            for entry in fs::read_dir(&path).map_err(|e| format!("{} · {e}", path.display()))? {
+                if visited + stack.len() >= MAX_ENTRIES {
+                    return Err("This folder is too large. Select a smaller folder.".into());
+                }
+                stack.push((entry.map_err(|e| e.to_string())?.path(), depth + 1));
+            }
+        } else if meta.is_file()
+            && (depth == 0
+                || catalog
+                    .claimants(&extension_of(&path.to_string_lossy()))
+                    .iter()
+                    .any(|id| matches!(*id, "nds" | "3ds")))
+        {
+            files.insert(fs::canonicalize(&path).map_err(|e| e.to_string())?);
+            if files.len() > MAX_FILES {
+                return Err("Select up to 1,000 games at a time.".into());
+            }
+        } else {
+            ignored += 1
+        }
+    }
+    if files.is_empty() {
+        return Err("No games found. Choose .nds files or .cia packages.".into());
+    }
+    Ok((files, ignored))
+}
+
+fn digest(path: &Path, size: u64) -> Result<String> {
+    let (exists, bytes, hash) = omega::sha256_file_if_exists(path);
+    hash.filter(|_| exists && bytes == size)
+        .ok_or_else(|| "Couldn’t verify this file. Check the drive and review again.".into())
+}
+
+fn header_crc(data: &[u8]) -> u16 {
+    let mut crc = 0xffffu16;
+    for byte in data {
+        crc ^= u16::from(*byte);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0xa001
+            } else {
+                crc >> 1
+            }
+        }
+    }
+    crc
+}
+
+fn check_item(item: &mut Item, catalog: &Catalog, target: DeviceTarget, wifi: bool) -> Result<()> {
+    let path = Path::new(&item.source);
+    let ext = extension_of(&item.name);
+    let platform = match ext.as_str() {
+        "nds" => "nds",
+        "cia" if target == DeviceTarget::Nintendo3ds => "3ds",
+        "cia" => return Err("Choose a 3DS for this package.".into()),
+        "3ds" | "cci" => return Err("Cartridge image. Choose an installable CIA instead.".into()),
+        _ => return Err("Only DS games and 3DS CIA packages can be added here.".into()),
+    };
+    item.bytes = path.metadata().map_err(|e| e.to_string())?.len();
+    if !(1..=push::PUSH_MAX_PAYLOAD_BYTES).contains(&item.bytes) {
+        return Err("Empty file or too large for FAT32.".into());
+    }
+    if wifi {
+        push::validate_push_filename(&item.name)?
+    }
+    if item.name.contains('\\') || item.name.trim() != item.name {
+        return Err("Rename this file before adding it.".into());
+    }
+    let mut header = Vec::new();
+    File::open(path)
+        .and_then(|f| f.take(128 * 1024).read_to_end(&mut header))
+        .map_err(|e| e.to_string())?;
+    let info = inspect_rom_header(&header, Some(platform));
+    // Omega identifies retail codes. devkitPro homebrew, including Aura Lite,
+    // can use the reserved #### marker with a normal NDS header and checksum.
+    let detected = match info.as_ref().and_then(|i| i.platform_id.as_deref()) {
+        None if !item.cia
+            && header.len() >= 0x160
+            && &header[12..16] == b"####"
+            && matches!(header[0x12], 0 | 2 | 3) =>
+        {
+            "nds"
+        }
+        None => return Err("Unrecognized game header. Check this file.".into()),
+        Some(id) => id,
+    };
+    let verdict = catalog.resolve(&item.name, Some(detected), &Choices::default());
+    if detected != platform || verdict.system.as_deref() != Some(platform) {
+        return Err("The file contents and extension disagree.".into());
+    }
+    if item.cia {
+        if !header.starts_with(&[0x20, 0x20, 0, 0, 0, 0]) {
+            return Err("This is not a CIA package.".into());
+        }
+        let length = |p| u32::from_le_bytes(header[p..p + 4].try_into().unwrap()) as u64;
+        let offset = [0, 8, 12, 16]
+            .into_iter()
+            .map(|p| length(p).next_multiple_of(64))
+            .sum::<u64>();
+        let content = u64::from_le_bytes(header[24..32].try_into().unwrap());
+        if content == 0
+            || length(8) == 0
+            || length(12) == 0
+            || length(16) < 0x194
+            || offset.saturating_add(content) > item.bytes
+        {
+            return Err("Incomplete CIA. Check the original file.".into());
+        }
+        let id = push::extract_cia_title_id(path);
+        if id >> 32 != 0x00040000 || id as u32 == 0 {
+            return Err("Only base applications are supported. Updates, DLC and system titles are excluded.".into());
+        }
+        item.title_id = Some(format!("{id:016X}"));
+    } else {
+        if header.len() < 0x160
+            || header_crc(&header[..0x15e]).to_le_bytes() != header[0x15e..0x160]
+        {
+            return Err("The DS header checksum does not match. Check the original file.".into());
+        }
+        for p in [0x20, 0x30] {
+            let offset = u32::from_le_bytes(header[p..p + 4].try_into().unwrap()) as u64;
+            let len = u32::from_le_bytes(header[p + 12..p + 16].try_into().unwrap()) as u64;
+            if offset < 0x160 || len == 0 || offset + len > item.bytes {
+                return Err("Incomplete DS game. Check the original file.".into());
+            }
+        }
+    }
+    let rel = library_dest(&DestRequest {
+        hardware_id: if target == DeviceTarget::DspicoSd {
+            "dspico"
+        } else {
+            "aura"
+        },
+        folder: if item.cia {
+            Some("cias")
+        } else if target == DeviceTarget::DspicoSd {
+            None
+        } else {
+            Some("roms/nds")
+        },
+        item_platform: Some(platform),
+        file_name: &item.name,
+        ..Default::default()
+    })
+    .ok_or("Cannot resolve game folder.")?;
+    item.destination = omega::validate_intent_dest_rel(&rel)?;
+    item.hash = digest(path, item.bytes)?;
+    Ok(())
+}
+
+fn directory(root: &Path, rel: &str, create: bool) -> Result<PathBuf> {
+    let mut dir = root.to_owned();
+    for part in Path::new(rel).parent().unwrap().components() {
+        dir.push(part);
+        if create
+            && let Err(e) = fs::create_dir(&dir)
+            && e.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(e.to_string());
+        }
+        match fs::symlink_metadata(&dir) {
+            Ok(m) if m.is_dir() && !m.is_symlink() => (),
+            Err(e) if !create && e.kind() == io::ErrorKind::NotFound => (),
+            _ => return Err("The destination folder is blocked or points elsewhere.".into()),
+        }
+    }
+    Ok(dir)
+}
+
+fn reconcile(root: &Path, item: &Item) -> Result<()> {
+    use omega::*;
+    let rel = &item.destination;
+    let key = root.to_string_lossy();
+    let dst = directory(root, rel, false)?.join(&item.name);
+    let mut card = BTreeMap::new();
+    match fs::symlink_metadata(&dst) {
+        Ok(m) if m.is_file() && !m.is_symlink() => {
+            let sha256 = if m.len() == item.bytes {
+                Some(digest(&dst, m.len())?)
+            } else {
+                None
+            };
+            card.insert(
+                rel.clone(),
+                ObservedCardFile {
+                    rel_path: rel.clone(),
+                    exists: true,
+                    bytes: m.len(),
+                    sha256,
+                },
+            );
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        _ => return Err("Destination is not a regular game file.".into()),
+    }
+    let intent = OfflineIntentRecord {
+        id: item.hash.clone(),
+        card_key: key.to_string(),
+        card_label: key.to_string(),
+        target_id: "aura".into(),
+        op_kind: IntentOpKind::CopyToCard,
+        title: item.name.clone(),
+        source_path: Some(item.source.clone()),
+        dest_rel_path: rel.clone(),
+        expected_source_sha256: Some(item.hash.clone()),
+        expected_card_sha256: None,
+        patch_spec: None,
+        status: IntentStatus::Queued,
+        created_at: 0,
+        updated_at: 0,
+    };
+    let host = BTreeMap::from([(
+        item.source.clone(),
+        ObservedHostFile {
+            path: item.source.clone(),
+            exists: true,
+            bytes: item.bytes,
+            sha256: Some(item.hash.clone()),
+        },
+    )]);
+    let plan = reconcile_offline_intents(&key, &key, "aura", &[intent], &card, &host);
+    match plan.items[0].verdict {
+        ReconcileVerdict::Ready => Ok(()),
+        ReconcileVerdict::AlreadySatisfied => Err("Already on the card. Exact match.".into()),
+        _ => Err("A different file uses this name. Rename the new file or skip it.".into()),
+    }
+}
+
+pub fn review(
+    paths: Vec<String>,
+    selected_card: Option<String>,
+    receiver: Option<String>,
+    mut progress: impl FnMut(&str, usize, usize),
+) -> Result<Plan> {
+    if selected_card.is_some() == receiver.is_some() {
+        return Err("Choose one destination.".into());
+    }
+    if let Some(ref addr) = receiver {
+        let endpoint = addr
+            .parse::<std::net::SocketAddrV4>()
+            .map_err(|_| "Use the IPv4 address and port shown on the 3DS.")?;
+        if endpoint.port() == 0
+            || endpoint.ip().is_unspecified()
+            || endpoint.ip().is_multicast()
+            || endpoint.ip().is_broadcast()
+        {
+            return Err("Check the 3DS address.".into());
+        }
+    }
+    let root = selected_card.as_deref().map(Path::new);
+    let mount = root.map(mount).transpose()?;
+    let target = mount
+        .as_ref()
+        .map_or(DeviceTarget::Nintendo3ds, |m| m.target);
+    let catalog = Catalog::builtin();
+    let (files, ignored) = collect(paths, &catalog)?;
+    let installed = if let Some(root) = root
+        && target == DeviceTarget::Nintendo3ds
+        && files
+            .iter()
+            .any(|p| extension_of(&p.to_string_lossy()) == "cia")
+    {
+        aura_lens_core::browse_card(root)
+            .map_err(|e| e.message)?
+            .installed_paths
+    } else {
+        BTreeMap::new()
+    };
+    let total = files.len();
+    let mut items = Vec::new();
+    let (mut hashes, mut names, mut ids) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    for path in files {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("Rename the file using a valid filename.")?
+            .to_owned();
+        progress(&name, items.len() + 1, total);
+        let mut item = Item {
+            source: path.display().to_string(),
+            cia: extension_of(&name) == "cia",
+            name,
+            bytes: 0,
+            destination: String::new(),
+            title_id: None,
+            hash: String::new(),
+            issue: None,
+        };
+        let mut check = || -> Result<()> {
+            check_item(&mut item, &catalog, target, receiver.is_some())?;
+            if let Some(root) = root {
+                reconcile(root, &item)?;
+                if let Some(id) = &item.title_id
+                    && installed.contains_key(&id[8..].to_ascii_lowercase())
+                {
+                    return Err("A matching title is already on this card.".into());
+                }
+            }
+            if hashes.contains(&item.hash) {
+                return Err("Duplicate in this batch.".into());
+            }
+            if names.contains(&item.destination.to_lowercase()) {
+                return Err("Name already used in this batch. Rename this file.".into());
+            }
+            if let Some(id) = &item.title_id
+                && !ids.insert(id.clone())
+            {
+                return Err("Another package for this title is already in the batch.".into());
+            }
+            hashes.insert(item.hash.clone());
+            names.insert(item.destination.to_lowercase());
+            Ok(())
+        };
+        let result = check();
+        item.issue = result.err();
+        items.push(item);
+    }
+    let available = root
+        .map(|p| {
+            executor::available_space_for_path(p)
+                .ok_or("Cannot check card space. Reconnect and review again.")
+        })
+        .transpose()?;
+    Ok(Plan {
+        id: NEXT.fetch_add(1, Ordering::Relaxed),
+        items,
+        ignored,
+        available,
+        selected_card,
+        receiver,
+        mount,
+    })
+}
+
+impl Plan {
+    pub fn transfer(
+        &self,
+        index: usize,
+        code: &str,
+        progress: impl FnMut(u64, u64),
+    ) -> Result<Option<push::PushReport>> {
+        self.transfer_via(index, code, push::connect_receiver, progress)
+    }
+    fn transfer_via<R: Read, W: Write>(
+        &self,
+        index: usize,
+        code: &str,
+        connect: impl FnOnce(&str) -> Result<(R, W)>,
+        mut progress: impl FnMut(u64, u64),
+    ) -> Result<Option<push::PushReport>> {
+        let item = self.items.get(index).ok_or("Unknown transfer.")?;
+        if let Some(issue) = &item.issue {
+            return Err(issue.clone());
+        }
+        let source = Path::new(&item.source);
+        if !fs::symlink_metadata(source)
+            .is_ok_and(|m| m.is_file() && !m.is_symlink() && m.len() == item.bytes)
+        {
+            return Err("File missing or changed. Review the batch again.".into());
+        }
+        if let Some(receiver) = &self.receiver {
+            let kind = if item.cia {
+                push::PushKind::Cia
+            } else {
+                push::PushKind::NdsRom
+            };
+            return push::push_via(
+                receiver,
+                code,
+                source,
+                kind,
+                item.name.clone(),
+                Some(&item.hash),
+                connect,
+                progress,
+            )
+            .map(Some);
+        }
+        let root = Path::new(self.selected_card.as_ref().ok_or("Select a card.")?);
+        let _guard = executor::VolumeWriteGuard::acquire(root)?;
+        let verify_mount = || {
+            if Some(mount(root)?) != self.mount {
+                return Err("The card has changed. Review the batch again.".to_string());
+            }
+            Ok(())
+        };
+        verify_mount()?;
+        reconcile(root, item)?;
+        executor::check_space(
+            item.bytes,
+            executor::available_space_for_path(root).ok_or("Cannot read free space.")?,
+        )?;
+        let dir = directory(root, &item.destination, true)?;
+        let dst = dir.join(&item.name);
+        let part = dir.join(format!(
+            ".lens-{}-{}-{}.part",
+            std::process::id(),
+            self.id,
+            index
+        ));
+        let mut copy = || -> io::Result<()> {
+            let mut reader = File::open(source)?.take(item.bytes + 1);
+            let mut writer = File::create_new(&part)?;
+            let stage = || -> io::Result<()> {
+                let mut buf = vec![0; 256 * 1024];
+                let mut done = 0;
+                loop {
+                    let n = reader.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    writer.write_all(&buf[..n])?;
+                    done += n as u64;
+                    progress(done, item.bytes);
+                }
+                writer.sync_all()?;
+                drop(writer);
+                if digest(&part, item.bytes).map_err(io::Error::other)? != item.hash {
+                    return Err(io::Error::other(
+                        "File changed or verification failed. Review the batch again.",
+                    ));
+                }
+                verify_mount().map_err(io::Error::other)?;
+                directory(root, &item.destination, false).map_err(io::Error::other)?;
+                // Never fall back to a potentially overwriting std::fs::rename.
+                #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+                {
+                    use rustix::fs::{CWD, RenameFlags, renameat_with};
+                    renameat_with(CWD, &part, CWD, &dst, RenameFlags::NOREPLACE)?;
+                }
+                #[cfg(not(any(
+                    target_vendor = "apple",
+                    target_os = "linux",
+                    target_os = "android"
+                )))]
+                {
+                    fs::hard_link(&part, &dst)?;
+                    fs::remove_file(&part)?;
+                }
+                Ok(())
+            };
+            let result = stage();
+            if result.is_err()
+                && verify_mount().is_ok()
+                && directory(root, &item.destination, false).is_ok()
+            {
+                let _ = fs::remove_file(&part);
+            }
+            result
+        };
+        copy().map_err(|e| format!("Couldn’t copy {}. {e}", item.name))?;
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_nds(suffix: u8) -> Vec<u8> {
+        let mut data = vec![0; 65536];
+        data[..4].copy_from_slice(b"Demo");
+        data[12..16].copy_from_slice(b"ABCE");
+        data[0x15e] = 1;
+        for i in [0x20, 0x30] {
+            data[i + 1] = 4;
+            data[i + 12] = 32;
+        }
+        let crc = header_crc(&data[..0x15e]);
+        data[0x15e..0x160].copy_from_slice(&crc.to_le_bytes());
+        data[4000] = suffix;
+        data
+    }
+    fn make_cia(id: u64) -> Vec<u8> {
+        let mut data = vec![0; 0x3000];
+        for (off, n) in [(0, 0x2020u32), (8, 64), (12, 64), (16, 0x200), (24, 128)] {
+            data[off..off + 4].copy_from_slice(&n.to_le_bytes());
+        }
+        data[0x224c..0x2254].copy_from_slice(&id.to_be_bytes());
+        data
+    }
+    fn card(d: &Path) -> Plan {
+        review(
+            vec![d.join("in").display().to_string()],
+            Some(d.display().to_string()),
+            None,
+            |_, _, _| {},
+        )
+        .unwrap()
+    }
+    fn fixture() -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        fs::create_dir(d.join("in")).unwrap();
+        fs::write(d.join("in/a.nds"), make_nds(1)).unwrap();
+        fs::write(d.join("in/b.cia"), make_cia(0x000400000a0a0000)).unwrap();
+        fs::write(d.join("_picoboot.nds"), "demo").unwrap();
+        tmp
+    }
+    #[test]
+    fn reviewed_flashcart_and_console() {
+        let tmp = fixture();
+        let d = tmp.path();
+        fs::create_dir(d.join("in/mixed")).unwrap();
+        fs::write(d.join("in/mixed/c.NDS"), make_nds(1)).unwrap();
+        fs::write(d.join("in/mixed/extra.sav"), "untouched").unwrap();
+        fs::write(d.join("in/mixed/system.cia"), make_cia(0x000400100a0a0000)).unwrap();
+        let p = card(d);
+        assert_eq!(p.ignored, 1);
+        assert_eq!(p.items.len(), 4);
+        assert!(p.items[1].issue.as_ref().unwrap().contains("3DS"));
+        assert!(p.transfer(1, "", |_, _| {}).is_err());
+        assert!(!d.join("roms").exists());
+        p.transfer(0, "", |_, _| {}).unwrap();
+        assert_eq!(fs::read(d.join("roms/nds/a.nds")).unwrap(), make_nds(1));
+        assert!(p.items[2].issue.as_ref().unwrap().contains("Duplicate"));
+        fs::create_dir(d.join("Nintendo 3DS")).unwrap();
+        let p = card(d);
+        assert!(p.items[0].issue.as_ref().unwrap().contains("Exact"));
+        assert!(
+            p.items[3]
+                .issue
+                .as_ref()
+                .unwrap()
+                .contains("base applications")
+        );
+        p.transfer(1, "", |_, _| {}).unwrap();
+        assert_eq!(
+            fs::read(d.join("cias/b.cia")).unwrap(),
+            make_cia(0x000400000a0a0000)
+        );
+        assert!(!d.join("roms/nds/extra.sav").exists());
+    }
+    #[test]
+    fn homebrew_marker_requires_a_valid_checksum_and_reviewed_card() {
+        let tmp = fixture();
+        let d = tmp.path();
+        let mut game = make_nds(4);
+        game[12..16].copy_from_slice(b"####");
+        fs::write(d.join("in/a.nds"), &game).unwrap();
+        assert!(
+            card(d).items[0]
+                .issue
+                .as_ref()
+                .unwrap()
+                .contains("checksum")
+        );
+        let crc = header_crc(&game[..0x15e]);
+        game[0x15e..0x160].copy_from_slice(&crc.to_le_bytes());
+        fs::write(d.join("in/a.nds"), &game).unwrap();
+        let plan = card(d);
+        assert!(plan.items[0].issue.is_none());
+        fs::create_dir(d.join("Nintendo 3DS")).unwrap();
+        assert!(
+            plan.transfer(0, "", |_, _| {})
+                .unwrap_err()
+                .contains("card has changed")
+        );
+        assert!(!d.join("roms").exists());
+    }
+    #[test]
+    fn changed_and_conflicting_files_are_never_committed() {
+        let tmp = fixture();
+        let d = tmp.path();
+        let p = card(d);
+        fs::write(d.join("in/a.nds"), make_nds(2)).unwrap();
+        assert!(p.transfer(0, "", |_, _| {}).is_err());
+        assert_eq!(fs::read_dir(d.join("roms/nds")).unwrap().count(), 0);
+        let p = card(d);
+        let dst = d.join("roms/nds/a.nds");
+        assert!(
+            p.transfer(0, "", |_, _| fs::write(&dst, "keep").unwrap())
+                .is_err()
+        );
+        assert_eq!(fs::read(&dst).unwrap(), b"keep");
+        assert!(
+            card(d).items[0]
+                .issue
+                .as_ref()
+                .unwrap()
+                .contains("different file")
+        );
+        fs::remove_file(d.join("_picoboot.nds")).unwrap();
+        assert!(mount(d).is_err());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn refuse_links_and_invalid_headers() {
+        let tmp = fixture();
+        let d = tmp.path();
+        std::os::unix::fs::symlink(d.join("in"), d.join("roms")).unwrap();
+        fs::write(d.join("in/c.nds"), "invalid").unwrap();
+        let p = card(d);
+        assert!(p.items.iter().all(|i| i.issue.is_some()));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn two_files_use_separate_authenticated_receipts() {
+        use sha2::{Digest, Sha256};
+        use std::{os::unix::net::UnixStream, thread};
+        let tmp = fixture();
+        let d = tmp.path();
+
+        let p = review(
+            vec![d.join("in").display().to_string()],
+            None,
+            Some("192.168.1.45:5000".into()),
+            |_, _, _| {},
+        )
+        .unwrap();
+        for (i, kind) in [2, 1].into_iter().enumerate() {
+            let (mut client, host) = UnixStream::pair().unwrap();
+            let rx = thread::spawn(move || {
+                let mut h = [0; 96];
+                client.read_exact(&mut h).unwrap();
+                assert_eq!(h[5], kind);
+                let mut name = vec![0; u16::from_be_bytes([h[6], h[7]]) as usize];
+                client.read_exact(&mut name).unwrap();
+                let nonce = h[24..32].try_into().unwrap();
+                let sha = h[32..64].try_into().unwrap();
+                writeln!(
+                    client,
+                    "{}",
+                    push::expected_push_accept("123456", &nonce, &sha)
+                )
+                .unwrap();
+                let mut payload =
+                    vec![0; u64::from_be_bytes(h[8..16].try_into().unwrap()) as usize];
+                client.read_exact(&mut payload).unwrap();
+                assert_eq!(Sha256::digest(&payload)[..], sha);
+                writeln!(
+                    client,
+                    "{}",
+                    push::expected_push_ack("123456", &nonce, &sha)
+                )
+                .unwrap();
+            });
+            let report = p
+                .transfer_via(
+                    i,
+                    "123456",
+                    |_| Ok((host.try_clone().unwrap(), host)),
+                    |_, _| {},
+                )
+                .unwrap()
+                .unwrap();
+            rx.join().unwrap();
+            assert_eq!(report.filename, p.items[i].name);
+            assert_eq!(report.sha256_hex, p.items[i].hash);
+        }
+        fs::write(d.join("in/a.nds"), make_nds(3)).unwrap();
+        assert!(
+            p.transfer(0, "123456", |_, _| {})
+                .unwrap_err()
+                .contains("changed")
+        );
+    }
+}

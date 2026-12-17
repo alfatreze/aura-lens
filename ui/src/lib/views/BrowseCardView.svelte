@@ -34,6 +34,7 @@
   interface Props {
     section: 'browse' | 'saves' | 'files';
     copying?:boolean;
+    onGames?:()=>void;
     excludeSaves?: Set<string>;
     initialPath?: string;
     artworkBusy?: boolean;
@@ -48,7 +49,7 @@
   }
 
   let {
-    copying=$bindable(false), section, initialPath, excludeSaves, artworkBusy = $bindable(false),
+    copying=$bindable(false), onGames, section, initialPath, excludeSaves, artworkBusy = $bindable(false),
     cardPath,
     inventory,
     loading,
@@ -216,7 +217,8 @@
         <label class="find"><Icon name="search" size={17}/>
           <input type="search" aria-label="Search library" bind:value={searchQuery} placeholder="Search titles or codes" />
         </label>
-        <button class="art-action" onclick={() => artworkOpen = true}><Icon name="layers"/> Manage covers</button>
+        {#if onGames}<button class="art-action add-games" disabled={artworkBusy} onclick={onGames}><Icon name="gamepad"/> Add games</button>{/if}
+        <button class="art-action" title="Manage covers" aria-label="Manage covers" onclick={() => artworkOpen = true}><Icon name="layers"/></button>
       </div>
       {#if loading}<p role="status">Updating library…</p>{/if}
       {#if !items.length}
@@ -490,6 +492,8 @@
   .art-action {cursor:pointer;font-weight:550}
   .art-action {color:var(--accent);border-color:transparent}
   .art-action:hover {background:var(--bg-subtle)}
+  .art-action.add-games{background:var(--accent);color:var(--paper);font-weight:650}
+  .art-action.add-games:hover{filter:brightness(.92)}
   .shelf,.item-list {list-style:none;padding:0;margin:0}
   .shelf {display:grid;grid-template-columns:repeat(auto-fill,minmax(122px,1fr));gap:26px 20px}
   .shelf li {min-width:0}

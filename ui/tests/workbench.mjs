@@ -52,6 +52,14 @@ const output = await build({
       if(test?.source)choose(local.find(s=>s.name===test.source)!.path);
       if(test?.action)selected=rows.find(r=>r.action===test.action)!.id;
     `};
+    if (filename.endsWith('/GameTransfers.svelte')) return {code:content.replace('await transferGame(', 'await (globalThis as any).__batchSend(') + `
+      const test=(globalThis as any).__batch;
+      if(test){
+        plan=test.plan;target=plan!.selected_card??'air';code='003012';
+        rows=makeQueue(plan!);paths=rows.map(r=>r.source);
+        test.capture?.({run,edit,read:()=>({rows,stats,finished,active,code,pause,message,history})});
+      }
+    `};
     if (filename.endsWith('/AirSyncView.svelte')) return {code:content + airFixture};
     if (filename.endsWith('/ProfilesView.svelte')) return {code:content + "inventory = (globalThis as any).__players; if ((globalThis as any).__edit) { openEditor(inventory!.items[0].profile); browsingSet = (globalThis as any).__setIndex ?? 0; }"};
     if (filename.endsWith('/SoftwareView.svelte')) return {code:content + "page=(globalThis as any).__page||'main';"};
@@ -69,6 +77,8 @@ const output = await build({
         "export {default as LibraryArtwork} from '/src/lib/views/LibraryArtwork.svelte'",
         "export {playStats, duration, portraitSets, playerTitles, separateSaves, readSet, writeSet} from '/src/lib/players.ts'",
         "export {inGroup, libraryItems} from '/src/lib/library.ts'",
+        "export {default as GameTransfers} from '/src/lib/views/GameTransfers.svelte'",
+        "export {summary,moveRow,makeQueue,eligibleCards} from '/src/lib/batch.ts'",
         "export {default as AirSync} from '/src/lib/views/AirSyncView.svelte'",
         "export {receiverAddress, codeDigits, transferIssue} from '/src/lib/transfer.ts'",
         "export {default as App} from '/src/App.svelte'",
@@ -83,7 +93,7 @@ const output = await build({
 const file = resolve('node_modules/.workbench-' + process.pid + '.mjs');
 await writeFile(file, output.output[0].code);
 try {
-  const { guide:shortcutsGuide, dsCombo, sources, standardConsole, combine, gameInfo, compatible, community, editValue, currentValue, playStats, duration, portraitSets, playerTitles, separateSaves, readSet, writeSet, inspectProfiles, App, LibraryArtwork, inGroup, libraryItems, AirSync, receiverAddress, codeDigits, transferIssue, inspectCard, browseCard, listVolumes, preferredVolume, device, backupTask, runBackupCard, proposePlansForCard } = await import(pathToFileURL(file));
+  const { GameTransfers,makeQueue,moveRow,summary,eligibleCards,guide:shortcutsGuide, dsCombo, sources, standardConsole, combine, gameInfo, compatible, community, editValue, currentValue, playStats, duration, portraitSets, playerTitles, separateSaves, readSet, writeSet, inspectProfiles, App, LibraryArtwork, inGroup, libraryItems, AirSync, receiverAddress, codeDigits, transferIssue, inspectCard, browseCard, listVolumes, preferredVolume, device, backupTask, runBackupCard, proposePlansForCard } = await import(pathToFileURL(file));
   const volumes = await listVolumes();
   async function screen(name, view = 'overview', override = null, action = null, step = 0, completed = false) {
     const path = volumes.find(v => v.name === name).path;
@@ -319,7 +329,9 @@ try {
   assert.match(await screen('N3DS','overview',null,'backup',0,true), /Backup Complete/);
   const air = await screen('PICO', 'push3ds');
   assert.match(air, /Air Sync/);
-  assert.match(air, /Single file/);
+  assert.match(air, /Add games.*whole folder/s);
+  assert.match(air, /Send a single file/);
+  assert.match(consoleView, /Add games/);
   assert.match(air, /Copy saves from a 3DS.*FTPD/s);
   assert.match(air, /Backdrop effect/);
   assert.match(air, /Open Receive Sheet/);
@@ -358,6 +370,52 @@ try {
   assert.equal(codeDigits('1234567'), '');
   assert.equal(codeDigits('123x456'), '');
   assert.match(transferIssue('UnknownCommit', false).title, /before sending again/);
+  {
+  const files=['one.cia','two.nds','three.cia','four.nds','other.3ds'].map((name,index)=>({
+    name,source:'/source/'+name,destination:'',bytes:4096,cia:name.endsWith('cia'),issue:index===4?'Cartridge image':null,
+  }));
+  const airPlan={id:1,items:files,ignored:1,receiver:'192.168.1.12:5000',selected_card:null,available:null};
+  const directPlan={...airPlan,receiver:null,selected_card:'/Volumes/N3DS',available:1e9};
+  const q=makeQueue(directPlan);
+  assert.deepEqual(q.map(r=>r.index),[1,3,0,2,4]);
+  assert.equal(summary(q,128*1024*1024+16000).tooLarge,true);
+  assert.equal(summary(q,null).count,4);
+  assert.equal(summary(q,null).blocked,1);
+  assert.equal(moveRow(q,0,1)[0].index,3);
+  assert.equal(eligibleCards([{detected_target:'unknown'},{detected_target:'dspico_uf2'},
+    {detected_target:'nintendo_3ds',media_kind:'nvme'},{detected_target:'dspico_sd'}]).length,1);
+  let actions;
+  function showBatch(plan){
+    globalThis.__batch={plan,capture: value=>actions=value};
+    try{return render(GameTransfers,{props:{volumes:[],visible:true}}).body;}
+    finally{delete globalThis.__batch}
+  }
+  assert.match(showBatch(airPlan),/4 selected.*1 skipped.*Pairing code.*Send games/s);
+  assert.match(showBatch(directPlan),/4 selected.*1 skipped.*Copy to card/s);
+  const sent=[];
+  let fail=true;
+  globalThis.__batchSend=async(id,index,code)=>{
+    assert.equal(id,1);sent.push(index);
+    if(fail&&index===3){fail=false;throw Error('Disconnected')}
+    return code?{filename:files[index].name}:null;
+  };
+  await Promise.all([actions.run(),actions.run()]);
+  assert.deepEqual(sent,[1,3]);
+  assert.equal(actions.read().stats.verified,1);
+  await actions.run();
+  assert.deepEqual(sent,[1,3,3,0,2]);
+  assert.ok(actions.read().finished);
+  sent.length=0;
+  showBatch(airPlan);
+  await actions.run();
+  assert.deepEqual(sent,[1,3,0]);
+  assert.ok(actions.read().pause);
+  await actions.run();
+  assert.deepEqual(sent,[1,3,0,2]);
+  assert.equal(actions.read().history.length,4);
+  assert.equal(actions.read().code,'');
+  delete globalThis.__batchSend;
+  }
   function transfer(test, props = {}) {
     globalThis.__air = test;
     try { return render(AirSync, {props}).body.replace(/<!--.*?-->/gs,''); }

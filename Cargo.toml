@@ -1,4 +1,5 @@
 [workspace]
+exclude = ["vendor/tau-omega"]
 members = [
     "crates/aura-lens-core",
     "crates/aura-lens-ops",

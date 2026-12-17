@@ -571,12 +571,39 @@ pub fn preview_transfer(path: &Path) -> Result<TransferPreview, String> {
     Ok(TransferPreview { kind, total_bytes, effect })
 }
 
+pub(crate) fn connect_receiver(addr: &str) -> Result<(TcpStream, TcpStream), String> {
+    let stream = TcpStream::connect(addr)
+        .map_err(|e| format!("Failed connecting to Aura on {addr}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(90)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(45)));
+    let reader = stream.try_clone().map_err(|e| format!("Failed cloning TCP stream: {e}"))?;
+    Ok((reader, stream))
+}
+
 fn push_file_with_kind_and_name<F>(
     host_port: &str,
     pairing_code: &str,
     file_path: &Path,
     kind: PushKind,
     wire_filename: String,
+    on_progress: F,
+) -> Result<PushReport, String>
+where
+    F: FnMut(u64, u64),
+{
+    push_via(
+        host_port, pairing_code, file_path, kind, wire_filename, None, connect_receiver, on_progress,
+    )
+}
+
+pub(crate) fn push_via<F, R: Read, W: Write>(
+    host_port: &str,
+    pairing_code: &str,
+    file_path: &Path,
+    kind: PushKind,
+    wire_filename: String,
+    reviewed_hash: Option<&str>,
+    connect: impl FnOnce(&str) -> Result<(R, W), String>,
     mut on_progress: F,
 ) -> Result<PushReport, String>
 where
@@ -593,6 +620,9 @@ where
     let addr = normalize_host_port(host_port)?;
     let (sha256, total_bytes) = sha256_file(file_path)?;
     let sha256_hex = hex_encode_32(&sha256);
+    if reviewed_hash.is_some_and(|expected| expected != sha256_hex) {
+        return Err("File changed after review. Review the batch again.".into());
+    }
     let title_id = if kind == PushKind::Cia {
         extract_cia_title_id(file_path)
     } else {
@@ -611,11 +641,7 @@ where
         pairing_code,
     )?;
 
-    let mut stream = TcpStream::connect(&addr)
-        .map_err(|e| format!("Failed connecting to Aura on {addr}: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(90)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(45)));
-
+    let (reader, mut stream) = connect(&addr)?;
     stream
         .write_all(&header)
         .map_err(|e| format!("Failed sending Aura Push v2 header: {e}"))?;
@@ -627,11 +653,7 @@ where
         .map_err(|e| format!("Failed flushing v2 header: {e}"))?;
 
     // Wait for authenticated Tap-to-Accept confirmation ("ACCEPT:<64-hex>\n") before streaming payload.
-    let mut reader = BufReader::new(
-        stream
-            .try_clone()
-            .map_err(|e| format!("Failed cloning TCP stream: {e}"))?,
-    );
+    let mut reader = BufReader::new(reader);
     let gate_line = read_bounded_line(&mut reader, MAX_CONTROL_LINE_BYTES)
         .map_err(|e| format!("Timed out or failed waiting for 3DS Tap-to-Accept: {e}"))?;
     let gate_trimmed = gate_line.trim();

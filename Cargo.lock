@@ -132,10 +132,12 @@ dependencies = [
  "jpeg-decoder",
  "png",
  "reqwest 0.12.28",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "sysinfo",
+ "tau-engine",
  "tempfile",
  "tokio",
  "zip",
@@ -3215,6 +3217,16 @@ name = "target-lexicon"
 version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "adb6935a6f5c20170eeceb1a3835a49e12e19d792f6dd344ccc76a985ca5a6ca"
+
+[[package]]
+name = "tau-engine"
+version = "0.6.4"
+dependencies = [
+ "crc32fast",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
 
 [[package]]
 name = "tauri"

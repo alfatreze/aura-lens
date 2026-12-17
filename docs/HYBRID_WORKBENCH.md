@@ -75,13 +75,27 @@ Lens combines the current history with the other player’s last sync on this Ma
 
 To copy progress, enable Compare DS saves. Lens checks the DS headers on both cards and skips ambiguous games. It compares standard .sav files for the owner and canonical profile saves for guests. Each game starts on Skip. You choose the direction for each copy. Review before continuing. Live 3DS and encrypted saves, legacy slots and game files are excluded. Stats are viewable in Lens and never written over the launchers’ own counters.
 
+## Game transfers
+
+Open **Library → Add games**, **Air Sync → Add games** or **Transfers**. In the native app you can also drop files or folders on Library, Air Sync or the queue. Pick a recognized mounted console SD, flashcart or Air Sync. Review before copying. The Up and Down buttons reorder files. The checkboxes exclude individual files. A direct copy leaves 128 MiB of space in reserve. Installing a CIA needs additional free space.
+
+- DS games go to `roms/nds`. They need a compatible DS loader. Base 3DS application packages go to `cias` on the console SD. Finish installation in Aura or FBI on the 3DS. Flashcarts accept DS games only.
+- Lens skips duplicates within a selection. On mounted cards it also checks destination names, exact file contents and installed 3DS title folders. Other paths, other filenames and remote installed titles may not be detected. Saves and source files stay untouched. Raw 3DS images, update, DLC and system packages are excluded.
+- Air Sync uses the existing Aura Receive screen and Push v2. Enter the pairing code at review and accept each file on the 3DS. When another file follows a CIA, handle the installation prompt before pressing Continue in Lens. A verified receipt confirms delivery only. The receiver controls installation and cleanup.
+- Pause after the current file, retry a failed file or exclude it and continue. Check the console if its final receipt is missing. **Save & close** retains the queue. After restarting, Lens uses saved local source paths and the destination choice to prepare a fresh review. It never saves the pairing code or automatically starts sending. Cancel remaining or Clear all removes the draft without deleting files.
+- Select up to 1,000 candidate files in a folder tree of at most 20,000 entries and 24 levels. Hidden entries and links are skipped. Single themes, artwork and effect packs retain their separate Air Sync actions.
+
+### Integration
+
+Both routes use the same Rust review and queue. Lens uses the pinned [Tau Omega engine](../vendor/tau-omega/README.md) for type resolution, header detection, layout, path validation, streaming SHA-256 and reconciliation. The local adapter checks format and hardware compatibility. It does not open Omega’s database. Tauri retains the reviewed plan, accepts only the plan ID and row number for execution, and serializes writes per destination. Staged card writes are verified before exclusive promotion. A partial batch never rolls back earlier verified files.
+
 ## Air Sync
 
 Copy saves from a 3DS uses a user-entered private IPv4 address and port for anonymous FTPD on trusted Wi-Fi. Lens reads the console storage over unencrypted FTP. Close FTPD when finished. Sources include Checkpoint saves, Aura slots and profile copies, encrypted title saves and DS saves under rom, roms and Games. A disconnected transfer must be retried. This backup tool stays read-only.
 
 Homebrew and Sync profiles can write to the 3DS through FTPD after a separate review. Use a trusted network. FTPD is anonymous and unencrypted, including the profile manifest and PIN combinations. Close games first, keep FTPD open throughout, then close it. Lens checks the selected console identity again and verifies each staged file, with previous copies in the Mac app data journals/sync folder. A batch can partially complete if interrupted. In that case check the backup and any .lens-part or .lens-bak files before comparing again. There is no unattended sync.
 
-Air Sync also sends files from this Mac to a Nintendo 3DS. A mounted card is optional and is never the wireless destination. The initial choices open the system picker. Canceling keeps the workbench open. Local checks cover supported types, file size, wire filenames and effect assets.
+For individual themes, images and effect packs, Air Sync also sends files from this Mac to a Nintendo 3DS. A mounted card is optional and is never the wireless destination. The initial choices open the system picker. Canceling keeps the workbench open. Local checks cover supported types, file size, wire filenames and effect assets.
 
 | Stage | Action and result |
 | --- | --- |

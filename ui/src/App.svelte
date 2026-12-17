@@ -36,6 +36,8 @@
   import SoftwareView from './lib/views/SoftwareView.svelte';
   import CardTools from './lib/views/CardTools.svelte';
   import ProfilesView from './lib/views/ProfilesView.svelte';
+  import GameTransfers from './lib/views/GameTransfers.svelte';
+  import {getCurrentWebview} from '@tauri-apps/api/webview';
   import AirSyncView from './lib/views/AirSyncView.svelte';
   import SwitcherView from './lib/views/SwitcherView.svelte';
   import {
@@ -81,6 +83,11 @@
   let browsing = $state(false);
   let browseError = $state<string | null>(null);
 
+  let batchView=$state<GameTransfers>();
+  let batchOpen=$state(false),queuedGames=$state(0);
+  function openGames(destination:string|null=null,drop:string[]=[]){
+    if(!busy&&!selectedPlan&&!choosingSetup&&!transferGuided&&!packOpen&&!confirmAura)batchView?.show(destination,drop);
+  }
   let transferGuided = $state(false);
   let transferHistory = $state<PushReport[]>([]);
   let artworkBusy = $state(false);
@@ -561,6 +568,10 @@
   }
 
   onMount(() => {
+    const drop=isTauriRuntime()?getCurrentWebview().onDragDropEvent(({payload})=>{
+      if(payload.type==='drop' && (batchOpen||activeTab==='push3ds'||(activeTab==='browse'&&canUseBrowse)))
+        openGames(activeTab==='push3ds'?'air':selectedVolume?.path,payload.paths);
+    }):null;
     let unlisten: (() => void) | undefined;
     void refreshVolumes(true);
     void getBuiltinPacks().then((bundles) => {
@@ -573,6 +584,7 @@
     });
     return () => {
       if (unlisten) unlisten();
+      void drop?.then(stop=>stop());
     };
   });
   async function stageAura() {
@@ -595,7 +607,7 @@
   }
 </script>
 
-<div class="shell" class:guided={!!selectedPlan || choosingSetup || transferGuided}>
+<div class="shell" inert={batchOpen} class:guided={!!selectedPlan || choosingSetup || transferGuided}>
   {#if !selectedPlan && !choosingSetup && !transferGuided}
     <aside inert={busy}>
       <div class="brand">
@@ -641,6 +653,7 @@
       <div class="rail-head">Other connections</div>
       <button class="utility" class:active={activeTab === 'push3ds'} aria-current={activeTab === 'push3ds' ? 'page' : undefined} disabled={busy}
         onclick={() => activeTab = 'push3ds'}><Icon name="wifi"/> Air Sync</button>
+      <button class="utility" disabled={busy} onclick={()=>openGames(selectedVolume?.path)}><Icon name="swap"/> Transfers {#if queuedGames}<span class="alert-count">{queuedGames}</span>{/if}</button>
       <div class="spacer"></div>
       <button class="utility" onclick={handleOpenPack}><Icon name="package"/> Pack manifests</button>
     </aside>
@@ -702,7 +715,7 @@
     {/if}
     {#if ejectMessage && !selectedPlan && activeTab !== 'push3ds'}<p role="status" class="notice info">{ejectMessage}</p>{/if}
     {#if !selectedPlan && activeTab === 'push3ds'}
-      <AirSyncView {volumes} onChanged={() => selectedPath && loadInventory(selectedPath)} bind:copying={profileBusy} bind:guided={transferGuided} bind:history={transferHistory} bind:progress />
+      <AirSyncView {volumes} onGames={()=>openGames('air')} onChanged={() => selectedPath && loadInventory(selectedPath)} bind:copying={profileBusy} bind:guided={transferGuided} bind:history={transferHistory} bind:progress />
     {:else if inspectError}
       <div class="notice danger" style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
         <div class="notice-row">
@@ -789,6 +802,7 @@
       {/if}
       <BrowseCardView
         section={activeTab} {initialPath}
+        onGames={selectedVolume ? ()=>openGames(selectedVolume?.path) : undefined}
         bind:artworkBusy
         cardPath={selectedPath!}
         {inventory}
@@ -879,6 +893,9 @@
   </main>
 </div>
 
+<GameTransfers bind:this={batchView} {volumes} bind:visible={batchOpen} bind:waiting={queuedGames} bind:history={transferHistory}
+  refresh={()=>refreshVolumes(false)}
+  onChanged={path=>{void refreshVolumes(false);if(path===selectedPath)void loadInventory(path)}}/>
 <Modal open={confirmAura} title="Review Aura files" onclose={() => confirmAura = false}>
   <p>Stage Aura and its DS bridge on <strong>{targetName}</strong>?</p>
   <p class="mono">{selectedPath}</p>

@@ -14,8 +14,8 @@
 
   type Step = 'choose' | 'console' | 'review' | 'sending' | 'failed' | 'complete';
   let store=$state(false),shortcuts=$state(false);
-  let {volumes=[],onChanged, copying = $bindable(false), guided = $bindable(false), history = $bindable([]), progress = $bindable(null) }: {
-    volumes?:VolumeInfo[]; onChanged?:()=>void; copying?:boolean;
+  let {volumes=[],onGames,onChanged, copying = $bindable(false), guided = $bindable(false), history = $bindable([]), progress = $bindable(null) }: {
+    volumes?:VolumeInfo[]; onGames?:()=>void; onChanged?:()=>void; copying?:boolean;
     guided?: boolean;
     history?: PushReport[];
     progress?: ProgressEvent | null;
@@ -179,17 +179,16 @@
       <p>Sync players, manage homebrew or send files to your 3DS.</p>
     </header>
     <section aria-label="What would you like to send?" class="shelf" aria-busy={checking}>
+      <button disabled={checking||copying} onclick={onGames}>
+        <img src="/devices/send-file.svg" alt="" />
+        <strong>Add games</strong><span>Send files or a whole folder</span>
+        <small>DS games · 3DS installers</small>
+        <b>Choose games <Icon name="arrow-right"/></b>
+      </button>
       <button class="store" disabled={checking||copying} onclick={()=>store=true}>
         <span class="software"><SoftwareArt kind="apps"/></span>
         <strong>Homebrew</strong><span>Install or update community apps</span><small>3DS over FTPD</small>
         <b>Browse apps <Icon name="arrow-right"/></b>
-      </button>
-      <button disabled={checking} onclick={() => choose(false)}>
-        <img src="/devices/send-file.svg" alt="" />
-        <strong>Single file</strong>
-        <span>3DS package, DS game, theme or image</span>
-        <small>.cia · .nds · .json · .bmp · .png</small>
-        <b>Choose a file <Icon name="arrow-right" /></b>
       </button>
       <button disabled={checking} onclick={() => choose(true)}>
         <img src="/devices/send-effects.svg" alt="" />
@@ -199,6 +198,7 @@
         <b>Choose a folder <Icon name="arrow-right" /></b>
       </button>
     </section>
+    <div class="quick"><button disabled={checking||copying} onclick={()=>choose(false)}><Icon name="folder"/> Send a single file · theme, cover or sprite</button></div>
     {#if checking}<p class="inline" role="status"><Spinner /> Checking selection…</p>{/if}
     {#if fileError}
       <div class="notice danger" role="alert">Couldn’t prepare this selection. {fileError}</div>
