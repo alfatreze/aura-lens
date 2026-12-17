@@ -70,6 +70,9 @@ export type MigrationPhaseId =
 export type MediaKind = 'sd' | 'usb_storage' | 'nvme' | 'ssd' | 'hard_drive' | 'external_drive' | 'unknown';
 
 export interface VolumeInfo {
+  root_token?: string;
+  setup_eligible?: boolean;
+  scope_id?: string;
   media_kind: MediaKind;
   name: string;
   path: string;
@@ -103,6 +106,7 @@ export interface LegacyClutterItem {
 }
 
 export interface CardReport {
+  root_token?: string;
   is_empty: boolean;
   card_path: string;
   target: DeviceTarget;
@@ -672,6 +676,7 @@ export interface ScreenshotGalleryReport {
 }
 
 export interface ScreenshotPullReport {
+  failures?: string[];
   dest_dir: string;
   exported_pairs: number;
   png_files_written: number;

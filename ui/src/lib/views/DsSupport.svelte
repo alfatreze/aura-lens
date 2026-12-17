@@ -1,10 +1,10 @@
 <script lang="ts">
-  import {invoke} from '@tauri-apps/api/core';
+  import {invoke} from '../api';
   import {isTauriRuntime} from '../api';
   import Button from '../ui/Button.svelte';
   import Modal from '../ui/Modal.svelte';
   type Route='ask'|'aura'|'card';
-  type Status={route:Route;boot:boolean;runtime:boolean;bridge:boolean;aura:boolean;cfw:boolean;token:string};
+  type Status={route:Route;boot:boolean;runtime:boolean;bridge:boolean;aura:boolean;available:boolean;cfw:boolean;token:string};
   let {path,busy=$bindable(false),disabled=false,transfer=false,onChanged}:{
     path:string; busy?:boolean; disabled?:boolean; transfer?:boolean; onChanged:()=>void
   }=$props();
@@ -31,7 +31,7 @@
     busy=true;error='';message='';
     try{
       status=await invoke<Status>('ds_setup',{path,route,token:status.token,install});
-      message=install?'SD files verified. Finish setup on your 3DS.':'Preference saved. Use the updated Aura in Homebrew Launcher or install /cias/Aura.cia to update your HOME Menu version.';
+      message=install?'SD files verified. Finish setup on your 3DS.':'Preference saved. Your installed software is unchanged.';
       onChanged();
     }catch(e){error=String(e)}finally{busy=false}
   }
@@ -64,9 +64,11 @@
         </fieldset>
         <p>Without a DS card, Aura uses the console SD. Slot-1 can also hold a retail cartridge. Aura can’t check the game or player inside a flashcart.</p>
         <p><strong>Saves stay where you play.</strong> Aura uses your active profile and save slot. In Aura Lite, select the matching player. Use Profiles → Sync profiles to copy selected main saves.</p>
-        {#if !staged}
+        {#if !status.available}
+          <p role="alert">Lens couldn’t verify the included DS software. Reinstall Lens to prepare this SD. You can still change your launch preference.</p>
+        {:else if !staged}
           <strong>Prepare the SD for direct play</strong>
-          <p>Updates Aura.3dsx, stages Aura.cia and the bridge. {status.boot?'Keeps your existing nds-bootstrap.':'Downloads nds-bootstrap.'} {status.runtime?'Keeps the DS loader files.':'Downloads Pico Loader and a game save size table.'} Games and saves stay untouched. To use only Slot-1, just update Aura and save your choice.</p>
+          <p>Updates Aura.3dsx, stages Aura.cia and the bridge. {status.boot?'Keeps your existing nds-bootstrap.':'Downloads nds-bootstrap.'} {status.runtime?'Keeps the DS loader files.':'Downloads Pico Loader and the TWiLight Menu++ save-size table (GPL-3.0).'} Games and saves stay untouched. If you already use a compatible Aura, save a Slot-1 preference without updating any software.</p>
         {:else}
           <strong>One-time setup on the 3DS</strong>
           <ol>
@@ -74,14 +76,14 @@
             <li>In FBI, install the bridge from <code>/gm9/out</code>. Check the title ID is <code>000480044841554C</code>.</li>
             <li>Install <code>/cias/Aura.cia</code> for the HOME Menu, or use the updated Aura in Homebrew Launcher. Open Aura and select a DS game.</li>
           </ol>
-          <p>Already installed this bridge? Skip these steps. Lens can only check the SD files.</p>
+          <p>If you used an older bridge, rebuild and reinstall it. Lens can only check the SD files.</p>
         {/if}
         {#if message}<p role="status">{message}</p>{/if}
         <footer>
-          {#if route!==status.route || (!status.aura && route!=='aura')}
-            <Button disabled={busy||disabled} onclick={()=>apply(false)}>{status.aura?'Save preference':'Update Aura & save choice'}</Button>
+          {#if route!==status.route}
+            <Button disabled={busy||disabled} onclick={()=>apply(false)}>Save preference</Button>
           {/if}
-          {#if !staged}
+          {#if !staged && status.available}
             <Button variant="primary" loading={busy} {disabled} onclick={()=>apply(true)}>{busy?'Preparing SD…':'Prepare SD & save choice'}</Button>
           {:else}
             {#if route===status.route}<Button variant="primary" disabled={busy} onclick={()=>open=false}>Done</Button>{/if}

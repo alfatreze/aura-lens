@@ -6,6 +6,7 @@ license.workspace = true
 description = "Host-side download, SHA-256 verification, journaled execution, volume, and Lumen Switcher operations for Aura Lens."
 
 [dependencies]
+tempfile = "3"
 tau-engine = { path = "../../vendor/tau-omega/crates/tau-engine" }
 aura-lens-core = { path = "../aura-lens-core" }
 serde = { version = "1", features = ["derive"] }
@@ -23,7 +24,8 @@ sysinfo = { version = "0.33", default-features = false, features = ["disk"] }
 rustix = { version = "1.1", features = ["fs"] }
 
 [dev-dependencies]
-tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread"] }
+tau-engine = { path = "../../vendor/tau-omega/crates/tau-engine", features = ["serde"] }
 
 [lints]
 workspace = true

@@ -15,9 +15,11 @@
   const titleId = $props.id();
   let dialogEl: HTMLDialogElement | undefined = $state();
 
+  let trigger: HTMLElement | null = null;
   $effect(() => {
     if (!dialogEl) return;
     if (open && !dialogEl.open) {
+      trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       dialogEl.showModal();
     } else if (!open && dialogEl.open) {
       dialogEl.close();
@@ -28,15 +30,17 @@
     if (dialogEl) {
       dialogEl.returnValue = '';
     }
-    onclose();
+    if (trigger?.isConnected) trigger.focus({preventScroll:true});
+    trigger = null;
+    if (open) onclose();
   }
 </script>
 
 <dialog bind:this={dialogEl} aria-labelledby={titleId} oncancel={(event) => { if (locked) event.preventDefault(); }} onclose={handleClose}>
   <div class="modal-shell">
     <header class="modal-header">
-      <h1 id={titleId}>{title}</h1>
-      <Button variant="ghost" size="xs" disabled={locked} onclick={onclose}>
+      <h2 id={titleId}>{title}</h2>
+      <Button variant="ghost" size="xs" disabled={locked} onclick={() => dialogEl?.close()}>
         <Icon name="x" size={14} />
         Close
       </Button>
@@ -62,7 +66,7 @@
     border-bottom: 1px solid var(--border-subtle);
   }
 
-  .modal-header h1 {
+  .modal-header h2 {
     margin: 0;
     font-size: 16px;
     font-weight: 650;

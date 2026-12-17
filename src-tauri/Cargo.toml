@@ -6,6 +6,7 @@ license.workspace = true
 description = "Tauri 2 desktop host for Aura Lens."
 
 [dependencies]
+tempfile = "3"
 aura-lens-core = { path = "../crates/aura-lens-core" }
 aura-lens-ops = { path = "../crates/aura-lens-ops" }
 tauri = { version = "2", features = [] }
@@ -15,10 +16,9 @@ serde_json = "1"
 tokio = { version = "1", features = ["sync", "time"] }
 
 [build-dependencies]
+serde_json = "1"
+sha2 = "0.10"
 tauri-build = { version = "2", features = [] }
-
-[dev-dependencies]
-tempfile = "3"
 
 [lints]
 workspace = true

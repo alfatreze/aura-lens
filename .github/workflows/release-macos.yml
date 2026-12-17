@@ -1,0 +1,24 @@
+name: Signed macOS build
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    # A protected release environment supplies a dedicated, pre-provisioned Mac.
+    runs-on: [self-hosted, macOS, aura-signing]
+    environment: macos-release
+    if: github.ref_protected
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: scripts/release-macos.sh
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
+          NOTARY_PROFILE: ${{ vars.NOTARY_PROFILE }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Aura-Lens-signed
+          path: target/release/bundle/Aura-Lens-macOS-*.zip
+          if-no-files-found: error

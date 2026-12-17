@@ -2,7 +2,7 @@
 use super::{Entry, Result, Store, safe};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddrV4, TcpStream};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn endpoint(raw: &str) -> Result<SocketAddrV4> {
     let a = raw
@@ -17,7 +17,9 @@ fn connect(addr: SocketAddrV4) -> Result<TcpStream> {
     let socket = TcpStream::connect_timeout(&addr.into(), Duration::from_secs(5)).map_err(
         |_| "Cannot reach FTPD. Check the address and keep FTPD open on the same Wi-Fi network.",
     )?;
-    let timeout = Some(Duration::from_secs(10));
+    // Bound stalls on every control/data read and write. An active transfer
+    // of a large release can legitimately take many minutes on an old 3DS.
+    let timeout = Some(Duration::from_secs(30));
     socket
         .set_read_timeout(timeout)
         .and_then(|_| socket.set_write_timeout(timeout))
@@ -87,15 +89,21 @@ fn entries(bytes: Vec<u8>) -> Result<Vec<Entry>> {
 pub(crate) struct Ftp {
     socket: BufReader<TcpStream>,
     addr: SocketAddrV4,
-    deadline: Instant,
 }
 impl Ftp {
+    #[cfg(test)]
+    pub(super) fn local_fixture(addr: SocketAddrV4) -> Self {
+        assert!(addr.ip().is_loopback());
+        Self {
+            socket: BufReader::new(connect(addr).unwrap()),
+            addr,
+        }
+    }
     pub fn new(address: &str) -> Result<Self> {
         let addr = endpoint(address)?;
         let mut ftp = Self {
             socket: BufReader::new(connect(addr)?),
             addr,
-            deadline: Instant::now() + Duration::from_secs(300),
         };
         if ftp.reply()?.0 != 220 {
             return Err("Open FTPD on the console first.".into());
@@ -120,7 +128,7 @@ impl Ftp {
                 .take(4096)
                 .read_line(&mut line)
                 .map_err(|_| "FTPD stopped responding.")?;
-            if !line.ends_with('\n') || Instant::now() > self.deadline {
+            if !line.ends_with('\n') {
                 return Err("FTPD disconnected or timed out. Try a smaller selection.".into());
             }
             if let Some(code) = line.get(..3).and_then(|s| s.parse::<u16>().ok()) {
@@ -157,9 +165,6 @@ impl Ftp {
     pub(super) fn upload(&mut self, path: &str, bytes: &[u8]) -> Result<()> {
         let mut data = self.channel(&format!("STOR /{path}"))?;
         for chunk in bytes.chunks(65536) {
-            if Instant::now() > self.deadline {
-                return Err("Upload timed out.".into());
-            }
             data.write_all(chunk)
                 .map_err(|_| "Upload interrupted. Check the connection.")?;
         }
@@ -189,8 +194,8 @@ impl Ftp {
             if n == 0 {
                 break;
             }
-            if out.len() as u64 + n as u64 > max || Instant::now() > self.deadline {
-                return Err("Transfer exceeded its size or time limit.".into());
+            if out.len() as u64 + n as u64 > max {
+                return Err("Transfer exceeded its size limit.".into());
             }
             out.extend_from_slice(&buffer[..n]);
         }

@@ -3,7 +3,8 @@
   import { isDsFlashcartTarget, type DeviceTarget } from '../types';
   import Icon from '../ui/Icon.svelte';
 
-  let { modelsOnly=false,onConfirm, onDismiss, onIdentify, inspected }: {
+  let { allowSetup=false, modelsOnly=false,onConfirm, onDismiss, onIdentify, inspected }: {
+    allowSetup?:boolean;
     modelsOnly?:boolean;
     onConfirm: (target: DeviceTarget) => void;
     onDismiss: () => void;
@@ -59,11 +60,15 @@
         <strong>Do nothing</strong>Leave everything as it is
         <span>Dismiss <Icon name="chevron-right" /></span>
       </button>
+      {#if allowSetup}
       <button onclick={() => flashcart = true}>
         <img src="/devices/flashcart.svg" alt="" />
         <strong>Set up a new card</strong>For a DS flashcart or linker
         <span>Choose a model <Icon name="chevron-right" /></span>
       </button>
+      {:else}
+        <p>To start a new setup, insert an empty SD card in a recognized SD reader. Existing files are left untouched.</p>
+      {/if}
     </div>
     <details open={inspected}>
       <summary>Advanced</summary>
@@ -72,9 +77,9 @@
       {:else}
         <button onclick={onIdentify}><Icon name="search" /> Identify card</button>
       {/if}
-      <button onclick={() => choice = HARDWARE_SETUP_OPTIONS.find(o => o.target === 'nintendo_3ds')}>
+      {#if allowSetup}<button onclick={() => choice = HARDWARE_SETUP_OPTIONS.find(o => o.target === 'nintendo_3ds')}>
         Set up a Nintendo 3DS console SD
-      </button>
+      </button>{/if}
     </details>
   </section>
 {/if}
@@ -98,7 +103,7 @@
   .options strong {font-size:22px;letter-spacing:-.03em}
   span,.primary {display:flex;align-items:center;gap:14px;font-weight:600;margin-top:24px;color:#345b46}
   .options button+button span {color:#963d14}
-  .options button:hover,.models button:hover {box-shadow:inset 0 0 0 2px var(--accent)}
+  .options button:hover,.models button:hover {box-shadow:inset 0 0 0 2px var(--accent-solid)}
   .choice {max-width:580px}
   .choice img {margin:12px 0;border-radius:12px}
   .back,.kicker {color:var(--accent);padding:4px 0;font-weight:600}
@@ -107,4 +112,10 @@
   input {width:100%;padding:14px;background:var(--bg-subtle);border:1px solid var(--border)}
   .models button {background:var(--bg-subtle);padding:14px;text-align:left;font-weight:600}
   .models img {width:100%;display:block;margin-bottom:10px}
+  @media (prefers-color-scheme: dark) {
+    .options button {background:#203a32;color:#e5fff5}
+    .options button+button {background:#412e24}
+    .options span,.icon {color:#b3f4dc}
+    .options button+button span {color:#ffc49c}
+  }
 </style>

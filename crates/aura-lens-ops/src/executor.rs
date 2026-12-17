@@ -11,22 +11,49 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io::{Cursor, ErrorKind, Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sysinfo::Disks;
-use zip::ZipArchive;
+use crate::archive::{open_zip, read_member};
 
 static VOLUME_LOCKS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 
 pub(crate) struct VolumeWriteGuard {
     canon_path: PathBuf,
+    // Keep an exclusive host-side advisory lock until the last mutation finishes.
+    _lock: File,
 }
 
 impl VolumeWriteGuard {
     pub(crate) fn acquire(card_path: &Path) -> Result<Self, String> {
+        let guard=Self::lock_for_eject(card_path)?;
+        crate::volumes::check_reviewed_root(card_path)?;
+        Ok(guard)
+    }
+
+    /// Exclude writers even if this disk cannot be used for setup.
+    pub(crate) fn lock_for_eject(card_path:&Path)->Result<Self,String> {
         let canon = fs::canonicalize(card_path)
             .map_err(|e| format!("Cannot resolve card path {}: {e}", card_path.display()))?;
+        if card_path.is_symlink() || !canon.is_dir() {
+            return Err("Select a real card directory.".into());
+        }
+        // Keep the lock outside the SD, including during eject. Never unlink the file:
+        // reopening a new inode would defeat exclusion between Lens, DEV and CLI.
+        let key = sha256_hex(canon.as_os_str().as_encoded_bytes());
+        let lock_path = std::env::temp_dir().join(format!("dev.tau.auralens-{key}.lock"));
+        let mut options = File::options();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)] {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+        }
+        let lock = options.open(lock_path).map_err(|e| format!("Cannot open volume lock: {e}"))?;
+        if !lock.metadata().is_ok_and(|m| m.is_file()) {
+            return Err("Invalid volume lock.".into());
+        }
+        lock.try_lock().map_err(|_|format!("Another operation is already writing to {}",card_path.display()))?;
         let locks = VOLUME_LOCKS.get_or_init(|| Mutex::new(HashSet::new()));
         let mut set = locks
             .lock()
@@ -37,7 +64,7 @@ impl VolumeWriteGuard {
                 card_path.display()
             ));
         }
-        Ok(Self { canon_path: canon })
+        Ok(Self { canon_path: canon, _lock: lock })
     }
 }
 
@@ -130,14 +157,23 @@ fn should_skip_backup_entry(name: &str) -> bool {
     ) || name.starts_with("._")
 }
 
+const MAX_TREE_DEPTH: usize = 24;
+const MAX_TREE_ENTRIES: usize = 250_000;
+
 fn collect_files(
     root: &Path,
     base: &Path,
     out: &mut Vec<(PathBuf, PathBuf, u64)>,
+    remaining: &mut usize,
+    depth: usize,
 ) -> Result<(), String> {
+    if depth > MAX_TREE_DEPTH {
+        return Err("Backup folder depth exceeds the safety limit.".into());
+    }
     let entries =
         fs::read_dir(root).map_err(|e| format!("Failed reading {}: {e}", root.display()))?;
     for entry_res in entries {
+        *remaining = remaining.checked_sub(1).ok_or("Backup scan exceeded the entry limit.")?;
         let entry = entry_res
             .map_err(|e| format!("Failed iterating {}: {e}", root.display()))?;
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -151,7 +187,7 @@ fn collect_files(
             continue;
         }
         if meta.is_dir() {
-            collect_files(&path, base, out)?;
+            collect_files(&path, base, out, remaining, depth+1)?;
         } else if meta.is_file() {
             let rel = path
                 .strip_prefix(base)
@@ -381,7 +417,7 @@ fn stream_copy_file<F: FnMut(ProgressEvent)>(
     tracker.emit(0, file_size);
 
     let mut reader = File::open(src)?;
-    let mut writer = File::create(tmp_dest)?;
+    let mut writer = File::create_new(tmp_dest)?;
     let mut hasher = Sha256::new();
     let mut file_done = 0u64;
 
@@ -539,7 +575,7 @@ fn clean_registered_backup_temps(
                 "Refusing to delete non-temp registered path '{tmp_rel}'."
             ));
         }
-        let abs = backup_dir.join(tmp_rel);
+        let abs = resolve_confined_card_path(backup_dir,tmp_rel)?;
         match fs::symlink_metadata(&abs) {
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(format!("Failed inspecting temp file {}: {e}", abs.display())),
@@ -599,7 +635,8 @@ where
     };
 
     let mut all_files = Vec::new();
-    collect_files(&canon_card, &canon_card, &mut all_files)?;
+    let mut remaining = MAX_TREE_ENTRIES;
+    collect_files(&canon_card, &canon_card, &mut all_files, &mut remaining, 0)?;
     let files: Vec<_> = match mode {
         BackupMode::Full => all_files,
         BackupMode::Essential => all_files
@@ -767,8 +804,8 @@ where
         }
 
         let tmp_name = format!(
-            ".{}.dsdoc.tmp",
-            dest.file_name().and_then(|n| n.to_str()).unwrap_or("file")
+            ".{}.{}.dsdoc.tmp",
+            dest.file_name().and_then(|n| n.to_str()).unwrap_or("file"), std::process::id()
         );
         let tmp_rel = match rel.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => {
@@ -995,7 +1032,7 @@ fn write_verified_file(dest: &Path, bytes: &[u8], expected_sha256: &str) -> Resu
         .join(tmp_name);
 
     {
-        let mut f = File::create(&tmp_path)
+        let mut f = File::create_new(&tmp_path)
             .map_err(|e| format!("Failed creating temp file {}: {e}", tmp_path.display()))?;
         f.write_all(bytes)
             .map_err(|e| format!("Failed writing temp file {}: {e}", tmp_path.display()))?;
@@ -1027,56 +1064,7 @@ fn validate_json_object(bytes: &[u8]) -> bool {
     serde_json::from_slice::<serde_json::Value>(bytes).is_ok_and(|v| v.is_object())
 }
 
-/// Resolves `rel_path` inside `card_root`, rejecting any traversal, symlink component,
-/// or canonicalized path that escapes `card_root`.
-pub fn resolve_confined_card_path(card_root: &Path, rel_path: &str) -> Result<PathBuf, String> {
-    if rel_path != rel_path.trim() {
-        return Err(format!(
-            "Relative path cannot have leading or trailing whitespace: '{rel_path}'"
-        ));
-    }
-    validate_rel_path(rel_path).map_err(|e| e.message)?;
-    let canon_card = fs::canonicalize(card_root)
-        .map_err(|e| format!("Failed resolving card root {}: {e}", card_root.display()))?;
-
-    let mut cur = canon_card.clone();
-    for comp in Path::new(rel_path).components() {
-        let Component::Normal(part) = comp else {
-            return Err(format!("Unsupported path component in '{rel_path}'"));
-        };
-        cur = cur.join(part);
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(format!(
-                        "Symlink rejected in card path '{}': {}",
-                        rel_path,
-                        cur.display()
-                    ));
-                }
-                let canon_cur = fs::canonicalize(&cur).map_err(|e| {
-                    format!("Failed resolving card component {}: {e}", cur.display())
-                })?;
-                if !canon_cur.starts_with(&canon_card) {
-                    return Err(format!(
-                        "Resolved card path escapes card root '{}': {}",
-                        rel_path,
-                        canon_cur.display()
-                    ));
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-            Err(e) => {
-                return Err(format!(
-                    "Failed inspecting card path component {}: {e}",
-                    cur.display()
-                ));
-            }
-        }
-    }
-
-    Ok(canon_card.join(rel_path))
-}
+pub use aura_lens_core::verify::resolve_confined_card_path;
 
 fn version_existing_boot_file_if_needed(
     card_path: &Path,
@@ -1277,9 +1265,15 @@ fn walk_delete_tree_checked(
     rel_prefix: &str,
     out: &mut Vec<RollbackInventoryEntry>,
 ) -> Result<(), String> {
+    if rel_prefix.split('/').count() > MAX_TREE_DEPTH {
+        return Err("Refusing to delete an excessively deep folder tree.".into());
+    }
     let entries = fs::read_dir(src_root)
         .map_err(|e| format!("Failed reading delete candidate {}: {e}", src_root.display()))?;
     for entry_res in entries {
+        if out.len() >= MAX_TREE_ENTRIES {
+            return Err("Refusing to delete an excessively large folder tree.".into());
+        }
         let entry = entry_res.map_err(|e| {
             format!(
                 "Failed iterating delete candidate {}: {e}",
@@ -1571,6 +1565,7 @@ where
     }
 
     let _guard = VolumeWriteGuard::acquire(card_path)?;
+    crate::volumes::check_plan_root(card_path, plan)?;
     let canon_card = fs::canonicalize(card_path)
         .map_err(|e| format!("Failed resolving card path {}: {e}", card_path.display()))?;
 
@@ -1762,7 +1757,7 @@ where
                     .get(artifact_id)
                     .ok_or_else(|| format!("Missing artifact metadata for '{artifact_id}'"))?;
                 let zip_bytes = read_and_verify_cached_artifact(cache_dir, art)?;
-                let mut archive = ZipArchive::new(Cursor::new(&zip_bytes))
+                let mut archive = open_zip(Cursor::new(&zip_bytes))
                     .map_err(|e| format!("Invalid zip archive {}: {e}", art.filename))?;
 
                 let mut entry_bytes = None;
@@ -1774,10 +1769,7 @@ where
                         continue;
                     };
                     if enclosed == Path::new(archive_path) {
-                        let mut buf = Vec::new();
-                        entry
-                            .read_to_end(&mut buf)
-                            .map_err(|e| format!("Failed reading {archive_path} from zip: {e}"))?;
+                        let buf = read_member(&mut entry)?;
                         entry_bytes = Some(buf);
                         break;
                     }
@@ -1829,7 +1821,7 @@ where
                     .get(artifact_id)
                     .ok_or_else(|| format!("Missing artifact metadata for '{artifact_id}'"))?;
                 let zip_bytes = read_and_verify_cached_artifact(cache_dir, art)?;
-                let mut archive = ZipArchive::new(Cursor::new(&zip_bytes))
+                let mut archive = open_zip(Cursor::new(&zip_bytes))
                     .map_err(|e| format!("Invalid zip archive {}: {e}", art.filename))?;
 
                 let mut count = 0usize;
@@ -1855,10 +1847,7 @@ where
                         })?;
                         touched_dirs.insert(target_path);
                     } else {
-                        let mut buf = Vec::new();
-                        entry
-                            .read_to_end(&mut buf)
-                            .map_err(|e| format!("Failed reading archive file: {e}"))?;
+                        let buf = read_member(&mut entry)?;
                         if pending_pico.maybe_stage_and_commit(
                             &canon_card,
                             &target_rel_str,
@@ -1908,7 +1897,7 @@ where
                     .get(artifact_id)
                     .ok_or_else(|| format!("Missing artifact metadata for '{artifact_id}'"))?;
                 let zip_bytes = read_and_verify_cached_artifact(cache_dir, art)?;
-                let mut archive = ZipArchive::new(Cursor::new(&zip_bytes))
+                let mut archive = open_zip(Cursor::new(&zip_bytes))
                     .map_err(|e| format!("Invalid zip archive {}: {e}", art.filename))?;
 
                 let mut count = 0usize;
@@ -1938,10 +1927,7 @@ where
                         })?;
                         touched_dirs.insert(target_path);
                     } else {
-                        let mut buf = Vec::new();
-                        entry
-                            .read_to_end(&mut buf)
-                            .map_err(|e| format!("Failed reading archive file: {e}"))?;
+                        let buf = read_member(&mut entry)?;
                         if pending_pico.maybe_stage_and_commit(
                             &canon_card,
                             trimmed,
@@ -2179,6 +2165,18 @@ mod tests {
     use tempfile::tempdir;
     use zip::write::SimpleFileOptions;
 
+    // Hand-built plan fixtures use the same root binding as the desktop.
+    fn reviewed_fixture(card:&Path,mut plan:MigrationPlan)->MigrationPlan {
+        use aura_lens_core::inspect::{root_token,detect_card_target,DeviceTarget};
+        if detect_card_target(card)==DeviceTarget::Unknown {
+            fs::create_dir_all(card.join("__aio")).unwrap();
+        }
+        plan.reviewed_root=Some((card.display().to_string(),root_token(card).unwrap(),detect_card_target(card)));
+        let payload=serde_json::to_vec(&(&plan.reviewed_root,&plan.phase,&plan.operations)).unwrap();
+        plan.plan_id=sha256_hex(&payload)[..16].to_string();
+        plan
+    }
+
     fn make_zip(path: &Path, entries: &[(&str, &[u8])]) {
         if let Some(p) = path.parent() {
             fs::create_dir_all(p).unwrap();
@@ -2190,6 +2188,53 @@ mod tests {
             zip.write_all(data).unwrap();
         }
         zip.finish().unwrap();
+    }
+
+
+    #[test]
+    fn plan_rejects_replaced_root_and_missing_identity() {
+        let temp=tempdir().unwrap();
+        let root=temp.path().join("card");
+        fs::create_dir_all(root.join("__aio")).unwrap();
+        let fixture=MigrationPlan {
+            reviewed_root:None,plan_id:"fixture".into(),phase:aura_lens_core::MigrationPhaseId::FlashcartAkaio,
+            title:String::new(),summary:String::new(),guide_url:String::new(),operations:vec![],
+            has_deletions:false,safety_notices:vec![],console_steps:vec![],notes:vec![]
+        };
+        assert!(crate::volumes::check_plan_root(&root,&fixture).is_err());
+        let plan=reviewed_fixture(&root,fixture);
+        crate::volumes::check_plan_root(&root,&plan).unwrap();
+        fs::rename(&root,temp.path().join("old")).unwrap();
+        fs::create_dir_all(root.join("__aio")).unwrap();
+        assert!(crate::volumes::check_plan_root(&root,&plan).is_err());
+    }
+
+    #[test]
+    fn tree_scan_fails_closed_for_excessive_depth_and_entry_count() {
+        let card = tempdir().unwrap();
+        fs::create_dir_all(card.path().join("sub/".repeat(MAX_TREE_DEPTH+1))).unwrap();
+        let mut limit = MAX_TREE_ENTRIES;
+        let mut output = Vec::new();
+        assert!(collect_files(card.path(),card.path(),&mut output,&mut limit,0).unwrap_err().contains("depth"));
+        limit = 0;
+        assert!(collect_files(card.path(),card.path(),&mut output,&mut limit,0).unwrap_err().contains("entry"));
+    }
+
+    #[test]
+    fn advisory_lock_covers_other_processes() {
+        let key = "LENS_CHILD_TEST_CARD";
+        if let Some(card) = std::env::var_os(key) {
+            assert!(VolumeWriteGuard::acquire(Path::new(&card)).is_err());
+            return;
+        }
+        let card = tempdir().unwrap();
+        let guard = VolumeWriteGuard::acquire(card.path()).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact","executor::tests::advisory_lock_covers_other_processes"])
+            .env(key, card.path()).status().unwrap();
+        assert!(status.success());
+        drop(guard);
+        assert!(VolumeWriteGuard::acquire(card.path()).is_ok());
     }
 
     #[test]
@@ -2634,7 +2679,8 @@ mod tests {
             },
         );
 
-        let plan = MigrationPlan {
+        let plan = reviewed_fixture(&card,MigrationPlan {
+            reviewed_root: None,
             plan_id: "test-kernel-switch".into(),
             phase: MigrationPhaseId::FlashcartWoodR4,
             title: "Switch to Wood".into(),
@@ -2668,7 +2714,7 @@ mod tests {
             safety_notices: vec![],
             console_steps: vec![],
             notes: vec![],
-        };
+        });
 
         let report = execute_plan(
             &card,
@@ -2756,7 +2802,8 @@ mod tests {
             },
         );
 
-        let plan = MigrationPlan {
+        let plan = reviewed_fixture(&card,MigrationPlan {
+            reviewed_root: None,
             plan_id: "test-pico-v2-plan".into(),
             phase: MigrationPhaseId::DspicoSdSetup,
             title: "Test Pico v2".into(),
@@ -2770,7 +2817,7 @@ mod tests {
             safety_notices: vec![],
             console_steps: vec![],
             notes: vec![],
-        };
+        });
 
         // 1. Replace cached ZIP with a STALE SAME-SIZE file -> MUST fail SHA-256 verification!
         let mut stale_same_size = valid_zip_bytes.clone();
@@ -2869,7 +2916,8 @@ mod tests {
         );
 
         // 1. Contradictory plan summary (has_deletions=false while DeleteRelPath is present)
-        let contradictory_plan = MigrationPlan {
+        let contradictory_plan = reviewed_fixture(&card,MigrationPlan {
+            reviewed_root: None,
             plan_id: "valid_plan-1".into(),
             phase: MigrationPhaseId::Phase3FinalizeAndCleanup,
             title: "Contradictory".into(),
@@ -2884,7 +2932,7 @@ mod tests {
             safety_notices: vec![],
             console_steps: vec![],
             notes: vec![],
-        };
+        });
         let err = execute_plan(
             &card,
             &contradictory_plan,
@@ -2924,7 +2972,8 @@ mod tests {
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&outside, card.join("escape_link")).unwrap();
-            let symlink_plan = MigrationPlan {
+            let symlink_plan = reviewed_fixture(&card,MigrationPlan {
+                reviewed_root: None,
                 plan_id: "symlink-escape-test".into(),
                 phase: MigrationPhaseId::FlashcartWoodR4,
                 title: "Symlink".into(),
@@ -2941,7 +2990,7 @@ mod tests {
                 safety_notices: vec![],
                 console_steps: vec![],
                 notes: vec![],
-            };
+            });
             let err = execute_plan(
                 &card,
                 &symlink_plan,
@@ -2960,7 +3009,8 @@ mod tests {
         }
 
         // 4. Valid execution persists rollback_intent.json before mutation even if op later fails
-        let failing_plan = MigrationPlan {
+        let failing_plan = reviewed_fixture(&card,MigrationPlan {
+            reviewed_root: None,
             plan_id: "intent-before-fail".into(),
             phase: MigrationPhaseId::FlashcartWoodR4,
             title: "Fail mid-way".into(),
@@ -2982,7 +3032,7 @@ mod tests {
             safety_notices: vec![],
             console_steps: vec![],
             notes: vec![],
-        };
+        });
         assert!(
             execute_plan(
                 &card,
@@ -3004,13 +3054,13 @@ mod tests {
             .find(|p| {
                 p.file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("intent-before-fail-"))
+                    .is_some_and(|n| n.starts_with(&format!("{}-",failing_plan.plan_id)))
             })
             .expect("journal dir created");
         let intent_json: serde_json::Value =
             serde_json::from_slice(&fs::read(intent_dir.join("rollback_intent.json")).unwrap())
                 .unwrap();
-        assert_eq!(intent_json["plan_id"], "intent-before-fail");
+        assert_eq!(intent_json["plan_id"], failing_plan.plan_id);
         assert_eq!(intent_json["status"], "in_progress");
         assert_eq!(intent_json["operations"].as_array().unwrap().len(), 2);
     }
@@ -3032,7 +3082,8 @@ mod tests {
         fs::write(card.join("TTMenu/saves/game.sav"), b"SAVE").unwrap();
 
         // 1. P1-10: Preflight rejects DeleteRelPath containing protected save/dir BEFORE any mutation
-        let unsafe_delete_plan = MigrationPlan {
+        let unsafe_delete_plan = reviewed_fixture(&card,MigrationPlan {
+            reviewed_root: None,
             plan_id: "p1-10-unsafe-delete".into(),
             phase: MigrationPhaseId::FlashcartWoodR4,
             title: "Unsafe Delete".into(),
@@ -3052,7 +3103,7 @@ mod tests {
             safety_notices: vec![],
             console_steps: vec![],
             notes: vec![],
-        };
+        });
         let err = execute_plan(
             &card,
             &unsafe_delete_plan,
@@ -3094,7 +3145,8 @@ mod tests {
 
         // Clean DeleteRelPath writes & verifies rollback_inventory_0.json before removing target
         fs::write(card.join("TTMenu/old.dat"), b"OLD_KERNEL_DATA").unwrap();
-        let clean_delete_plan = MigrationPlan {
+        let clean_delete_plan = reviewed_fixture(&card,MigrationPlan {
+            reviewed_root: None,
             plan_id: "p1-10-clean-delete".into(),
             phase: MigrationPhaseId::FlashcartWoodR4,
             title: "Clean Delete".into(),
@@ -3109,7 +3161,7 @@ mod tests {
             safety_notices: vec![],
             console_steps: vec![],
             notes: vec![],
-        };
+        });
         let report = execute_plan(
             &card,
             &clean_delete_plan,
@@ -3160,7 +3212,8 @@ mod tests {
                 download_url: "https://github.com/LNH-team/pico-loader".into(),
             },
         );
-        let single_pico_plan = MigrationPlan {
+        let single_pico_plan = reviewed_fixture(&card,MigrationPlan {
+            reviewed_root: None,
             plan_id: "p1-15-single-pico".into(),
             phase: MigrationPhaseId::DspicoSdSetup,
             title: "Single Pico".into(),
@@ -3177,7 +3230,7 @@ mod tests {
             safety_notices: vec![],
             console_steps: vec![],
             notes: vec![],
-        };
+        });
         let single_err = execute_plan(
             &card,
             &single_pico_plan,

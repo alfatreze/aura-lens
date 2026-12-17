@@ -230,7 +230,10 @@ fn texture(data: &[u8]) -> Option<Vec<u8>> {
 pub(crate) fn retail_code(id: u64, code: &str) -> bool {
     known_title_name(&format!("{:08x}", id as u32)).is_none()
         && !code.starts_with("CTR-HB-")
-        && !matches!(code, "CTR-P-CFBI" | "CTR-P-ANEM" | "CTR-P-L33T")
+        && !matches!(
+            code,
+            "CTR-P-CFBI" | "CTR-P-ANEM" | "CTR-P-L33T" | "HWC-P-COIN"
+        )
 }
 
 fn cover(root: &Path, code: &str, ds: bool) -> Option<String> {
@@ -262,7 +265,7 @@ fn utf16(raw: &[u8]) -> String {
     .trim()
     .into()
 }
-fn app_info(root: &Path, rel: &str, meta: &mut Metadata) -> Option<()> {
+fn app_info(root: &Path, rel: &str, meta: &mut Metadata, previews: bool) -> Option<()> {
     let path = Path::new(rel);
     let exe = if rel.to_ascii_lowercase().ends_with(".3dsx") {
         rel.to_owned()
@@ -296,16 +299,26 @@ fn app_info(root: &Path, rel: &str, meta: &mut Metadata) -> Option<()> {
             break;
         }
     }
-    meta.icon = rgb565(&smdh[0x24c0..0x36c0], 48, true).or(meta.icon.take());
+    if previews {
+        meta.icon = rgb565(&smdh[0x24c0..0x36c0], 48, true).or(meta.icon.take());
+    }
     Some(())
 }
-fn ds_info(root: &Path, rel: &str, cached: &[u8], meta: &mut Metadata) -> Option<()> {
+fn ds_info(
+    root: &Path,
+    rel: &str,
+    cached: &[u8],
+    meta: &mut Metadata,
+    previews: bool,
+) -> Option<()> {
     let mut file = open(root, rel)?;
     let h = at(&mut file, 0, 0x6c)?;
     if h[12..16].iter().all(u8::is_ascii_alphanumeric) {
         meta.code = String::from_utf8_lossy(&h[12..16]).into()
     }
-    meta.cover = cover(root, &meta.code, true);
+    if previews {
+        meta.cover = cover(root, &meta.code, true);
+    }
     let offset = word(&mut &h[0x68..])?;
     let raw;
     let banner = if cached.len() >= 0x840 {
@@ -328,6 +341,9 @@ fn ds_info(root: &Path, rel: &str, cached: &[u8], meta: &mut Metadata) -> Option
     }
     if !lines.is_empty() {
         meta.name = lines.join(" ")
+    }
+    if !previews {
+        return Some(());
     }
     let mut pixels = Vec::with_capacity(4096);
     for y in 0..32 {
@@ -354,6 +370,9 @@ fn ds_info(root: &Path, rel: &str, cached: &[u8], meta: &mut Metadata) -> Option
 }
 
 pub fn enrich(root: &Path, base: CardInventory) -> LibraryInventory {
+    enrich_with_budget(root, base, 12 * 1024 * 1024)
+}
+fn enrich_with_budget(root: &Path, base: CardInventory, mut left: usize) -> LibraryInventory {
     let index = read(root, "_aura/library_index.bin", 16 * 1024 * 1024).unwrap_or_default();
     let mut rows = BTreeMap::new();
     for row in index_rows(&index) {
@@ -366,7 +385,6 @@ pub fn enrich(root: &Path, base: CardInventory) -> LibraryInventory {
         rows.insert(key, row);
     }
     let mut media = BTreeMap::new();
-    let mut left = 12 * 1024 * 1024usize;
     let installed = base
         .installed_paths
         .iter()
@@ -406,27 +424,32 @@ pub fn enrich(root: &Path, base: CardInventory) -> LibraryInventory {
         {
             meta.name = name.into()
         }
-        if left > 0 {
+        let previews = left > 0;
+        if previews {
             meta.icon = rgb565(row.icon, 48, true);
-            match kind {
-                "installed" => {
-                    if retail && known_title_name(&key).is_none() {
-                        meta.cover = cover(root, &meta.code, false)
-                    }
-                }
-                "3ds_app" => {
-                    app_info(root, path, &mut meta);
-                }
-                _ => {
-                    ds_info(root, path, row.banner, &mut meta);
+        }
+        match kind {
+            "installed" => {
+                if previews && retail && known_title_name(&key).is_none() {
+                    meta.cover = cover(root, &meta.code, false)
                 }
             }
-            left = left.saturating_sub(
-                meta.cover.as_ref().map_or(0, String::len)
-                    + meta.icon.as_ref().map_or(0, String::len),
-            );
+            "3ds_app" => {
+                app_info(root, path, &mut meta, previews);
+            }
+            _ => {
+                ds_info(root, path, row.banner, &mut meta, previews);
+            }
+        }
+        let bytes =
+            meta.cover.as_ref().map_or(0, String::len) + meta.icon.as_ref().map_or(0, String::len);
+        if !previews || bytes > left {
+            previews_limited = true;
+            meta.cover = None;
+            meta.icon = None;
+            left = 0;
         } else {
-            previews_limited = true
+            left -= bytes;
         }
         if kind == "nds"
             && meta.code.len() == 4
@@ -456,7 +479,13 @@ pub fn enrich(root: &Path, base: CardInventory) -> LibraryInventory {
             && let Some(data) = media.get_mut(path)
             && data.icon.is_none()
         {
-            data.icon = app_icons.get(&name.to_lowercase()).cloned();
+            if let Some(icon) = app_icons
+                .get(&name.to_lowercase())
+                .filter(|icon| icon.len() <= left)
+            {
+                left -= icon.len();
+                data.icon = Some(icon.clone());
+            }
         }
     }
     LibraryInventory {
@@ -514,10 +543,26 @@ mod tests {
         bytes[0xb40..0xb46].copy_from_slice(b"D\0S\0!\0");
         std::fs::write(dir.path().join("Sample.nds"), bytes).unwrap();
         let mut meta = Metadata::default();
-        ds_info(dir.path(), "Sample.nds", &[], &mut meta).unwrap();
+        ds_info(dir.path(), "Sample.nds", &[], &mut meta, true).unwrap();
         assert_eq!(meta.code, "ABCD");
         assert_eq!(meta.name, "DS!");
         assert!(meta.icon.is_some());
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("roms/nds")).unwrap();
+        std::fs::rename(root.join("Sample.nds"), root.join("roms/nds/Sample.nds")).unwrap();
+        std::fs::create_dir_all(root.join("3ds/Test")).unwrap();
+        std::fs::write(root.join("3ds/Test/Test.3dsx"), b"3DSX").unwrap();
+        let data = enrich_with_budget(root, aura_lens_core::browse_card(root).unwrap(), 0);
+        let game = &data.media["roms/nds/Sample.nds"];
+        assert!(data.previews_limited && game.icon.is_none());
+        assert_eq!(game.name, "DS!");
+        assert_eq!(game.code, "ABCD");
+        assert!(game.save_key.is_some());
+        assert!(
+            data.media
+                .values()
+                .any(|m| m.executable.as_deref() == Some("3ds/Test/Test.3dsx"))
+        );
     }
     #[test]
     #[ignore = "requires a read-only test volume"]

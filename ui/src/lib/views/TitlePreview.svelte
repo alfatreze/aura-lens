@@ -1,15 +1,24 @@
 <script lang="ts">
-  import {invoke} from '@tauri-apps/api/core';
+  import {invoke} from '../api';
   import {onMount} from 'svelte';
   import {isTauriRuntime} from '../api';
   import type {LibraryItem} from '../library';
-  import {gameInfo,type Details} from '../gameDetails';
+  import {gameInfo,libretroName,type Details} from '../gameDetails';
   import {essentials,type Listing} from '../community';
   import Gallery from '../ui/Gallery.svelte';
   let {item}:{item:LibraryItem}=$props();
   let data=$state.raw<Details|null>(null),app=$state.raw<Listing|null>(null),images=$state<string[]>([]);
   let loading=$state(false),expanded=$state(false);
   let live=true;
+  let linkError = $state('');
+  async function openReference(event: MouseEvent) {
+    if (!isTauriRuntime()) return;
+    event.preventDefault();
+    linkError = '';
+    try {
+      await invoke('open_attribution',{url:(event.currentTarget as HTMLAnchorElement).href});
+    } catch { linkError = 'Could not open this reference. Copy the link into your browser.'; }
+  }
   const info=$derived(gameInfo(data,item));
   async function load(){
     if(!isTauriRuntime())return;
@@ -26,7 +35,7 @@
         if(!live)return;
         data=d;
         const urls=Array.from({length:d.store?.count??0},(_,i)=>'https://api.ghseshop.cc/'+item.id+'/screen/'+(i+1));
-        if(d.snap)for(const kind of ['Snaps','Titles'])urls.push('https://raw.githubusercontent.com/libretro-thumbnails/Nintendo_-_Nintendo_DS/master/Named_'+kind+'/'+encodeURIComponent(d.snap.replace(/&/g,'_'))+'.png');
+        if(d.snap)for(const kind of ['Snaps','Titles'])urls.push('https://raw.githubusercontent.com/libretro-thumbnails/Nintendo_-_Nintendo_DS/master/Named_'+kind+'/'+encodeURIComponent(libretroName(d.snap))+'.png');
         if(!urls.length)urls.push(...d.images);
         if(gameInfo(d,item).article)urls.push(...d.wikiImages);
         for(let i=0;i<urls.length&&live;i+=3){
@@ -54,10 +63,11 @@
     <Gallery {images} title={item.name} banner={app?.banner}/>
     {#if loading}<small role="status">Looking for details and screenshots…</small>{/if}
     {#if data}
-      <small>{#if info.article}<a href={info.article} target="_blank" rel="noreferrer">Wikipedia contributors · {data.name}</a> · adapted under <a href="https://creativecommons.org/licenses/by-sa/4.0/" target="_blank" rel="noreferrer">CC BY-SA 4.0</a> {/if}
+      <small>{#if info.article}<a href={info.article} onclick={openReference} target="_blank" rel="noreferrer">Wikipedia contributors · {data.name}</a> · adapted under <a href="https://creativecommons.org/licenses/by-sa/4.0/" onclick={openReference} target="_blank" rel="noreferrer">CC BY-SA 4.0</a> {/if}
         {#if data.store} · 3DS eShop archive via 3DSDBAPI{/if}
-        {#if data.images.length&&!data.store?.count} · <a href={data.link} target="_blank" rel="noreferrer">Nintendo Life</a>{/if}
-        {#if data.snap} · Libretro Thumbnails{/if}</small>
+        {#if !data.snap&&data.images.length&&!data.store?.count} · <a href={data.link} onclick={openReference} target="_blank" rel="noreferrer">Nintendo Life</a>{/if}
+        {#if data.snap} · <a href="https://github.com/libretro-thumbnails/Nintendo_-_Nintendo_DS" onclick={openReference} target="_blank" rel="noreferrer">Libretro Thumbnails</a>{/if}</small>
+      {#if linkError}<small role="alert">{linkError}</small>{/if}
     {/if}
   </section>
 {/if}

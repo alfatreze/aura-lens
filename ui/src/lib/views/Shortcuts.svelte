@@ -1,12 +1,12 @@
 <script lang="ts">
-  import {invoke} from '@tauri-apps/api/core';
-  import {onMount} from 'svelte';
+  import {invoke} from '../api';
+  import {onMount,tick} from 'svelte';
   import {inspectSwitcher,isTauriRuntime} from '../api';
   import {guide,sources,ftpSession,stages,standardConsole,describe,type Guide,type Scan} from '../shortcuts';
   import {isDsFlashcartTarget,type CardReport,type VolumeInfo} from '../types';
   import Icon from '../ui/Icon.svelte';
   import ConsoleDiagram from '../ui/ConsoleDiagram.svelte';
-  let {volumes,report,air=false}:{volumes:VolumeInfo[];report?:CardReport;air?:boolean}=$props();
+  let {volumes,report,air=false,onRefresh}:{onRefresh?:()=>void|Promise<void>;volumes:VolumeInfo[];report?:CardReport;air?:boolean}=$props();
   type Source=ReturnType<typeof sources>[number] & {wifi?:string};
   type Result={source:Source;guide?:Guide;error?:string};
   let host=$state(ftpSession.host),remote=$state(''),showWifi=$state(false),filter=$state('');
@@ -15,6 +15,11 @@
   let generation=0;
   const local=$derived(sources(volumes,report));
   const loading=$derived(results.some(r=>!r.error&&!r.guide));
+  async function rescan(){
+    await onRefresh?.();
+    await tick();
+    refresh();
+  }
   function refresh(){
     const id=++generation;
     const all:Source[]=[...local];
@@ -84,7 +89,7 @@
     {/if}
     <div class="actions">
       <button onclick={()=>showWifi=!showWifi} aria-expanded={showWifi}><Icon name="wifi"/>{remote?'Wi-Fi':'Add 3DS'}</button>
-      <button aria-label="Refresh shortcuts" title="Refresh shortcuts" disabled={loading} onclick={refresh}><Icon name="refresh"/></button>
+      <button aria-label="Refresh shortcuts" title="Refresh shortcuts" disabled={loading} onclick={rescan}><Icon name="refresh"/></button>
     </div>
   </header>
   {#if showWifi}
@@ -196,12 +201,18 @@
   .rows button[aria-pressed=true]{background:color-mix(in srgb,var(--accent) 10%,var(--paper));color:var(--accent);box-shadow:inset 3px 0 var(--accent)}
   .action{overflow-wrap:anywhere}.action small{display:block;font-size:11px;font-weight:450;margin-top:2px}
   .keys{gap:4px;flex-shrink:0;justify-content:flex-end;flex-wrap:wrap;max-width:60%;font-size:11px;font-weight:500;color:var(--note)}
-  kbd{font:650 12px ui-monospace,Menlo,monospace;background:var(--paper);color:var(--ink);border:1px solid #d5dad6;border-bottom-width:2px;border-radius:7px;padding:4px 7px;min-width:25px;text-align:center}
-  [aria-pressed=true] kbd{background:var(--accent);border-color:var(--accent);color:white}
+  kbd{font:650 12px ui-monospace,Menlo,monospace;background:var(--paper);color:var(--ink);border:1px solid var(--rule);border-bottom-width:2px;border-radius:7px;padding:4px 7px;min-width:25px;text-align:center}
+  [aria-pressed=true] kbd{background:var(--accent);border-color:var(--rule);color:var(--paper)}
   @container(max-width:680px){
     .work{grid-template-columns:minmax(0,41%) minmax(0,1fr);gap:13px}
     .preview{padding:9px}.rows button{padding:9px 8px;font-size:13px}
     kbd{padding:4px;min-width:21px;font-size:11px}.keys{gap:3px}
     .instruction p{font-size:13px}.instruction strong{font-size:15px}
+  }
+  @media(prefers-color-scheme:dark) {
+    .preview{background:linear-gradient(155deg,#292644,#343053)}
+    .layout select,.instruction p,.instruction small {color:#d8d5f8}
+    .instruction strong {color:#fff}
+    .other {color:#c6bfff}
   }
 </style>

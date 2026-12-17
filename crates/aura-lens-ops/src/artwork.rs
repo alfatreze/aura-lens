@@ -1,5 +1,5 @@
 use crate::atomic_fs::write_validated_atomic;
-use crate::executor::VolumeWriteGuard;
+use crate::executor::{VolumeWriteGuard, resolve_confined_card_path};
 use aura_lens_core::sha256_hex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -58,16 +58,22 @@ struct RgbaImage {
 }
 
 fn sanitize_game_code(raw: &str) -> Result<String, String> {
-    let cleaned: String = raw
+    if raw
         .trim()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .map(|c| c.to_ascii_uppercase())
-        .collect();
-    if cleaned.len() < 3 || cleaned.len() > 24 {
-        return Err("Game code must be 3-24 alphanumeric characters (e.g. AENE or CTR-P-BZLE)".into());
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        && let Some(short) = extract_short_code4(raw)
+    {
+        return Ok(short);
     }
-    Ok(cleaned)
+    Err("Enter a four-character game code or product code, e.g. AENE or CTR-P-BZLE.".into())
+}
+
+fn check_dimensions(w: u32, h: u32) -> Result<(), String> {
+    if w == 0 || h == 0 || w > 4096 || h > 4096 {
+        return Err(format!("Unsupported artwork dimensions ({w}x{h})"));
+    }
+    Ok(())
 }
 
 fn decode_png_bytes(bytes: &[u8]) -> Result<RgbaImage, String> {
@@ -75,7 +81,13 @@ fn decode_png_bytes(bytes: &[u8]) -> Result<RgbaImage, String> {
     let mut reader = decoder
         .read_info()
         .map_err(|e| format!("Failed parsing PNG header: {e}"))?;
-    let mut buf = vec![0u8; reader.output_buffer_size().ok_or("PNG image buffer size overflow")?];
+    check_dimensions(reader.info().width, reader.info().height)?;
+    let mut buf = vec![
+        0u8;
+        reader
+            .output_buffer_size()
+            .ok_or("PNG image buffer size overflow")?
+    ];
     let info = reader
         .next_frame(&mut buf)
         .map_err(|e| format!("Failed decoding PNG frame: {e}"))?;
@@ -143,11 +155,16 @@ fn decode_bmp_24_32(bytes: &[u8]) -> Result<RgbaImage, String> {
     }
     let width = w as u32;
     let height = h_signed.unsigned_abs();
+    check_dimensions(width, height)?;
     let top_down = h_signed < 0;
     let row_stride = (((width as usize) * (bpp as usize) + 31) / 32) * 4;
     let mut rgba = vec![255u8; (width as usize) * (height as usize) * 4];
     for y in 0..height as usize {
-        let src_y = if top_down { y } else { (height as usize) - 1 - y };
+        let src_y = if top_down {
+            y
+        } else {
+            (height as usize) - 1 - y
+        };
         let row_start = data_off + src_y * row_stride;
         for x in 0..width as usize {
             let p = row_start + x * ((bpp as usize) / 8);
@@ -161,7 +178,11 @@ fn decode_bmp_24_32(bytes: &[u8]) -> Result<RgbaImage, String> {
             rgba[out_i + 3] = if bpp == 32 { bytes[p + 3] } else { 255 };
         }
     }
-    Ok(RgbaImage { width, height, rgba })
+    Ok(RgbaImage {
+        width,
+        height,
+        rgba,
+    })
 }
 
 fn decode_jpeg_bytes(bytes: &[u8]) -> Result<RgbaImage, String> {
@@ -249,34 +270,27 @@ fn decode_image_bytes(bytes: &[u8]) -> Result<RgbaImage, String> {
 }
 
 fn load_local_image(trimmed: &str) -> Result<RgbaImage, String> {
-    let bytes = fs::read(trimmed).map_err(|e| format!("Failed reading artwork file {trimmed}: {e}"))?;
+    let mut bytes = vec![];
+    let file = File::open(trimmed).map_err(|e| format!("Failed reading artwork file: {e}"))?;
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return Err("Choose a local image file.".into());
+    }
+    file.take(16 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > 16 * 1024 * 1024 {
+        return Err("Image exceeds the 16 MiB limit.".into());
+    }
     decode_image_bytes(&bytes)
 }
 
 async fn load_image_from_source(src: &str) -> Result<RgbaImage, String> {
     let trimmed = src.trim();
-    if trimmed.starts_with("https://") {
-        // Strictly per-user runtime fetch (e.g. user-specified GameTDB URL), never cached in git.
-        let client = reqwest::Client::builder()
-            .user_agent("AuraLens-ArtCompiler/0.3")
-            .build()
-            .map_err(|e| format!("Failed creating HTTP client: {e}"))?;
-        let resp = client
-            .get(trimmed)
-            .send()
-            .await
-            .map_err(|e| format!("Failed downloading artwork {trimmed}: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("Artwork download HTTP {}", resp.status()));
-        }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("Failed reading artwork response: {e}"))?
-            .to_vec();
-        decode_image_bytes(&bytes)
-    } else if trimmed.starts_with("http://") {
-        Err("Refusing insecure http:// artwork URL (use https:// or a local file)".into())
+    if trimmed.contains("://") {
+        validate_artwork_sync_url(trimmed)?;
+        fetch_url_image(&build_gametdb_client()?, trimmed, "Custom artwork", "cover")
+            .await?
+            .ok_or_else(|| "No supported JPEG or PNG was found at this address.".into())
     } else {
         load_local_image(trimmed)
     }
@@ -405,7 +419,8 @@ fn encode_ds_indexed_bmp_128x96(img: &RgbaImage) -> Vec<u8> {
 }
 
 fn write_png_rgba(path: &Path, img: &RgbaImage) -> Result<(), String> {
-    let f = File::create(path).map_err(|e| format!("Failed creating {}: {e}", path.display()))?;
+    let f =
+        File::create_new(path).map_err(|e| format!("Failed creating {}: {e}", path.display()))?;
     let mut enc = png::Encoder::new(f, img.width, img.height);
     enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Eight);
@@ -469,13 +484,19 @@ fn validate_json_object(bytes: &[u8]) -> bool {
     serde_json::from_slice::<serde_json::Value>(bytes).is_ok_and(|v| v.is_object())
 }
 
-fn compile_3ds_face(img: &RgbaImage, w: u32, h: u32, dir: &Path, stem: &str) -> Result<bool, String> {
+fn compile_3ds_face(
+    img: &RgbaImage,
+    w: u32,
+    h: u32,
+    dir: &Path,
+    stem: &str,
+) -> Result<bool, String> {
     let scaled = resize_bilinear(img, w, h);
-    let temp_png = dir.join(format!("{stem}.tmp.png"));
+    let temp_png = dir.join(format!("{stem}.{}.tmp.png", std::process::id()));
     write_png_rgba(&temp_png, &scaled)?;
 
     let t3x_out = dir.join(format!("{stem}.t3x"));
-    let t3x_stage = dir.join(format!("{stem}.stage.t3x"));
+    let t3x_stage = dir.join(format!("{stem}.{}.stage.t3x", std::process::id()));
     let tex3ds_bin = Path::new("/opt/devkitpro/tools/bin/tex3ds");
     let staged_t3x_bytes = if tex3ds_bin.is_file() {
         let _ = fs::remove_file(&t3x_stage);
@@ -559,9 +580,8 @@ fn compile_dual_target_art_images(
     target_filter: Option<&Vec<String>>,
 ) -> Result<ArtCompileReport, String> {
     validate_target_filter(target_filter)?;
-    let is_enabled = |id: &str| -> bool {
-        target_filter.is_none_or(|list| list.iter().any(|t| t == id))
-    };
+    let is_enabled =
+        |id: &str| -> bool { target_filter.is_none_or(|list| list.iter().any(|t| t == id)) };
 
     let accent = dominant_accent(&front_img);
     let ds_bmp = encode_ds_indexed_bmp_128x96(&front_img);
@@ -569,15 +589,25 @@ fn compile_dual_target_art_images(
     let aura_nds_rel_path = format!("_aura/covers/nds/{code}.bmp");
     let ctr_dir_rel_path = format!("_aura/covers/3ds/{code}");
 
+    // Resolve every requested destination before any mutations, including intermediate directories.
+    let pico_dest = resolve_confined_card_path(card_path, &ds_bmp_rel_path)?;
+    let aura_dest = resolve_confined_card_path(card_path, &aura_nds_rel_path)?;
+    let ctr_dir = resolve_confined_card_path(card_path, &ctr_dir_rel_path)?;
+    for face in ["front", "spine", "back"] {
+        for suffix in ["t3x", "rgb565"] {
+            resolve_confined_card_path(card_path, &format!("{ctr_dir_rel_path}/{face}.{suffix}"))?;
+        }
+    }
+    resolve_confined_card_path(card_path, &format!("{ctr_dir_rel_path}/art_manifest.json"))?;
     let mut targets = Vec::with_capacity(6);
 
     // 1. DS target: 128x96 8-bit indexed BMP for Aura Lite (/_pico/covers/nds/<CODE>.bmp)
     if is_enabled("pico_nds_bmp") {
-        let ds_dir = card_path.join("_pico/covers/nds");
+        let ds_dir = pico_dest.parent().ok_or("Missing artwork directory")?;
         let res = fs::create_dir_all(&ds_dir)
             .map_err(|e| format!("Failed creating DS cover dir: {e}"))
             .and_then(|()| {
-                write_validated_atomic(&card_path.join(&ds_bmp_rel_path), &ds_bmp, validate_ds_bmp)
+                write_validated_atomic(&pico_dest, &ds_bmp, validate_ds_bmp)
                     .map_err(|e| format!("Failed writing DS BMP cover: {e}"))
             });
         match res {
@@ -605,16 +635,12 @@ fn compile_dual_target_art_images(
 
     // 2. Mirror DS BMP into /_aura/covers/nds/ for Aura 3DS DS cover fallback.
     if is_enabled("aura_nds_mirror") {
-        let aura_nds_dir = card_path.join("_aura/covers/nds");
+        let aura_nds_dir = aura_dest.parent().ok_or("Missing artwork directory")?;
         let res = fs::create_dir_all(&aura_nds_dir)
             .map_err(|e| format!("Failed creating Aura DS cover dir: {e}"))
             .and_then(|()| {
-                write_validated_atomic(
-                    &card_path.join(&aura_nds_rel_path),
-                    &ds_bmp,
-                    validate_ds_bmp,
-                )
-                .map_err(|e| format!("Failed writing Aura DS BMP cover mirror: {e}"))
+                write_validated_atomic(&aura_dest, &ds_bmp, validate_ds_bmp)
+                    .map_err(|e| format!("Failed writing Aura DS BMP cover mirror: {e}"))
             });
         match res {
             Ok(()) => targets.push(ArtTargetResult {
@@ -640,7 +666,7 @@ fn compile_dual_target_art_images(
     }
 
     // 3-6. 3DS targets: PICA200 .t3x (or RGB565 fallback) front + optional spine + back + manifest
-    let ctr_dir = card_path.join(&ctr_dir_rel_path);
+
     let ctr_dir_ready = if is_enabled("ctr_front")
         || (is_enabled("ctr_spine") && spine_img.is_some())
         || (is_enabled("ctr_back") && back_img.is_some())
@@ -818,7 +844,13 @@ fn compile_dual_target_art_images(
         } else {
             failed
                 .iter()
-                .map(|t| format!("{}: {}", t.target_id, t.error.as_deref().unwrap_or("failed")))
+                .map(|t| {
+                    format!(
+                        "{}: {}",
+                        t.target_id,
+                        t.error.as_deref().unwrap_or("failed")
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join("; ")
         };
@@ -852,6 +884,7 @@ pub fn compile_dual_target_art_local(
         return Err(format!("Card path does not exist: {}", card_path.display()));
     }
     validate_target_filter(req.target_filter.as_ref())?;
+    let _guard = VolumeWriteGuard::acquire(card_path)?;
     let code = sanitize_game_code(&req.game_code)?;
     let front_img = load_local_image(req.front_source.trim())?;
     let spine_img = req
@@ -979,7 +1012,9 @@ fn parse_aidx_v3_targets(
             let mut code4 = extract_short_code4(&product_code);
             if code4.is_none() && !nds_path.is_empty() {
                 let rel = nds_path.trim_start_matches('/');
-                code4 = read_nds_gamecode4(&card_path.join(rel));
+                code4 = resolve_confined_card_path(card_path, rel)
+                    .ok()
+                    .and_then(|path| read_nds_gamecode4(&path));
             }
             if let Some(c4) = code4 {
                 out.entry((false, c4.clone()))
@@ -1003,7 +1038,7 @@ pub fn discover_sd_cover_targets(card_path: &Path) -> Result<Vec<DiscoveredCover
     }
     let mut found: BTreeMap<(bool, String), DiscoveredCoverTarget> = BTreeMap::new();
 
-    let aidx_path = card_path.join("_aura/library_index.bin");
+    let aidx_path = resolve_confined_card_path(card_path, "_aura/library_index.bin")?;
     if let Ok(meta) = fs::symlink_metadata(&aidx_path)
         && !meta.file_type().is_symlink()
         && meta.is_file()
@@ -1013,29 +1048,44 @@ pub fn discover_sd_cover_targets(card_path: &Path) -> Result<Vec<DiscoveredCover
         parse_aidx_v3_targets(card_path, &bytes, &mut found);
     }
 
-    for rel_dir in ["roms/nds", "nds", "games/nds"] {
-        let dir = card_path.join(rel_dir);
+    let mut dirs = vec![
+        ("roms/nds".to_owned(), 0),
+        ("nds".to_owned(), 0),
+        ("Games".to_owned(), 0),
+        ("games".to_owned(), 0),
+    ];
+    let mut seen = std::collections::BTreeSet::new();
+    let mut remaining = 8_000usize;
+    while let Some((rel, depth)) = dirs.pop() {
+        let dir = resolve_confined_card_path(card_path, &rel)?;
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
-        for ent in entries.flatten().take(512) {
+        if !seen.insert(dir.canonicalize().map_err(|e| e.to_string())?) {
+            continue;
+        }
+        for ent in entries.flatten() {
+            if remaining == 0 {
+                return Err("Artwork scan limit reached. Try a smaller collection.".into());
+            }
+            remaining -= 1;
             let name = ent.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') || !name.to_ascii_lowercase().ends_with(".nds") {
+            if name.starts_with('.') {
                 continue;
             }
-            if let Some(code4) = read_nds_gamecode4(&ent.path()) {
-                let display = name
-                    .trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.')
-                    .strip_suffix(".nds")
-                    .or_else(|| name.strip_suffix(".NDS"))
-                    .unwrap_or(&name)
-                    .to_string();
+            let Ok(kind) = ent.file_type() else { continue };
+            if kind.is_dir() && depth < 6 {
+                dirs.push((format!("{rel}/{name}"), depth + 1));
+            } else if kind.is_file()
+                && name.to_ascii_lowercase().ends_with(".nds")
+                && let Some(code4) = read_nds_gamecode4(&ent.path())
+            {
                 found
                     .entry((false, code4.clone()))
                     .or_insert(DiscoveredCoverTarget {
                         code4,
                         is_3ds: false,
-                        title_hint: display,
+                        title_hint: name[..name.len() - 4].to_string(),
                     });
             }
         }
@@ -1082,9 +1132,9 @@ pub fn gametdb_regions_for_code(code4: &str) -> &'static [&'static str] {
     match code4.as_bytes().last().map(|b| b.to_ascii_uppercase()) {
         Some(b'E') => &["US", "EN", "JA", "FR", "DE", "ES"],
         Some(b'J') => &["JA", "US", "EN"],
-        Some(
-            b'P' | b'D' | b'F' | b'I' | b'S' | b'H' | b'U' | b'V' | b'X' | b'Y' | b'Z' | b'A',
-        ) => &["EN", "US", "FR", "DE", "ES", "IT", "NL", "PT", "JA"],
+        Some(b'P' | b'D' | b'F' | b'I' | b'S' | b'H' | b'U' | b'V' | b'X' | b'Y' | b'Z' | b'A') => {
+            &["EN", "US", "FR", "DE", "ES", "IT", "NL", "PT", "JA"]
+        }
         _ => &["EN", "US", "JA"],
     }
 }
@@ -1137,17 +1187,21 @@ fn is_human_title_hint(hint: &str) -> bool {
 }
 
 fn has_existing_cover(card_path: &Path, target: &DiscoveredCoverTarget) -> bool {
-    if target.is_3ds {
-        let dir = card_path.join(format!("_aura/covers/3ds/{}", target.code4));
-        dir.join("front.t3x").is_file() || dir.join("front.rgb565").is_file()
+    let code = &target.code4;
+    let paths = if target.is_3ds {
+        [
+            format!("_aura/covers/3ds/{code}/front.t3x"),
+            format!("_aura/covers/3ds/{code}/front.rgb565"),
+        ]
     } else {
-        card_path
-            .join(format!("_aura/covers/nds/{}.bmp", target.code4))
-            .is_file()
-            && card_path
-                .join(format!("_pico/covers/nds/{}.bmp", target.code4))
-                .is_file()
-    }
+        [
+            format!("_aura/covers/nds/{code}.bmp"),
+            format!("_pico/covers/nds/{code}.bmp"),
+        ]
+    };
+    paths
+        .iter()
+        .any(|rel| resolve_confined_card_path(card_path, rel).is_ok_and(|path| path.is_file()))
 }
 
 async fn fetch_url_image(
@@ -1157,7 +1211,7 @@ async fn fetch_url_image(
     code4: &str,
 ) -> Result<Option<RgbaImage>, String> {
     validate_artwork_sync_url(url)?;
-    let resp = client
+    let mut resp = client
         .get(url)
         .send()
         .await
@@ -1171,14 +1225,16 @@ async fn fetch_url_image(
     if let Some(len) = resp.content_length()
         && len as usize > MAX_GAMETDB_PNG_BYTES
     {
-        return Err(format!("Oversized {source_tag} cover for {code4} ({len} bytes)"));
+        return Err(format!(
+            "Oversized {source_tag} cover for {code4} ({len} bytes)"
+        ));
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed reading {source_tag} body for {code4}: {e}"))?;
-    if bytes.len() > MAX_GAMETDB_PNG_BYTES {
-        return Err(format!("Oversized {source_tag} cover for {code4}"));
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if chunk.len() > MAX_GAMETDB_PNG_BYTES - bytes.len() {
+            return Err(format!("Oversized {source_tag} cover for {code4}"));
+        }
+        bytes.extend_from_slice(&chunk);
     }
     if !is_png_magic(&bytes) && !is_jpeg_magic(&bytes) {
         return Ok(None);
@@ -1259,6 +1315,7 @@ async fn fetch_gametdb_cover(
 }
 
 pub async fn sync_sd_box_art(card_path: &Path) -> Result<SyncBoxArtReport, String> {
+    let _guard = VolumeWriteGuard::acquire(card_path)?;
     let targets = discover_sd_cover_targets(card_path)?;
     let total_titles = targets.len();
     let client = Arc::new(build_gametdb_client()?);
@@ -1279,131 +1336,136 @@ pub async fn sync_sd_box_art(card_path: &Path) -> Result<SyncBoxArtReport, Strin
         Error(String),
     }
 
-    let mut outcomes: Vec<Option<FetchOutcome>> = (0..total_titles).map(|_| None).collect();
-    let mut pending: Vec<(usize, DiscoveredCoverTarget)> = Vec::new();
-    for (idx, target) in targets.iter().enumerate() {
-        if has_existing_cover(card_path, target) {
-            outcomes[idx] = Some(FetchOutcome::SkippedExisting);
-        } else {
-            pending.push((idx, target.clone()));
-        }
-    }
-
-    const MAX_CONCURRENT_FETCHES: usize = 6;
-    for chunk in pending.chunks(MAX_CONCURRENT_FETCHES) {
-        let mut set = JoinSet::new();
-        for (idx, target) in chunk {
-            let idx = *idx;
-            let t = target.clone();
-            let cli = Arc::clone(&client);
-            set.spawn(async move {
-                let res = fetch_gametdb_cover(&cli, t.is_3ds, &t.code4, &t.title_hint).await;
-                (idx, res)
-            });
-        }
-        while let Some(joined) = set.join_next().await {
-            match joined {
-                Ok((idx, Ok(Some((img, detail))))) => {
-                    outcomes[idx] = Some(FetchOutcome::Found(img, detail));
-                }
-                Ok((idx, Ok(None))) => {
-                    outcomes[idx] = Some(FetchOutcome::NotFound);
-                }
-                Ok((idx, Err(err))) => {
-                    outcomes[idx] = Some(FetchOutcome::Error(err));
-                }
-                Err(join_err) => {
-                    return Err(format!("Box art worker task panicked: {join_err}"));
-                }
+    // Release decoded images after each small batch instead of retaining the entire collection.
+    for batch in targets.chunks(4) {
+        let mut outcomes: Vec<Option<FetchOutcome>> = (0..batch.len()).map(|_| None).collect();
+        let mut pending: Vec<(usize, DiscoveredCoverTarget)> = Vec::new();
+        for (idx, target) in batch.iter().enumerate() {
+            if has_existing_cover(card_path, target) {
+                outcomes[idx] = Some(FetchOutcome::SkippedExisting);
+            } else {
+                pending.push((idx, target.clone()));
             }
         }
-    }
 
-    for (idx, target) in targets.into_iter().enumerate() {
-        let platform_str = if target.is_3ds { "3ds" } else { "ds" }.to_string();
-        match outcomes[idx].take().unwrap_or(FetchOutcome::NotFound) {
-            FetchOutcome::SkippedExisting => {
-                report.skipped_existing += 1;
-                report.items.push(SyncBoxArtItem {
-                    code4: target.code4,
-                    platform: platform_str,
-                    title_hint: target.title_hint,
-                    status: SyncBoxArtStatus::SkippedExisting,
-                    detail: Some("Already present on SD".into()),
+        const MAX_CONCURRENT_FETCHES: usize = 6;
+        for chunk in pending.chunks(MAX_CONCURRENT_FETCHES) {
+            let mut set = JoinSet::new();
+            for (idx, target) in chunk {
+                let idx = *idx;
+                let t = target.clone();
+                let cli = Arc::clone(&client);
+                set.spawn(async move {
+                    let res = fetch_gametdb_cover(&cli, t.is_3ds, &t.code4, &t.title_hint).await;
+                    (idx, res)
                 });
             }
-            FetchOutcome::Found(front_img, detail) => {
-                let filter: Vec<String> = if target.is_3ds {
-                    vec!["ctr_front".into(), "ctr_manifest".into()]
-                } else {
-                    vec!["pico_nds_bmp".into(), "aura_nds_mirror".into()]
-                };
-                let write_res = VolumeWriteGuard::acquire(card_path).and_then(|_guard| {
-                    compile_dual_target_art_images(
+            while let Some(joined) = set.join_next().await {
+                match joined {
+                    Ok((idx, Ok(Some((img, detail))))) => {
+                        outcomes[idx] = Some(FetchOutcome::Found(img, detail));
+                    }
+                    Ok((idx, Ok(None))) => {
+                        outcomes[idx] = Some(FetchOutcome::NotFound);
+                    }
+                    Ok((idx, Err(err))) => {
+                        outcomes[idx] = Some(FetchOutcome::Error(err));
+                    }
+                    Err(join_err) => {
+                        return Err(format!("Box art worker task panicked: {join_err}"));
+                    }
+                }
+            }
+        }
+
+        for (idx, target) in batch.iter().cloned().enumerate() {
+            let platform_str = if target.is_3ds { "3ds" } else { "ds" }.to_string();
+            match outcomes[idx].take().unwrap_or(FetchOutcome::NotFound) {
+                FetchOutcome::SkippedExisting => {
+                    report.skipped_existing += 1;
+                    report.items.push(SyncBoxArtItem {
+                        code4: target.code4,
+                        platform: platform_str,
+                        title_hint: target.title_hint,
+                        status: SyncBoxArtStatus::SkippedExisting,
+                        detail: Some("Already present on SD".into()),
+                    });
+                }
+                FetchOutcome::Found(front_img, detail) => {
+                    let filter: Vec<String> = if target.is_3ds {
+                        vec!["ctr_front".into(), "ctr_manifest".into()]
+                    } else {
+                        vec!["pico_nds_bmp".into(), "aura_nds_mirror".into()]
+                    };
+                    let write_res = compile_dual_target_art_images(
                         card_path,
                         target.code4.clone(),
                         front_img,
                         None,
                         None,
                         Some(&filter),
-                    )
-                });
-                match write_res {
-                    Ok(art_rep) if art_rep.overall_status == "ok" => {
-                        report.synced += 1;
-                        report.items.push(SyncBoxArtItem {
-                            code4: target.code4,
-                            platform: platform_str,
-                            title_hint: target.title_hint,
-                            status: SyncBoxArtStatus::Synced,
-                            detail: Some(detail),
-                        });
-                    }
-                    Ok(art_rep) => {
-                        report.failed += 1;
-                        report.items.push(SyncBoxArtItem {
-                            code4: target.code4,
-                            platform: platform_str,
-                            title_hint: target.title_hint,
-                            status: SyncBoxArtStatus::Failed,
-                            detail: Some(format!("Partial/failed write ({})", art_rep.overall_status)),
-                        });
-                    }
-                    Err(err) => {
-                        report.failed += 1;
-                        report.items.push(SyncBoxArtItem {
-                            code4: target.code4,
-                            platform: platform_str,
-                            title_hint: target.title_hint,
-                            status: SyncBoxArtStatus::Failed,
-                            detail: Some(err),
-                        });
+                    );
+                    match write_res {
+                        Ok(art_rep) if art_rep.overall_status == "ok" => {
+                            report.synced += 1;
+                            report.items.push(SyncBoxArtItem {
+                                code4: target.code4,
+                                platform: platform_str,
+                                title_hint: target.title_hint,
+                                status: SyncBoxArtStatus::Synced,
+                                detail: Some(detail),
+                            });
+                        }
+                        Ok(art_rep) => {
+                            report.failed += 1;
+                            report.items.push(SyncBoxArtItem {
+                                code4: target.code4,
+                                platform: platform_str,
+                                title_hint: target.title_hint,
+                                status: SyncBoxArtStatus::Failed,
+                                detail: Some(format!(
+                                    "Partial/failed write ({})",
+                                    art_rep.overall_status
+                                )),
+                            });
+                        }
+                        Err(err) => {
+                            report.failed += 1;
+                            report.items.push(SyncBoxArtItem {
+                                code4: target.code4,
+                                platform: platform_str,
+                                title_hint: target.title_hint,
+                                status: SyncBoxArtStatus::Failed,
+                                detail: Some(err),
+                            });
+                        }
                     }
                 }
-            }
-            FetchOutcome::NotFound => {
-                report.not_found += 1;
-                report.items.push(SyncBoxArtItem {
-                    code4: target.code4,
-                    platform: platform_str,
-                    title_hint: target.title_hint,
-                    status: SyncBoxArtStatus::NotFound,
-                    detail: Some("Not found on GameTDB (exact + alt regions) or Libretro".into()),
-                });
-            }
-            FetchOutcome::Error(err) => {
-                report.failed += 1;
-                report.items.push(SyncBoxArtItem {
-                    code4: target.code4,
-                    platform: platform_str,
-                    title_hint: target.title_hint,
-                    status: SyncBoxArtStatus::Failed,
-                    detail: Some(err),
-                });
+                FetchOutcome::NotFound => {
+                    report.not_found += 1;
+                    report.items.push(SyncBoxArtItem {
+                        code4: target.code4,
+                        platform: platform_str,
+                        title_hint: target.title_hint,
+                        status: SyncBoxArtStatus::NotFound,
+                        detail: Some(
+                            "Not found on GameTDB (exact + alt regions) or Libretro".into(),
+                        ),
+                    });
+                }
+                FetchOutcome::Error(err) => {
+                    report.failed += 1;
+                    report.items.push(SyncBoxArtItem {
+                        code4: target.code4,
+                        platform: platform_str,
+                        title_hint: target.title_hint,
+                        status: SyncBoxArtStatus::Failed,
+                        detail: Some(err),
+                    });
+                }
             }
         }
     }
-
     Ok(report)
 }
 
@@ -1415,6 +1477,7 @@ pub async fn compile_dual_target_art(
         return Err(format!("Card path does not exist: {}", card_path.display()));
     }
     validate_target_filter(req.target_filter.as_ref())?;
+    let _guard = VolumeWriteGuard::acquire(card_path)?;
     let code = sanitize_game_code(&req.game_code)?;
     let front_img = load_image_from_source(&req.front_source).await?;
     let spine_img = match req.spine_source.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -1474,7 +1537,7 @@ mod tests {
         let rep = compile_dual_target_art_local(
             &card,
             &ArtCompileRequest {
-                game_code: "AENE".into(),
+                game_code: "CTR-P-AENE".into(),
                 front_source: src_png.display().to_string(),
                 spine_source: None,
                 back_source: Some(back_png.display().to_string()),
@@ -1506,7 +1569,10 @@ mod tests {
         assert!(!bak_path_for(&mirror_bmp_path).exists());
 
         // Verify 3DS target exists (.t3x if tex3ds installed on Mac, else .rgb565 fallback) + manifest
-        assert!(card.join("_aura/covers/3ds/AENE/art_manifest.json").is_file());
+        assert!(
+            card.join("_aura/covers/3ds/AENE/art_manifest.json")
+                .is_file()
+        );
         if Path::new("/opt/devkitpro/tools/bin/tex3ds").is_file() {
             assert!(rep.ctr_t3x_compiled);
             assert!(card.join("_aura/covers/3ds/AENE/front.t3x").is_file());
@@ -1592,7 +1658,10 @@ mod tests {
                 .status,
             ArtTargetStatus::Ok
         );
-        assert_eq!(fs::read(bak_path_for(&mirror_path)).unwrap(), prior_valid_bmp);
+        assert_eq!(
+            fs::read(bak_path_for(&mirror_path)).unwrap(),
+            prior_valid_bmp
+        );
 
         // If ONLY the blocked target is enabled, all enabled targets fail -> Err
         let err = compile_dual_target_art_local(
@@ -1703,10 +1772,42 @@ mod tests {
         nds_hdr[0x0C..0x10].copy_from_slice(b"A2DE");
         fs::write(card.join("roms/nds/mario.nds"), &nds_hdr).unwrap();
 
+        fs::create_dir_all(card.join("Games/Action")).unwrap();
+        nds_hdr[0x0C..0x10].copy_from_slice(b"NEW1");
+        fs::write(card.join("Games/Action/example.nds"), &nds_hdr).unwrap();
         let targets = discover_sd_cover_targets(card).unwrap();
-        assert_eq!(targets.len(), 2);
-        assert!(targets.iter().any(|t| t.is_3ds && t.code4 == "BZLE" && t.title_hint == "Zelda OOT"));
+        assert_eq!(targets.len(), 3);
+        assert!(
+            targets
+                .iter()
+                .any(|t| t.is_3ds && t.code4 == "BZLE" && t.title_hint == "Zelda OOT")
+        );
         assert!(targets.iter().any(|t| !t.is_3ds && t.code4 == "A2DE"));
+    }
+
+    #[test]
+    fn rejects_invalid_custom_cover_inputs() {
+        assert_eq!(sanitize_game_code("KTR-P-CODE").unwrap(), "CODE");
+        assert!(sanitize_game_code("../CODE").is_err());
+        assert!(sanitize_game_code("ABC").is_err());
+        assert!(check_dimensions(65535, 65535).is_err());
+        assert!(validate_artwork_sync_url("https://example.com/image.jpg").is_err());
+        assert!(validate_artwork_sync_url("http://art.gametdb.com/image.jpg").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_redirected_artwork_directory_before_writing() {
+        let card = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(other.path(), card.path().join("_aura")).unwrap();
+        let img = make_test_rgba(255, 180);
+        assert!(
+            compile_dual_target_art_images(card.path(), "ABCD".into(), img, None, None, None)
+                .is_err()
+        );
+        assert!(!card.path().join("_pico").exists());
+        assert_eq!(fs::read_dir(other.path()).unwrap().count(), 0);
     }
 
     #[test]
@@ -1756,7 +1857,13 @@ mod tests {
         assert!(is_jpeg_magic(&bad_jpeg));
         assert!(decode_image_bytes(&bad_jpeg).is_err());
 
-        assert_eq!(sanitize_libretro_title("Zelda: A Link / Between?"), "Zelda_ A Link _ Between_");
-        assert_eq!(percent_encode_url_segment("A Link (USA)"), "A%20Link%20%28USA%29");
+        assert_eq!(
+            sanitize_libretro_title("Zelda: A Link / Between?"),
+            "Zelda_ A Link _ Between_"
+        );
+        assert_eq!(
+            percent_encode_url_segment("A Link (USA)"),
+            "A%20Link%20%28USA%29"
+        );
     }
 }

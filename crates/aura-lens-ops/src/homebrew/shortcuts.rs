@@ -85,13 +85,21 @@ pub fn shortcut_scan(
         out.luma = has("boot.firm")
             && (dev.exists("luma/config.ini")? || dev.exists("luma/config.bin")?);
         if out.luma {
-            out.rosalina = read_config(
-                &mut dev,
-                "luma/config.ini",
-                "[rosalina]",
-                "rosalina_menu_combo",
-                &mut out.warnings,
-            );
+            if !dev.exists("luma/config.ini")? && dev.exists("luma/config.bin")? {
+                out.warnings.push(
+                    "Legacy Luma config.bin detected. Check the Rosalina shortcut on the console."
+                        .into(),
+                );
+                out.rosalina = Some(String::new());
+            } else {
+                out.rosalina = read_config(
+                    &mut dev,
+                    "luma/config.ini",
+                    "[rosalina]",
+                    "rosalina_menu_combo",
+                    &mut out.warnings,
+                );
+            }
             out.payloads = dev
                 .list("luma/payloads")?
                 .into_iter()

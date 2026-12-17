@@ -75,7 +75,6 @@
   let initialPath = $state('');
   let toolsBusy = $state(false);
   let profileBusy = $state(false);
-  const scope = $derived(report?.id0_folders.map(f=>f.id0).sort().join('.') || selectedPath || '');
   let auraStageBusy = $state(false);
   let auraStageNotice = $state<string | null>(null);
   let auraStageError = $state<string | null>(null);
@@ -88,7 +87,7 @@
   let support=$state<{path:string|null;screen:string}|null>(null);
   let batchOpen=$state(false),queuedGames=$state(0);
   function openGames(destination:string|null=null,drop:string[]=[]){
-    if(!busy&&!selectedPlan&&!choosingSetup&&!transferGuided&&!packOpen&&!confirmAura)batchView?.show(destination,drop);
+    if(!support&&!busy&&!selectedPlan&&!choosingSetup&&!transferGuided&&!packOpen&&!confirmAura)batchView?.show(destination,drop);
   }
   let transferGuided = $state(false);
   let transferHistory = $state<PushReport[]>([]);
@@ -134,10 +133,12 @@
   let mainEl: HTMLElement | undefined = $state();
 
   const selectedVolume = $derived(volumes.find((v) => v.path === selectedPath) ?? null);
+  const scope = $derived(report?.id0_folders.map(f=>f.id0.toLowerCase()).sort().join('.') || selectedVolume?.scope_id || selectedPath || '');
   const cards = $derived(volumes.filter(v => !isStorageVolume(v)));
   const drives = $derived(volumes.filter(isStorageVolume));
   let dismissed = $state<string[]>([]);
-  const canUseSwitcher = $derived(isDsFlashcartTarget(report?.target));
+  const canUseSwitcher = $derived(isDsFlashcartTarget(report?.detected_target) && isDsFlashcartTarget(report?.target));
+  const allowSetup = $derived(selectedVolume?.media_kind === 'sd' && !!selectedVolume.setup_eligible && (!report || report.is_empty));
   const canUseProfiles = $derived(report?.target === 'nintendo_3ds' || canUseSwitcher);
   const canUseBrowse = $derived(canUseProfiles && report?.detected_target !== 'unknown');
 
@@ -169,11 +170,14 @@
   const showShelf = $derived(!selectedPlan && !choosingSetup && !inspectError && !!selectedPath &&
     (report ? report.target === 'unknown' : !targetOverride && selectedVolume?.detected_target === 'unknown'));
   const targetName = $derived(selectedVolume?.name ?? selectedPath?.split('/').filter(Boolean).pop() ?? 'Folder');
-  const busy = $derived(scanning || backupBusy || executing || fetchingUpstream || planning || ejecting || auraStageBusy || artworkBusy || profileBusy || toolsBusy);
+  let switcherBusy=$state(false);
+  let pendingJob=$state(false);
+  const busy = $derived(pendingJob || switcherBusy || scanning || backupBusy || executing || fetchingUpstream || planning || ejecting || auraStageBusy || artworkBusy || profileBusy || toolsBusy);
   let request = 0;
   let inventoryRequest = 0;
   let confirmAura = $state(false);
   let ejected = $state(false);
+  let guideScope = $state<string>();
 
   function dismissVolume() {
     if (!selectedPath || busy) return;
@@ -189,7 +193,7 @@
   }
 
   async function beginSetup(target: DeviceTarget) {
-    if (!selectedPath || !showShelf || busy || !(isDsFlashcartTarget(target) || target === 'nintendo_3ds')) return;
+    if (!selectedPath || !showShelf || !allowSetup || busy || !(isDsFlashcartTarget(target) || target === 'nintendo_3ds')) return;
     await selectCard(selectedPath, target);
     if (report?.target === target && report.detected_target === 'unknown') choosingSetup = true;
   }
@@ -220,9 +224,24 @@
       const list = await listVolumes();
       inspectError = null;
       const wasMounted = selectedVolume !== null;
+      const previousToken = selectedVolume?.root_token;
+      const refreshed = list.find(v=>v.path===selectedPath);
+      const changed = wasMounted && (refreshed?.root_token!==previousToken || refreshed?.scope_id!==selectedVolume?.scope_id);
       volumes = list;
       dismissed = dismissed.filter(path => list.some(v => v.path === path));
-      if (wasMounted && !cards.some(v => v.path === selectedPath) && !selectedPlan) {
+      if (ejected && selectedPlan && !autoSelect) {
+        // Keep the console instructions available while the card is in the DS.
+        builtPlan=null;
+        targetOverride=null;
+        return;
+      }
+      if (wasMounted && (changed || !cards.some(v => v.path === selectedPath))) {
+        request++;
+        targetOverride=null;
+        selectedPlan=null;
+        builtPlan=null;
+        choosingSetup=false;
+        confirmAura=false;
         selectedPath = null;
         report = null;
         inventory = null;
@@ -232,7 +251,7 @@
         if (!autoSelect) return;
       }
       if (autoSelect && selectedVolume) {
-        await selectCard(selectedVolume.path, null, true);
+        await selectCard(selectedVolume.path, targetOverride, true);
       } else if (autoSelect && !selectedPath) {
         const preferred = preferredVolume(list.filter(v => !dismissed.includes(v.path)));
         if (preferred) {
@@ -247,8 +266,9 @@
   }
 
   async function selectCard(path: string, overrideArg?: DeviceTarget | null, reset = false, identify = false) {
-    if (drives.some(v => v.path === path)) {
-      ejectMessage = 'Select a card or a folder inside the drive. This volume is an external drive.';
+    if (drives.some(v => v.path === path || path.startsWith(v.path+'/'))) {
+      if(selectedPath===path){report=null;selectedPath=null;targetOverride=null;inventory=null;inventoryRequest++}
+      ejectMessage = 'This drive is outside card management. Select a connected SD card.';
       return;
     }
     dismissed = dismissed.filter(p => p !== path);
@@ -291,8 +311,16 @@
         report = null;
         return;
       }
-      const result = await inspectCard(path, nextOverride);
+      const result = await inspectCard(path, nextOverride, selectedVolume?.root_token);
       if (id !== request) return;
+      if(selectedVolume?.root_token && result.root_token!==selectedVolume.root_token){
+        targetOverride=null;
+        throw new Error('The card changed. Refresh drives before continuing.');
+      }
+      if(nextOverride && result.detected_target==='unknown' && (!allowSetup || !result.is_empty)){
+        targetOverride=null;
+        throw new Error('New setup requires an empty SD card in a recognized reader.');
+      }
       if (result.target !== 'unknown' && result.target !== 'nintendo_3ds' &&
           result.target !== 'dspico_uf2' && !isDsFlashcartTarget(result.target)) {
         throw new Error('Unsupported device type. Refresh drives to try again.');
@@ -505,6 +533,18 @@
     }
   }
 
+  async function rescanGuide(){
+    if(!selectedPath || busy)return;
+    if(ejected){
+      await refreshVolumes(false);
+      if(!selectedVolume || !guideScope || selectedVolume.scope_id!==guideScope){
+        ejectMessage="Reconnect the same card, or leave the guide and review a new card.";
+        return;
+      }
+    }
+    await selectCard(selectedPath,targetOverride);
+  }
+
   async function handleEject() {
     if (!selectedPath || busy) return;
     ejecting = true;
@@ -514,7 +554,8 @@
         ejectMessage = `Cannot eject SD card while '${activeJob.operation}' is still running${activeJob.timedOut ? ' (timed out — waiting for SD writer thread to exit)' : ''}. Wait for the background SD operation to finish.`;
         return;
       }
-      ejectMessage = await ejectVolume(selectedPath);
+      ejectMessage = await ejectVolume(selectedPath,selectedVolume?.root_token);
+      guideScope=selectedVolume?.scope_id;
       ejected = true;
       inventory = null;
       inventoryRequest++;
@@ -570,6 +611,30 @@
   }
 
   onMount(() => {
+    let timer:ReturnType<typeof setTimeout>;
+    let disposed=false;
+    const pending=(event:Event)=>{
+      const path=(event as CustomEvent).detail||selectedPath;
+      if(!path)return;
+      pendingJob=true;
+      clearTimeout(timer);
+      async function poll(){
+        if(disposed)return;
+        try{
+          if(!await getActiveVolumeJob(path)){
+            pendingJob=false;
+            if(path===selectedPath){
+              builtPlan=null;
+              inspectError="The previous operation ended. Check the card before retrying.";
+            }
+            return;
+          }
+        } catch { /* The desktop process may still be busy. */ }
+        if(!disposed)timer=setTimeout(poll,1200);
+      }
+      void poll();
+    };
+    window.addEventListener('lens:pending-job',pending);
     const drop=isTauriRuntime()?getCurrentWebview().onDragDropEvent(({payload})=>{
       if(payload.type==='drop' && (batchOpen||activeTab==='push3ds'||(activeTab==='browse'&&canUseBrowse)))
         openGames(activeTab==='push3ds'?'air':selectedVolume?.path,payload.paths);
@@ -585,13 +650,16 @@
       unlisten = fn;
     });
     return () => {
+      disposed=true;
+      window.removeEventListener('lens:pending-job',pending);
+      clearTimeout(timer);
       if (unlisten) unlisten();
       void drop?.then(stop=>stop());
     };
   });
   async function stageAura() {
     confirmAura = false;
-    if (!selectedPath || report?.target !== 'nintendo_3ds' || busy) return;
+    if (!selectedPath || report?.detected_target !== 'nintendo_3ds' || busy) return;
     auraStageBusy = true;
     auraStageNotice = null;
     auraStageError = null;
@@ -661,11 +729,13 @@
         path:selectedVolume && !['unknown','dspico_uf2'].includes(selectedVolume.detected_target)?selectedVolume.path:null,
         screen:activeTab
       }}><Icon name="info"/> Help &amp; diagnostics</button>
-      <button class="utility" onclick={handleOpenPack}><Icon name="package"/> Pack manifests</button>
+      {#if devApp}<button class="utility" onclick={handleOpenPack}><Icon name="package"/> Pack manifests</button>{/if}
     </aside>
   {/if}
 
   <main bind:this={mainEl}>
+    {#if pendingJob}<p role="status">A card operation is still running. Keep the card connected.</p>{/if}
+    <div class="workspace" inert={pendingJob}>
     {#if selectedPlan || choosingSetup}
       <header class="guide-head">
         <button class="exit" disabled={busy} onclick={exitGuide}><Icon name="arrow-left"/> Leave guide</button>
@@ -707,7 +777,7 @@
         </div>
       </header>
       {#if canUseBrowse}
-        <nav class="tabs" aria-label="Card tools" inert={artworkBusy || profileBusy || toolsBusy || auraStageBusy}>
+        <nav class="tabs" aria-label="Card tools" inert={busy}>
           {#each pages as tab}
             {#if tab !== 'switcher' || canUseSwitcher}
               <button class:chosen={activeTab === tab} aria-current={activeTab === tab ? 'page' : undefined}
@@ -721,7 +791,7 @@
     {/if}
     {#if ejectMessage && !selectedPlan && activeTab !== 'push3ds'}<p role="status" class="notice info">{ejectMessage}</p>{/if}
     {#if !selectedPlan && activeTab === 'push3ds'}
-      <AirSyncView {volumes} onGames={()=>openGames('air')} onChanged={() => selectedPath && loadInventory(selectedPath)} bind:copying={profileBusy} bind:guided={transferGuided} bind:history={transferHistory} bind:progress />
+      <AirSyncView onRefresh={()=>refreshVolumes(false)} {volumes} onGames={()=>openGames('air')} onChanged={() => selectedPath && loadInventory(selectedPath)} bind:copying={profileBusy} bind:guided={transferGuided} bind:history={transferHistory} bind:progress />
     {:else if inspectError}
       <div class="notice danger" style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
         <div class="notice-row">
@@ -747,7 +817,7 @@
       </div>
     {:else if showShelf}
       {#key selectedPath}
-        <CardShelf onConfirm={beginSetup} onDismiss={dismissVolume} inspected={!!report}
+        <CardShelf {allowSetup} onConfirm={beginSetup} onDismiss={dismissVolume} inspected={!!report}
           onIdentify={() => selectedPath && selectCard(selectedPath, null, true, true)} />
       {/key}
     {:else if !report}
@@ -773,14 +843,14 @@
     {:else if choosingSetup}
       <SetupOptions {report} onPlan={handleSelectPlan} onMore={() => choosingSetup = false} />
     {:else if !selectedPlan && activeTab === 'switcher' && canUseSwitcher}
-      <SwitcherView
+      <SwitcherView bind:busy={switcherBusy}
         cardPath={selectedPath!}
         target={report.target}
         onChanged={() => selectedPath && selectCard(selectedPath, targetOverride)}
       />
     {:else if !selectedPlan && activeTab === 'shortcuts' && canUseBrowse}
       {#key selectedPath}
-        <Shortcuts {volumes} {report}/>
+        <Shortcuts onRefresh={()=>refreshVolumes(false)} {volumes} {report}/>
       {/key}
     {:else if !selectedPlan && activeTab === 'overview' && canUseBrowse}
       {#key selectedPath}
@@ -838,7 +908,7 @@
           } else if (action === 'open_push_3ds') {
             activeTab = 'push3ds';
             scrollMainToTop();
-          } else if (action === 'stage_aura_3ds' && selectedPath) {
+          } else if (action === 'stage_aura_3ds' && selectedPath && canUseBrowse) {
             confirmAura = true;
           }
         }}
@@ -892,10 +962,11 @@
         onBuildPlan={handleBuildPlan}
         onExecutePlan={handleExecutePlan}
         onEject={handleEject}
-        onRescan={() => selectedPath && selectCard(selectedPath, targetOverride)}
+        onRescan={rescanGuide}
       />
       </div>
     {/if}
+    </div>
   </main>
 </div>
 
@@ -967,7 +1038,7 @@
   .volume.active small {color:#b3f5c9}
   .spacer {flex:1;min-height:28px}
   main {overflow:auto;padding:28px clamp(24px,4vw,60px) 48px;min-width:0}
-  main > * {max-width:1120px;margin-inline:auto}
+  main > *, .workspace > * {max-width:1120px;margin-inline:auto}
   header {display:flex;justify-content:space-between;align-items:center;gap:14px}
   header {margin-bottom:24px}
   header > div {min-width:0}
@@ -1029,4 +1100,8 @@
     .storage {font-size:12px;margin:0}
     .black {padding-inline:13px}
   }
+  .workspace { display: contents }
+  main {container-type:inline-size}
+  nav.tabs {flex-wrap:nowrap;overflow-x:auto}
+  nav.tabs button {white-space:nowrap;flex-shrink:0}
 </style>

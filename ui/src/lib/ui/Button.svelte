@@ -8,6 +8,7 @@
     disabled?: boolean;
     loading?: boolean;
     type?: 'button' | 'submit';
+    ariaLabel?: string;
     onclick?: () => void;
     children: Snippet;
   }
@@ -18,6 +19,7 @@
     disabled = false,
     loading = false,
     type = 'button',
+    ariaLabel,
     onclick,
     children,
   }: Props = $props();
@@ -26,6 +28,7 @@
 <button
   {type}
   disabled={disabled || loading}
+  aria-label={ariaLabel}
   aria-busy={loading ? 'true' : undefined}
   class={`btn ${variant} ${size}`}
   {onclick}

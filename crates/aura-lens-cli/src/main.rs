@@ -34,22 +34,18 @@ USAGE:
   aura-lens compile-art <card_path> --code <GAMEID> --front <png_or_https_url> [--spine <path>] [--back <path>]
   aura-lens memories <card_path> [--pull <dest_dir>] [--json]
   aura-lens playcard <card_path> --out <card.png>
-  aura-lens profiles <card_path> [--create <name>] [--resolve-quarantine <dir_name> --uid <uid8>] [--json]
+  aura-lens profiles <card_path> [--create <name>] [--json]
   aura-lens --help
 "
     );
 }
 
 fn shared_app_dirs() -> Result<(PathBuf, PathBuf), String> {
-    let home = env::var_os("HOME").map(PathBuf::from);
-    let cache_dir = home
-        .as_ref()
-        .map(|h| h.join("Library/Caches/dev.tau.dsdoctor/downloads"))
-        .unwrap_or_else(|| PathBuf::from("/tmp/ds-doctor-cache"));
-    let journal_dir = home
-        .as_ref()
-        .map(|h| h.join("Library/Application Support/dev.tau.dsdoctor/journals"))
-        .unwrap_or_else(|| PathBuf::from("/tmp/ds-doctor-journals"));
+    let home = env::var_os("HOME").map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.parent().is_some())
+        .ok_or("Set HOME to use your private Aura Lens cache and journals.")?;
+    let cache_dir = home.join("Library/Caches/dev.tau.auralens/downloads");
+    let journal_dir = home.join("Library/Application Support/dev.tau.auralens/journals");
 
     fs::create_dir_all(&cache_dir)
         .map_err(|e| format!("Failed creating cache dir {}: {e}", cache_dir.display()))?;
@@ -89,6 +85,8 @@ async fn run_setup_switcher(
         }
     };
 
+    let executable = std::env::current_exe().map_err(|e| e.to_string())?;
+    let bundle = executable.parent().ok_or("Missing executable directory.")?.join("ds");
     switcher::install_switcher_bootloader(cache_dir, card_path, target, true).await?;
     let has_shell = |family: ShellFamily| -> bool {
         inspect_switcher(card_path, target)
@@ -97,6 +95,7 @@ async fn run_setup_switcher(
     };
     if !has_shell(ShellFamily::AuraLite) {
         switcher::add_community_shell(
+            &bundle,
             cache_dir,
             card_path,
             target,
@@ -109,6 +108,7 @@ async fn run_setup_switcher(
     }
     if !has_shell(ShellFamily::AkmenuNext) {
         switcher::add_community_shell(
+            &bundle,
             cache_dir,
             card_path,
             target,
@@ -121,6 +121,7 @@ async fn run_setup_switcher(
     }
     if !has_shell(ShellFamily::PicoLauncher) {
         switcher::add_community_shell(
+            &bundle,
             cache_dir,
             card_path,
             target,

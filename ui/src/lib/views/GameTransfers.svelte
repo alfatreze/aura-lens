@@ -21,6 +21,7 @@
   let active=$state<number|null>(null),bytes=$state(0),started=$state(false),pause=$state(false);
   let interrupted=$state(false),space=$state<HTMLElement>(),heading=$state<HTMLElement>();
   let changed=$state('');
+  let previousFocus:HTMLElement|null=null;
   const air=$derived(target==='air');
   const card=$derived(cards.find(v=>v.path===target));
   const destination=$derived(air?'Air Sync · '+(plan?.receiver||'3DS'):(card?.name??target));
@@ -61,7 +62,7 @@
     waiting=files.length;
     if(!isTauriRuntime())return;
     try{
-      if(files.length)localStorage.setItem(storage,JSON.stringify({paths:files,target,interrupted:inFlight||interrupted}));
+      if(files.length||interrupted)localStorage.setItem(storage,JSON.stringify({paths:files,target,interrupted:inFlight||interrupted}));
       else localStorage.removeItem(storage);
     }catch{message='The queue will only be available until you quit Lens.'}
   }
@@ -72,6 +73,7 @@
     if(busy)return;
     if(!visible&&!plan&&!paths.length)target=preferred&&(preferred==='air'||cards.some(v=>v.path===preferred))?preferred:cards[0]?.path??'air';
     else if(!visible&&preferred&&target!==preferred)message='Your saved queue is for '+destination+'. Change the destination before transferring if needed.';
+    if(!visible)previousFocus=document.activeElement instanceof HTMLElement?document.activeElement:null;
     visible=true;
     if(drop.length){
       if(plan)message='Finish this review or choose Edit before adding more files.';
@@ -96,14 +98,17 @@
   }
   function close(){
     if(busy)return;
-    if(finished||!waiting)clear();
+    if(!interrupted&&(finished||!waiting))clear();
     code='';visible=false;
+    const restore=previousFocus;
+    previousFocus=null;
+    void tick().then(()=>{if(!visible&&restore?.isConnected)restore.focus()});
     if(changed){onChanged(changed);changed=''}
   }
   async function search(){
     finding=true;receivers=[];message='';
     try{
-      receivers=await discover3dsReceivers();
+      receivers=(await discover3dsReceivers()).filter(r=>receiverAddress(r.ip+':'+r.tcp_port));
       if(!receivers.length)message='No consoles found. Open Receive in Aura or enter the address below.';
       if(receivers.length===1)setReceiver(receivers[0]);
     }catch(e){message=String(e)}finally{finding=false}
@@ -114,7 +119,7 @@
     checking=true;message='';checked='Reading game files…';
     try{
       plan=await reviewGames(paths,air?null:target,air?endpoint:null);
-      rows=makeQueue(plan);interrupted=false;remember();void top();
+      rows=makeQueue(plan);remember();void top();
     }catch(e){message=String(e)}finally{checking=false;checked=''}
   }
   function toggle(r:QueueItem){
@@ -149,7 +154,15 @@
     }
     if(finished){message='';code=''}
   }
+  function keydown(event:KeyboardEvent){
+    if(visible && !busy && !event.defaultPrevented && event.key==='Escape'){
+      event.preventDefault();
+      close();
+    }
+  }
 </script>
+
+<svelte:window onkeydown={keydown}/>
 
 {#if visible}
   <section class="batch" aria-label="Game transfers" bind:this={space}>
@@ -161,7 +174,10 @@
       </header>
       <h1 tabindex="-1" bind:this={heading}>{!plan?'Add games':finished?'Transfer complete':active!==null?'Transferring games':started?'Transfer paused':'Review games'}</h1>
       {#if interrupted}
-        <p class="warning">A previous transfer may have finished. Check the destination before retrying and remove anything already received.</p>
+        <div class="warning" role="alert">
+          <p>A previous transfer may have finished. Check the destination and remove anything already received before retrying.</p>
+          <button disabled={busy} onclick={()=>{interrupted=false;message='';remember()}}>I checked the destination</button>
+        </div>
       {/if}
       {#if !plan}
         <div class="columns">
@@ -236,7 +252,6 @@
           </div>
           {#if plan.ignored}<p>{plan.ignored} unrelated or hidden entries ignored.</p>{/if}
         {/if}
-        {#if interrupted&&started}<button onclick={()=>{interrupted=false;message=''}}>I checked the 3DS</button>{/if}
         {#if stats.packages}
           <p class="note">{#if air}Confirm each CIA installation separately in Aura on your 3DS.{:else}CIA files go to /cias. Insert the card in your 3DS and finish installation in Aura or FBI. Allow extra space for installation.{/if}</p>
         {/if}
@@ -253,7 +268,7 @@
         {/if}
         {#if air&&!finished}
           <div class="pair">
-            <label>Pairing code <input disabled={busy} type="password" inputmode="numeric" autocomplete="off" placeholder="6 digits" maxlength="6" bind:value={code}/></label>
+            <label>Pairing code <input disabled={busy} type="password" inputmode="numeric" autocomplete="off" placeholder="000 000" maxlength="7" bind:value={code}/></label>
             <p>Tap Accept for each file. Aura checks space and existing filenames on the console.</p>
           </div>
         {/if}

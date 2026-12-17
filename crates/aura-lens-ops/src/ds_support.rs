@@ -9,8 +9,8 @@ use std::{
 };
 
 const ROUTE: &str = "_aura/ds/route.txt";
-const P7: &str = "_aura/ds/picoLoader7.bin";
-const P9: &str = "_aura/ds/picoLoader9.bin";
+const P7: &str = "_aura/picoLoader7.bin";
+const P9: &str = "_aura/picoLoader9.bin";
 const DB: &str = "_aura/ds/ROMList.h";
 const DSX: &str = "3ds/Aura/Aura.3dsx";
 const CIA: &str = "cias/Aura.cia";
@@ -45,8 +45,51 @@ pub struct Status {
     runtime: bool,
     bridge: bool,
     aura: bool,
+    available: bool,
     cfw: bool,
     token: String,
+}
+
+// The app signs this inventory into its executable. Never trust a replacement
+// manifest placed alongside external resources at runtime.
+const PROVENANCE: &str = include_str!("../../../packs/PROVENANCE.json");
+
+pub fn bundled_file(bundle: &Path, name: &str) -> Result<Vec<u8>> {
+    let inventory: serde_json::Value =
+        serde_json::from_str(PROVENANCE).map_err(|e| e.to_string())?;
+    let key = format!("ds/{name}");
+    let row = inventory["embeddedBinaries"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| r["path"] == key))
+        .ok_or("Unknown Aura component.")?;
+    let len = row["sizeBytes"]
+        .as_u64()
+        .filter(|n| (512..=16 << 20).contains(n))
+        .ok_or("Invalid Aura component size.")?;
+    let err = || format!("Check {name} in the Lens app bundle. Reinstall Lens if it changed.");
+    let path = bundle.join(name);
+    if !fs::symlink_metadata(bundle).is_ok_and(|m| m.is_dir())
+        || !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() == len)
+    {
+        return Err(err());
+    }
+    let mut bytes = Vec::with_capacity(len as usize);
+    fs::File::open(path)
+        .map_err(|_| err())?
+        .take(len + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| err())?;
+    if bytes.len() as u64 != len || row["sha256"] != sha256_hex(&bytes) {
+        return Err(err());
+    }
+    Ok(bytes)
+}
+
+fn compatible_loader(p9: &[u8], p7: &[u8]) -> bool {
+    parse_pico_loader_images(p9, p7).is_ok()
+        && [b"/_pico/picoLoader7.bin\0", b"/_pico/picoLoader9.bin\0"]
+            .iter()
+            .all(|path| p7.windows(path.len()).any(|w| w == path.as_slice()))
 }
 
 fn console(root: &Path) -> Result<batch::Mount> {
@@ -111,23 +154,24 @@ pub fn inspect(root: &Path, bundle: &Path) -> Result<Status> {
     let db = get(DB, 1 << 20)?;
     let bridge = get(BRIDGE, 8 << 20)?;
     let dsx = get(DSX, 16 << 20)?;
-    get(CIA, 16 << 20)?;
-    let matching = |file: &str, data: &[u8]| {
-        !data.is_empty() && fs::read(bundle.join(file)).is_ok_and(|v| v == data)
-    };
+    let cia = get(CIA, 16 << 20)?;
+    let current_bridge = bundled_file(bundle, "AURA_TWL_BRIDGE.nds").ok();
+    let current_dsx = bundled_file(bundle, "Aura.3dsx").ok();
+    let current_cia = bundled_file(bundle, "Aura.cia").ok();
     Ok(Status {
         route,
         boot: nds(&boot),
-        runtime: parse_pico_loader_images(&p9, &p7).is_ok() && sha256_hex(&db) == DB_SHA,
-        bridge: is_bridge(&bridge) && matching("AURA_TWL_BRIDGE.nds", &bridge),
-        aura: matching("Aura.3dsx", &dsx),
+        runtime: compatible_loader(&p9, &p7) && sha256_hex(&db) == DB_SHA,
+        bridge: is_bridge(&bridge) && current_bridge.as_ref() == Some(&bridge),
+        aura: current_dsx.as_ref() == Some(&dsx) && current_cia.as_ref() == Some(&cia),
+        available: current_bridge.is_some() && current_dsx.is_some() && current_cia.is_some(),
         cfw: !get("boot.firm", 16 << 20)?.is_empty(),
         token: sha256_hex(stamp.as_bytes()),
     })
 }
 
 fn member(archive: &[u8], name: &str, limit: u64) -> Result<Vec<u8>> {
-    let mut zip = zip::ZipArchive::new(Cursor::new(archive)).map_err(|e| e.to_string())?;
+    let mut zip = crate::archive::open_zip(Cursor::new(archive))?;
     let mut found = None;
     for i in 0..zip.len() {
         let file = zip.by_index(i).map_err(|e| e.to_string())?;
@@ -159,12 +203,44 @@ async fn release(
     repo: &str,
     name: &str,
 ) -> Result<Vec<u8>> {
-    let release = github::fetch_latest_release(client, repo).await?;
+    // Fetch by tag so a new release cannot silently change the loader ABI.
+    let tag = match repo {
+        "LNH-team/pico-loader" => "v1.7.1",
+        "DS-Homebrew/nds-bootstrap" => "v2.17.0",
+        _ => return Err("Unknown runtime project.".into()),
+    };
+    let url = github::validate_github_url(&format!(
+        "https://api.github.com/repos/{repo}/releases/tags/{tag}"
+    ))?;
+    let mut response = client
+        .get(url)
+        .timeout(std::time::Duration::from_secs(30))
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| e.to_string())?;
+    let mut details = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+        if details.len() + chunk.len() > 2 << 20 {
+            return Err("Invalid release metadata.".into());
+        }
+        details.extend_from_slice(&chunk);
+    }
+    let release: github::GithubRelease =
+        serde_json::from_slice(&details).map_err(|e| e.to_string())?;
+    if release.tag_name != tag {
+        return Err("Unexpected runtime release.".into());
+    }
     let asset = release
         .assets
         .iter()
         .find(|a| a.name == name && a.size > 0 && a.size <= 32 << 20)
-        .ok_or_else(|| format!("No compatible {name} in the latest release."))?;
+        .ok_or_else(|| format!("No compatible {name} in {tag}."))?;
+    if asset.browser_download_url
+        != format!("https://github.com/{repo}/releases/download/{tag}/{name}")
+    {
+        return Err(format!("Unexpected source for {name}."));
+    }
     let hash = github::asset_sha256_hex(asset)
         .ok_or_else(|| format!("No published checksum for {name}."))?;
     let info = github::download_and_cache_verified(
@@ -187,13 +263,9 @@ async fn release(
 }
 
 fn aura_files(bundle: &Path) -> Result<Files> {
-    let bundled = |name: &str| {
-        fs::read(bundle.join(name))
-            .map_err(|_| format!("Missing {name}. Use a Lens DEV build with Aura DS support."))
-    };
-    let bridge = bundled("AURA_TWL_BRIDGE.nds")?;
-    let dsx = bundled("Aura.3dsx")?;
-    let cia = bundled("Aura.cia")?;
+    let bridge = bundled_file(bundle, "AURA_TWL_BRIDGE.nds")?;
+    let dsx = bundled_file(bundle, "Aura.3dsx")?;
+    let cia = bundled_file(bundle, "Aura.cia")?;
     if !is_bridge(&bridge) || !dsx.starts_with(b"3DSX") || cia.len() < 0x2020 {
         return Err("Check the bundled Aura build.".into());
     }
@@ -227,7 +299,11 @@ async fn runtime(status: &Status, cache: &Path, bundle: &Path) -> Result<Files> 
         .await?;
         let p7 = member(&zip, "picoLoader7.bin", 256 << 10)?;
         let p9 = member(&zip, "picoLoader9.bin", 256 << 10)?;
-        parse_pico_loader_images(&p9, &p7).map_err(|e| e.message)?;
+        if !compatible_loader(&p9, &p7) {
+            return Err(
+                "The Pico Loader files don’t match Aura’s DS bridge. No files changed.".into(),
+            );
+        }
         // Read only the size data. No menu executable, UI or configuration is installed.
         let url = format!(
             "https://raw.githubusercontent.com/DS-Homebrew/TWiLightMenu/{DB_REV}/universal/include/ROMList.h"
@@ -284,10 +360,6 @@ pub async fn apply(
     }
     let files = if install {
         runtime(&status, cache, bundle).await?
-    } else if !status.aura {
-        let mut files = aura_files(bundle)?;
-        files.retain(|(rel, _)| *rel != BRIDGE);
-        files
     } else {
         vec![]
     };
@@ -344,6 +416,10 @@ mod tests {
         }
         bridge[0x230..0x238].copy_from_slice(&0x000300044841554cu64.to_le_bytes());
         assert!(is_bridge(&bridge));
+        let bridge = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs/ds/AURA_TWL_BRIDGE.nds"),
+        )
+        .unwrap();
         fs::write(d.join("AURA_TWL_BRIDGE.nds"), &bridge).unwrap();
         let token = inspect(d, d).unwrap().token;
         let s = commit(
@@ -361,6 +437,75 @@ mod tests {
         fs::write(d.join(BOOT), b"bad").unwrap();
         assert!(inspect(d, d).is_err());
     }
+    #[test]
+    fn resources_are_verified_and_cia_is_required() {
+        let tmp = fixture();
+        let d = tmp.path();
+        let bundle = tempfile::tempdir().unwrap();
+        let b = bundle.path();
+        for name in [
+            "Aura.3dsx",
+            "Aura.cia",
+            "AURA_TWL_BRIDGE.nds",
+            "AuraProbe.nds",
+            "LAUNCHER.nds",
+        ] {
+            fs::copy(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../packs/ds")
+                    .join(name),
+                b.join(name),
+            )
+            .unwrap();
+            assert!(bundled_file(b, name).is_ok());
+        }
+        assert!(bundled_file(b, "../Aura.cia").is_err());
+        let files = aura_files(b).unwrap();
+        let before = inspect(d, b).unwrap();
+        let after = commit(d, b, &before.token, Route::Ask, files).unwrap();
+        assert!(after.available && after.aura && after.bridge);
+        fs::remove_file(d.join(CIA)).unwrap();
+        assert!(!inspect(d, b).unwrap().aura);
+        let mut stale = fs::read(b.join("Aura.cia")).unwrap();
+        stale[100] ^= 1;
+        fs::write(d.join(CIA), &stale).unwrap();
+        assert!(!inspect(d, b).unwrap().aura);
+        fs::write(b.join("Aura.cia"), stale).unwrap();
+        assert!(aura_files(b).is_err());
+        assert!(!inspect(d, b).unwrap().available);
+    }
+
+    #[test]
+    fn preference_without_install_never_requires_or_stages_executables() {
+        let tmp = fixture();
+        let d = tmp.path();
+        let before = inspect(d, d).unwrap();
+        let after = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(apply(d, d, d, &before.token, Route::Card, false))
+            .unwrap();
+        assert_eq!(after.route, Route::Card);
+        assert!(!d.join(DSX).exists() && !d.join(CIA).exists() && !d.join(BRIDGE).exists());
+    }
+    #[test]
+    fn loader_contract_matches_the_bridge_without_using_the_flashcart_namespace() {
+        let arm9 = vec![0xA5; 1024];
+        let mut arm7 = vec![0; 0x800];
+        arm7[..4].copy_from_slice(&0x0600_048Cu32.to_le_bytes());
+        arm7[10..12].copy_from_slice(&3u16.to_le_bytes());
+        assert!(parse_pico_loader_images(&arm9, &arm7).is_ok());
+        assert!(!compatible_loader(&arm9, &arm7));
+        arm7.extend_from_slice(b"/_pico/picoLoader7.bin\0");
+        assert!(!compatible_loader(&arm9, &arm7));
+        arm7.extend_from_slice(b"/_pico/picoLoader9.bin");
+        assert!(!compatible_loader(&arm9, &arm7));
+        arm7.push(0);
+        assert!(compatible_loader(&arm9, &arm7));
+        assert_eq!(P7, "_aura/picoLoader7.bin");
+        assert_eq!(P9, "_aura/picoLoader9.bin");
+    }
+
     #[test]
     fn archive_selection_requires_one_bounded_exact_match() {
         let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));

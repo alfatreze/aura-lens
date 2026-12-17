@@ -1,6 +1,6 @@
 <script lang="ts">
-  import {invoke} from '@tauri-apps/api/core';
-  import {decodeProbe,probeAdvice,type Snapshot} from '../support';
+  import {supportSnapshot,saveSupportFile} from '../api';
+  import {decodeProbe,probeAdvice,mayContainPrivateDetails} from '../support';
   import Button from '../ui/Button.svelte';
   import Modal from '../ui/Modal.svelte';
   import Icon from '../ui/Icon.svelte';
@@ -13,6 +13,7 @@
   let history=$state(true),card=$state(false),loading=$state(false);
   let codes=$state(['','']),message=$state(''),error=$state(''),json=$state('');
   const tests=$derived(codes.map(decodeProbe));
+  const privacyHint=$derived(mayContainPrivateDetails(notes));
   const invalid=$derived(codes.some((c,i)=>c.trim()&&!tests[i]));
   function go(to:typeof step){
     step=to;message='';error='';
@@ -21,7 +22,7 @@
     if(loading||invalid)return;
     loading=true;error='';
     try{
-      const data=await invoke<Snapshot>('support_snapshot',{path:card?path:null,history});
+      const data=await supportSnapshot(card?path:null,history);
       json=JSON.stringify({schema:'aura.support.v1',screen,category,frequency,
         ...(notes.trim()?{user_description:notes.trim()}:{}),
         ...data,storage_tests:tests.filter(Boolean)},null,2);
@@ -31,7 +32,7 @@
   async function save(probe:boolean){
     loading=true;error='';message='';
     try{
-      if(await invoke<boolean>('save_support_file',{report:probe?null:json}))
+      if(await saveSupportFile(probe?null:json))
         message=probe?'Test app saved. Eject the card before using it.':'Report saved locally. Attach it to your support request when ready.';
     }catch(e){error=String(e)}finally{loading=false}
   }
@@ -57,7 +58,11 @@
       <label>What happened? <span>Optional</span>
         <textarea rows="4" maxlength="1600" bind:value={notes} placeholder="What did you do? What did you expect? What happened instead?"></textarea>
       </label>
-      <small>Your description is included as written. Leave out names, PINs, network addresses and file paths.</small>
+      {#if privacyHint}
+        <p role="alert">Your description may include a code, an address or a file path. Remove any private details before sharing.</p>
+      {:else}
+        <small>Your description is included as written. Leave out names, PINs, network addresses and file paths.</small>
+      {/if}
       <section>
         <strong>Include in the report</strong>
         <p>Lens version, platform, screen and your answers</p>
@@ -106,6 +111,7 @@
       <footer><Button disabled={invalid||loading} onclick={()=>go('details')}>Back to report</Button></footer>
     {:else}
       <p>This is the entire file. Check your description before sharing it with support.</p>
+      {#if privacyHint}<p role="alert">Choose Edit report to remove any private details before sharing.</p>{/if}
       <textarea class="preview" aria-label="Full report" readonly value={json}></textarea>
       {#if message}<p role="status">{message}</p>{/if}
       <footer>
@@ -135,4 +141,5 @@
   .preview{background:var(--rail);height:44vh;max-height:48vh;min-width:0;white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto;border-radius:12px;padding:12px;margin:0;font:12px/1.5 monospace}
   [role=status]{color:var(--accent)}
   [role=alert]{color:var(--danger, #ba582d)}
+  @media(max-width:480px){.pair{grid-template-columns:1fr}footer{flex-wrap:wrap}}
 </style>

@@ -31,7 +31,7 @@
     {:else}
       <p>There’s no guided install for this model. Check the hardware notes before continuing.</p>
     {/each}
-    <button class="more" onclick={onMore}>View software details <Icon name="arrow-right" /></button>
+    {#if report.detected_target!=='unknown'}<button class="more" onclick={onMore}>View software details <Icon name="arrow-right" /></button>{/if}
   </div>
 </section>
 <style>

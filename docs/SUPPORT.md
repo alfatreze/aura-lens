@@ -4,15 +4,15 @@
 
 Reproduce the problem once if it is safe. For unexpected save changes, stop using that save and keep both copies. Do not retry a write to get a better report.
 
-Open Help & diagnostics in Lens. Select the affected screen and how often the issue happens. Explain the steps, what you expected and the result. Optionally connect the relevant card and enable the card check. The form works even with no card connected. Test dual-card access in DEV if relevant. Preview the entire JSON, remove private details from your description and save the report. Send it through the project's private support channel. Lens never uploads it for you.
+Open Help & diagnostics in Lens. Select the affected screen and how often the issue happens. Explain the steps, what you expected and the result. Lens warns about likely private information but includes your description as written. Optionally connect the relevant card and enable the card check. The form works even with no card connected. Test dual-card access in DEV if relevant. Preview the entire JSON, remove private details from your description and save the report. Send it through the project's private support channel. Lens never uploads it for you.
 
 Do not send full raw logs, SD images, ROMs, saves, PINs, keys or system backups. A screenshot is optional. Crop private details first.
 
 ## For the maintainer
 
-The report identifies the Lens build and host platform. DEV also lists the companion Aura source revision at packaging time. This does not identify which version the user installed on the console. Recent Lens operations are the last 24 completed tracked jobs and connection attempts in this process. They can span several cards. Restarting Lens clears the history. Timings are elapsed milliseconds. Error types are coarse classifications, not original messages. The file flags describe what Lens found on the SD. A staged installer does not prove the console installed it.
+The report identifies the Lens build and host platform. Both DEV and release builds include the companion Aura source revision and a short hash of the bundled 3DSX. A dirty suffix means uncommitted changes were present at packaging time. This does not identify which version the user installed on the console. Recent Lens operations are the last 24 completed tracked jobs and connection attempts in this process. They can span several cards. Restarting Lens clears the history. Timings are elapsed milliseconds. Target kinds identify the general device or transport when known. Error types are coarse classifications, not original messages. The file flags describe what Lens found on the SD. A staged installer does not prove the console installed it.
 
-Card log events are collected only on request. Only known DS1 events survive from the last 16 matching lines per component in current logs. Raw warning and error messages are counted, never copied. Session, Aura and bridge events are separate ordered sequences. They may describe unrelated runs. A handoff start does not prove that the game ran. The probe code reports observations from one launch path only.
+Card log events are collected only on request. Lens keeps up to 16 recognized launch events per component from the most recent boot marker. Older logs without markers can contain several runs. Boot markers distinguish Old and New 3DS when available. Raw warning and error messages are counted, never copied. Session, Aura and bridge events are separate ordered sequences. They may describe unrelated runs. A handoff start does not prove that the game ran. The probe code reports observations from one launch path only.
 
 | Symptom or event | First check |
 | --- | --- |

@@ -1,9 +1,9 @@
 export type Snapshot={
   version:string; channel:string; revision:string; aura_source_revision:string|null; os:string; arch:string;
-  session: {operation:string;result:string;elapsed_ms:number}[]|null;
+  session: {operation:string;target_kind:string;result:string;elapsed_ms:number}[]|null;
   card: {target:string;files:string[];aura:Events;bridge:Events}|null;
 };
-type Events={status:string;warnings:number;errors:number;recent:string[]};
+type Events={status:string;boot:string|null;warnings:number;errors:number;recent:string[]};
 
 // Keep the short transcription code compatible with ds-probe/source/probe.hpp.
 export function decodeProbe(input:string) {
@@ -22,7 +22,7 @@ export function decodeProbe(input:string) {
   return {code:'D1-'+match[1]+'-'+match[2],source:flag(1)?'bridge':'standalone',
     mode:flag(2)?'TWL':'NTR',driver:flag(8)?'DSpico':flag(4)?'Other':'Unknown',
     console:flag(64)?'firmware':flag(16)?'root':'unavailable',
-    cart:flag(128)?'loader':flag(32)?'root':'unavailable',
+    cart:flag(256)?'loader':flag(128)?'boot':flag(32)?'root':'unavailable',
     distinct:flag(256),stable:flag(512)};
 }
 
@@ -31,6 +31,12 @@ export function probeAdvice(p:NonNullable<ReturnType<typeof decodeProbe>>){
   if(p.mode==='NTR')return 'Running in DS mode. Console SD access needs DSi mode. Try the bridge on your 3DS.';
   if(p.driver==='Unknown')return 'No Slot-1 driver detected. Try opening AuraProbe.nds from the flashcart.';
   if(p.console!=='firmware')return 'Couldn’t verify boot.firm on the console SD. Check which card was inserted.';
+  if(p.cart==='boot')return 'A boot file was found. The probe could not confirm a separate Pico loader. Keep saves separate.';
   if(p.cart!=='loader')return 'Couldn’t read a Pico loader. Check the flashcart setup in Lens.';
   return 'The two sources could not be distinguished reliably. Keep saves separate.';
+}
+
+// A hint only. People can edit the exact text that goes into their local preview.
+export function mayContainPrivateDetails(text:string):boolean {
+  return /(?:\/(?:Users|home|Volumes|private|var)\/|\b[a-z]:[\\/]|\b(?:\d{1,3}\.){3}\d{1,3}\b|\b\d{3}[ -]?\d{3}\b|\b(?:pin|password|pairing code|passcode|token)\s*[:=]?\s*\S{3,}|\b[^\s@]+@[^\s@]+\.[^\s@]+\b)/i.test(text);
 }

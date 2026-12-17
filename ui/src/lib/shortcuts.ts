@@ -12,7 +12,7 @@ export const stages = ['At power-on', 'After startup', 'Launching DS software', 
 export type Stage = typeof stages[number];
 export type Shortcut = {
   stage:Stage; keys:string; action:string; instruction:string;
-  origin:string; alternative?:string;
+  origin:string; alternative?:string; hold?:boolean;
 };
 export type Guide={rows:Shortcut[];warnings:string[]};
 export function sources(volumes:VolumeInfo[],report?:CardReport){
@@ -48,7 +48,7 @@ export function guide(scan:Scan,sw?:SwitcherStatus):Guide{
   const rows:Shortcut[]=[],warnings=[...scan.warnings];
   const [boot,home,dsLaunch,cart,game]=stages;
   function add(stage:Stage,keys:string,action:string,instruction:string,origin:string,alternative?:string){
-    rows.push({stage,keys,action,instruction,origin,alternative});
+    rows.push({stage,keys,action,instruction,origin,alternative,hold:stage===boot||stage===dsLaunch||stage===cart||/for (two|three) seconds/i.test(instruction)});
   }
   function power(keys:string,action:string,until:string,origin='Nintendo 3DS'){
     add(boot,keys,action,`With the console off, hold ${describe(keys)} and tap Power. ${until}`,origin);

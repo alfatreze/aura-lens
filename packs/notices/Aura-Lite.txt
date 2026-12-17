@@ -1,0 +1,29 @@
+Aura Lite
+Copyright 2026 Abel Santos <alfatreze@gmail.com>
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Derivative Work & Upstream Attribution:
+Aura Lite is a modified derivative fork of LNH-team/pico-launcher
+(Copyright (c) 2025 LNH team, licensed under the zlib License; see
+licenses/pico-launcher.txt). Altered source files are marked and documented
+in git history and CHANGELOG.md.
+
+First-Party & Ecosystem Components:
+- aura-core — Apache License, Version 2.0 (../aura-core/LICENSE)
+- Ecosystem Licensing & Clean-Room Matrix: ../aura/docs/LICENSING_MATRIX.md
+
+Third-Party Components & Licenses (see licenses/ and libs/):
+- LNH-team/pico-launcher — zlib License (licenses/pico-launcher.txt)
+- libtwl (Gericom) — zlib License (libs/libtwl/LICENSE.txt)
+- ArduinoJson (Benoit Blanchon) — MIT License (licenses/ArduinoJson.txt)
+- dsi_sdmmc (profi200) — MIT License (licenses/dsi_sdmmc.txt)
+- Material Icons / Assets — Apache License 2.0 (licenses/Material.txt)
+- mini-printf (Michal Ludvig) — BSD License (licenses/mini-printf.txt)
+- newlib — BSD-style Licenses (licenses/newlib.txt)
+- tlsf (Matthew Conte) — 3-Clause BSD License (licenses/tlsf.txt)
+- FatFs R0.13c (ChaN) — Permissive FatFs License (arm9/source/fat/ff.h)

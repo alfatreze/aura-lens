@@ -64,7 +64,10 @@ fn query_diskutil_info(card_path: &Path) -> (String, Option<u64>, Option<u64>) {
     if !card_path.starts_with("/Volumes/") {
         return ("directory".into(), None, None);
     }
-    let Ok(out) = Command::new("diskutil").args(["info", &card_path.display().to_string()]).output() else {
+    let Ok(out) = Command::new("diskutil")
+        .args(["info", &card_path.display().to_string()])
+        .output()
+    else {
         return ("unknown".into(), None, None);
     };
     if !out.status.success() {
@@ -120,12 +123,22 @@ fn collect_apple_double(
     root: &Path,
     dir: &Path,
     out: &mut Vec<(PathBuf, String, u64)>,
+    budget: &mut usize,
 ) -> Result<(), String> {
+    if dir
+        .strip_prefix(root)
+        .map_or(usize::MAX, |p| p.components().count())
+        > 48
+    {
+        return Err("Folder nesting exceeds the safe scan limit.".into());
+    }
     let entries =
         fs::read_dir(dir).map_err(|e| format!("Failed reading {}: {e}", dir.display()))?;
     for ent_res in entries {
-        let ent =
-            ent_res.map_err(|e| format!("Failed iterating {}: {e}", dir.display()))?;
+        *budget = budget
+            .checked_sub(1)
+            .ok_or("Too many files for a safe scan.")?;
+        let ent = ent_res.map_err(|e| format!("Failed iterating {}: {e}", dir.display()))?;
         let name = ent.file_name().to_string_lossy().into_owned();
         let path = ent.path();
         let meta = fs::symlink_metadata(&path)
@@ -141,7 +154,7 @@ fn collect_apple_double(
                 .replace('\\', "/");
             out.push((path, rel, meta.len()));
         } else if meta.is_dir() && name != ".Spotlight-V100" && name != ".Trashes" {
-            collect_apple_double(root, &path, out)?;
+            collect_apple_double(root, &path, out, budget)?;
         }
     }
     Ok(())
@@ -171,10 +184,11 @@ pub fn inspect_card_health(card_path: &Path) -> Result<CardHealthReport, String>
     }
 
     let mut junk = Vec::new();
-    collect_apple_double(card_path, card_path, &mut junk)?;
+    collect_apple_double(card_path, card_path, &mut junk, &mut 250_000)?;
     let apple_double_count = junk.len();
     let apple_double_bytes: u64 = junk.iter().map(|(_, _, sz)| *sz).sum();
-    let apple_double_samples: Vec<String> = junk.iter().take(12).map(|(_, r, _)| r.clone()).collect();
+    let apple_double_samples: Vec<String> =
+        junk.iter().take(12).map(|(_, r, _)| r.clone()).collect();
 
     let mut warnings = Vec::new();
     if !fat32_ok {
@@ -214,12 +228,22 @@ pub fn inspect_card_health(card_path: &Path) -> Result<CardHealthReport, String>
     })
 }
 
-pub fn sweep_apple_double(card_path: &Path, dry_run: bool) -> Result<AppleDoubleSweepReport, String> {
+pub fn sweep_apple_double(
+    card_path: &Path,
+    dry_run: bool,
+) -> Result<AppleDoubleSweepReport, String> {
+    let _guard = if dry_run {
+        None
+    } else {
+        Some(crate::executor::VolumeWriteGuard::acquire(card_path)?)
+    };
     if !card_path.is_dir() {
         return Err(format!("Card path does not exist: {}", card_path.display()));
     }
+    let canonical_root = fs::canonicalize(card_path).map_err(|e| e.to_string())?;
+    let card_path = canonical_root.as_path();
     let mut junk = Vec::new();
-    collect_apple_double(card_path, card_path, &mut junk)?;
+    collect_apple_double(card_path, card_path, &mut junk, &mut 250_000)?;
 
     let matched_count = junk.len();
     let mut deleted_count = 0usize;
@@ -228,11 +252,15 @@ pub fn sweep_apple_double(card_path: &Path, dry_run: bool) -> Result<AppleDouble
 
     for (abs, rel, sz) in junk {
         if sample_paths.len() < 16 {
-            sample_paths.push(rel);
+            sample_paths.push(rel.clone());
         }
         if dry_run {
             reclaimed_bytes = reclaimed_bytes.saturating_add(sz);
-        } else if fs::remove_file(&abs).is_ok() {
+        } else {
+            if resolve_confined_card_path(card_path, &rel)? != abs {
+                return Err("File location changed. Scan the card again.".into());
+            }
+            fs::remove_file(&abs).map_err(|e| format!("Could not remove metadata: {e}"))?;
             deleted_count += 1;
             reclaimed_bytes = reclaimed_bytes.saturating_add(sz);
         }
@@ -284,8 +312,7 @@ fn collect_expected_export_tree(
             }
             collect_expected_export_tree(&sp, &rel, out)?;
         } else if meta.is_file() {
-            let bytes =
-                fs::read(&sp).map_err(|e| format!("Read error {}: {e}", sp.display()))?;
+            let bytes = fs::read(&sp).map_err(|e| format!("Read error {}: {e}", sp.display()))?;
             out.insert(rel, (bytes.len() as u64, sha256_hex(&bytes)));
         }
     }
@@ -316,8 +343,7 @@ fn collect_actual_export_tree(
         if meta.is_dir() {
             collect_actual_export_tree(&dp, &rel, out)?;
         } else if meta.is_file() {
-            let bytes =
-                fs::read(&dp).map_err(|e| format!("Read error {}: {e}", dp.display()))?;
+            let bytes = fs::read(&dp).map_err(|e| format!("Read error {}: {e}", dp.display()))?;
             out.insert(rel, (bytes.len() as u64, sha256_hex(&bytes)));
         } else {
             return Err(format!("Unsupported entry in export tree: {rel}"));
@@ -400,8 +426,8 @@ fn copy_dir_verified(
             let data = fs::read(&sp).map_err(|e| format!("Read error {}: {e}", sp.display()))?;
             let expect = sha256_hex(&data);
             {
-                let mut f = File::create(&dp)
-                    .map_err(|e| format!("Write error {}: {e}", dp.display()))?;
+                let mut f =
+                    File::create(&dp).map_err(|e| format!("Write error {}: {e}", dp.display()))?;
                 f.write_all(&data)
                     .map_err(|e| format!("Write error {}: {e}", dp.display()))?;
                 f.sync_all()
@@ -438,8 +464,12 @@ pub fn export_save_snapshot(
         ));
     }
     let canon_card = fs::canonicalize(card_path).unwrap_or_else(|_| card_path.to_path_buf());
-    fs::create_dir_all(dest_dir)
-        .map_err(|e| format!("Failed creating export destination {}: {e}", dest_dir.display()))?;
+    fs::create_dir_all(dest_dir).map_err(|e| {
+        format!(
+            "Failed creating export destination {}: {e}",
+            dest_dir.display()
+        )
+    })?;
     let canon_dest = fs::canonicalize(dest_dir).unwrap_or_else(|_| dest_dir.to_path_buf());
     if canon_dest.starts_with(&canon_card) {
         return Err("Refusing to export save backups inside the source SD card".into());
@@ -454,8 +484,12 @@ pub fn export_save_snapshot(
     let target_parent = target
         .parent()
         .ok_or_else(|| "Invalid export destination path".to_string())?;
-    fs::create_dir_all(target_parent)
-        .map_err(|e| format!("Failed creating export parent {}: {e}", target_parent.display()))?;
+    fs::create_dir_all(target_parent).map_err(|e| {
+        format!(
+            "Failed creating export parent {}: {e}",
+            target_parent.display()
+        )
+    })?;
 
     // Always place provenance metadata OUTSIDE the exported payload folder (`P2-12`).
     let provenance_path = PathBuf::from(format!("{}.provenance.json", target.display()));
@@ -475,7 +509,10 @@ pub fn export_save_snapshot(
                 ));
             }
             let existing_raw = fs::read_to_string(&provenance_path).map_err(|e| {
-                format!("Failed reading provenance {}: {e}", provenance_path.display())
+                format!(
+                    "Failed reading provenance {}: {e}",
+                    provenance_path.display()
+                )
             })?;
             let existing_val: serde_json::Value = serde_json::from_str(&existing_raw)
                 .map_err(|e| format!("Corrupt provenance {}: {e}", provenance_path.display()))?;
@@ -540,7 +577,11 @@ pub fn export_save_snapshot(
 
     let stage_res = (|| -> Result<(), String> {
         copy_dir_verified(&src, &stage_dir, "", &mut inv)?;
-        verify_exact_tree_parity(&expected_tree, &stage_dir, "Staged export verification failed")?;
+        verify_exact_tree_parity(
+            &expected_tree,
+            &stage_dir,
+            "Staged export verification failed",
+        )?;
 
         if !target_exists {
             fs::rename(&stage_dir, &target).map_err(|e| {
@@ -550,7 +591,11 @@ pub fn export_save_snapshot(
                     target.display()
                 )
             })?;
-            verify_exact_tree_parity(&expected_tree, &target, "Promoted export verification failed")?;
+            verify_exact_tree_parity(
+                &expected_tree,
+                &target,
+                "Promoted export verification failed",
+            )?;
         } else {
             // Identical target already verified with exact parity; discard redundant stage dir.
             let _ = fs::remove_dir_all(&stage_dir);
@@ -618,20 +663,35 @@ mod tests {
         assert!(!card.path().join("roms/nds/._Chrono.nds").exists());
 
         // Verified save export refuses writing inside SD card
-        let snap = card.path().join("3ds/Checkpoint/saves/0x000EC300 Zelda/20261215");
+        let snap = card
+            .path()
+            .join("3ds/Checkpoint/saves/0x000EC300 Zelda/20261215");
         fs::create_dir_all(&snap).unwrap();
         fs::write(snap.join("save.dat"), b"SAVEBYTES").unwrap();
-        assert!(export_save_snapshot(card.path(), "3ds/Checkpoint/saves/0x000EC300 Zelda/20261215", &card.path().join("out")).is_err());
+        assert!(
+            export_save_snapshot(
+                card.path(),
+                "3ds/Checkpoint/saves/0x000EC300 Zelda/20261215",
+                &card.path().join("out")
+            )
+            .is_err()
+        );
 
         let mac_dest = TempDir::new().unwrap();
-        let rep = export_save_snapshot(card.path(), "3ds/Checkpoint/saves/0x000EC300 Zelda/20261215", mac_dest.path()).unwrap();
+        let rep = export_save_snapshot(
+            card.path(),
+            "3ds/Checkpoint/saves/0x000EC300 Zelda/20261215",
+            mac_dest.path(),
+        )
+        .unwrap();
         assert_eq!(rep.file_count, 1);
         assert_eq!(rep.total_bytes, 9);
         assert!(Path::new(&rep.provenance_path).is_file());
     }
 
     #[test]
-    fn save_export_preserves_rel_paths_keeps_hidden_save_state_inventories_junk_and_refuses_conflicts() {
+    fn save_export_preserves_rel_paths_keeps_hidden_save_state_inventories_junk_and_refuses_conflicts()
+     {
         let card = TempDir::new().unwrap();
         let dest = TempDir::new().unwrap();
 

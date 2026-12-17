@@ -6,6 +6,64 @@ use reqwest::Client;
 use serde_json::{Value, json};
 use std::{fs, path::Path, time::Duration};
 
+fn wiki_article(url: &reqwest::Url) -> bool {
+    url.scheme() == "https"
+        && url.host_str() == Some("en.wikipedia.org")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && url.path().starts_with("/wiki/")
+        && url.query().is_none()
+}
+
+fn allow_attribution(url: &reqwest::Url) -> bool {
+    if url.scheme() != "https"
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.as_str().len() > 1024
+    {
+        return false;
+    }
+    wiki_article(url)
+        || match url.host_str() {
+            Some("creativecommons.org") => url.path() == "/licenses/by-sa/4.0/",
+            Some("www.nintendolife.com") => {
+                url.path().starts_with("/games/3ds/") && url.path().ends_with("/screenshots")
+            }
+            Some("github.com") => url.path() == "/libretro-thumbnails/Nintendo_-_Nintendo_DS",
+            _ => false,
+        }
+}
+
+pub fn open_attribution(url: String) -> Result<(), String> {
+    let url = reqwest::Url::parse(&url).map_err(|_| "Invalid reference link.")?;
+    if !allow_attribution(&url) {
+        return Err("Unsupported reference link.".into());
+    }
+    let status = std::process::Command::new("/usr/bin/open")
+        .arg(url.as_str())
+        .status()
+        .map_err(|_| "Could not open this link in your browser.")?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("Could not open this link in your browser.".into())
+    }
+}
+
+fn recent_miss(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| {
+        m.is_file()
+            && m.modified()
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age.as_secs() < 86400)
+    })
+}
+
 async fn fetch(client: &Client, dir: &Path, url: &str, limit: usize) -> Option<Vec<u8>> {
     let path = dir.join(sha256_hex(url.as_bytes()));
     if let Ok(m) = fs::metadata(&path)
@@ -14,7 +72,15 @@ async fn fetch(client: &Client, dir: &Path, url: &str, limit: usize) -> Option<V
     {
         return fs::read(&path).ok();
     }
+    let miss = path.with_extension("miss");
+    if recent_miss(&miss) {
+        return None;
+    }
     let mut res = client.get(url).send().await.ok()?;
+    if matches!(res.status().as_u16(), 404 | 410) {
+        let _ = write_validated_atomic(&miss, b"missing", |bytes| bytes == b"missing");
+        return None;
+    }
     if !res.status().is_success() || res.content_length().unwrap_or_default() > limit as u64 {
         return None;
     }
@@ -36,7 +102,16 @@ fn client() -> Result<Client, String> {
         .user_agent("AuraLens/0.1 (Nintendo DS desktop library; game details)")
         .https_only(true)
         .timeout(Duration::from_secs(8))
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() <= 3
+                && attempt.previous().iter().all(wiki_article)
+                && wiki_article(attempt.url())
+            {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
         .build()
         .map_err(|e| e.to_string())
 }
@@ -79,7 +154,7 @@ fn original(src: &str) -> Option<String> {
     Some(format!("https://upload.wikimedia.org/wikipedia/en/{path}"))
 }
 pub async fn eshop_cover(cache: &Path, code: &str) -> Result<String, String> {
-    if !code.starts_with("CTR-N-") {
+    if !code.starts_with("CTR-N-") && !code.starts_with("KTR-N-") {
         return Err("Use the retail cover.".into());
     }
     let db: Value = serde_json::from_str(include_str!("../../../ui/src/lib/catalog/3ds.json"))
@@ -269,7 +344,7 @@ pub async fn details(cache: &Path, sys: &str, code: &str, tid: &str) -> Result<V
     let wiki_data = page_task(&http, &dir, &article, 4000000);
     let slug = life_slug(&name);
     let link = format!("https://www.nintendolife.com/games/{sys}/{slug}/screenshots");
-    let gallery = page_task(&http, &dir, &link, 1200000);
+    let gallery = (sys == "3ds").then(|| page_task(&http, &dir, &link, 1200000));
     let eshop = async {
         if sys != "3ds" {
             return None;
@@ -293,7 +368,10 @@ pub async fn details(cache: &Path, sys: &str, code: &str, tid: &str) -> Result<V
     };
     let store = eshop.await;
     let page = wiki_data.await.ok().flatten();
-    let shots = gallery.await.ok().flatten();
+    let shots = match gallery {
+        Some(handle) => handle.await.ok().flatten(),
+        None => None,
+    };
     let images = shots
         .map(|b| screens(&String::from_utf8_lossy(&b)))
         .unwrap_or_default();
@@ -374,6 +452,27 @@ pub async fn picture(cache: &Path, url: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn caches_missing_titles_and_limits_external_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let miss = tmp.path().join("page.miss");
+        assert!(!recent_miss(&miss));
+        fs::write(&miss, b"missing").unwrap();
+        assert!(recent_miss(&miss));
+        let url = reqwest::Url::parse(&wiki_url("A Game")).unwrap();
+        assert!(wiki_article(&url) && allow_attribution(&url));
+        for unsafe_url in [
+            "https://en.wikipedia.org.evil.test/wiki/Test",
+            "http://en.wikipedia.org/wiki/Test",
+            "https://foo@en.wikipedia.org/wiki/Test",
+            "https://en.wikipedia.org:8443/wiki/Test",
+            "https://www.nintendolife.com/login",
+        ] {
+            let url = reqwest::Url::parse(unsafe_url).unwrap();
+            assert!(!wiki_article(&url) && !allow_attribution(&url));
+        }
+    }
+
     #[test]
     fn restrict_game_figures_to_gameplay() {
         let page = r#"<figure><img src="//thumb.wikimedia.org/wikipedia/en/thumb/a/a0/Shot.png/250px-Shot.png"><figcaption>A player exploring</figcaption></figure><figure><img src="//upload.wikimedia.org/wikipedia/en/thumb/a/a0/E3.jpg/250px-E3.jpg"><figcaption>A promotional photograph</figcaption></figure>"#;

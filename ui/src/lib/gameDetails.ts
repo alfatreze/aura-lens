@@ -38,3 +38,8 @@ export function gameInfo(data:Details|null,item:LibraryItem){
   const about=base?.about||plain(shop?.description||'')||summary;
   return {facts,about,article:match?data?.article:undefined};
 }
+
+// Same punctuation substitutions as the desktop artwork pipeline.
+export function libretroName(title:string) {
+  return title.trim().replace(/[&*\/:<>?\\|"]/g,'_');
+}

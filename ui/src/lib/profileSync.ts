@@ -5,15 +5,26 @@ import type {LibraryItem} from './library';
 type Row = NonNullable<ProfileInventoryItem['playtime']>[number];
 export type Player={name:string;avatar:number;uid:string;owner:boolean;playtime:Row[];minutes_only:boolean};
 export type Game={code:string;name:string;aura:string;lite:string;aura_size:number;lite_size:number;same:boolean};
-export type Pair={aura:Player[];lite:Player[];scope:string;token:string;games:Game[];players:Player[];skipped:number;backup:string|null};
+type Aliases=[Record<string,string>,Record<string,string>];
+export type Pair={aliases:Aliases;aura:Player[];lite:Player[];scope:string;token:string;games:Game[];players:Player[];skipped:number;backup:string|null};
 export type Side='aura'|'lite';
 export type Selection={aura:string;lite:string;identity:Side|'keep';games:boolean};
-type RecordLink={key:string;peer:string;player:Player;name:string;time:number;aliases:Record<string,string>};
+type RecordLink={key:string;peer:string;player:Player;name:string;time:number;aliases:Aliases|Record<string,string>};
 const storage='lens.pairs.v1';
 function all():RecordLink[]{try{return JSON.parse(localStorage.getItem(storage)||'[]')}catch{return []}}
 const key=(scope:string,uid:string)=>JSON.stringify([scope,uid]);
 export function linkFor(scope:string,uid:string,name:string){
   return all().find(l=>l.key===key(scope,uid)&&l.name===name);
+}
+export function renameLink(scope:string,uid:string,before:string,after:string) {
+  const id=key(scope,uid);
+  const links=all();
+  const current=links.find(l=>l.key===id && l.name===before);
+  if (!current) return;
+  current.name=after;
+  const peer=links.find(l=>l.key===current.peer && l.peer===id);
+  if(peer) peer.player.name=after;
+  localStorage.setItem(storage,JSON.stringify(links));
 }
 export function unlink(scope:string,uid:string){
   const id=key(scope,uid);
@@ -24,12 +35,8 @@ export function remember(pair:Pair,lite:string,s:Selection){
   const scopes=[pair.scope,lite];
   const ids=players.map((p,i)=>key(scopes[i],p.uid));
   const links=all().filter(l=>!ids.includes(l.key)&&!ids.includes(l.peer));
-  const aliases:Record<string,string>={};
-  for(const g of pair.games){
-    for(const path of [g.aura,g.lite])if(!path.startsWith('_aura/'))aliases[path.replace(/\.sav$/i,'.nds').toLowerCase()]=g.code;
-  }
   for(const [i,p] of players.entries()){
-    links.push({key:ids[i],peer:ids[1-i],player:players[1-i],name:p.name,time:Date.now(),aliases});
+    links.push({key:ids[i],peer:ids[1-i],player:players[1-i],name:p.name,time:Date.now(),aliases:[pair.aliases[i],pair.aliases[1-i]]});
   }
   localStorage.setItem(storage,JSON.stringify(links));
   if(s.identity!=='keep'){
@@ -40,13 +47,16 @@ export function remember(pair:Pair,lite:string,s:Selection){
   }
 }
 // Always rebuild from two original histories. Never add a previous combined result.
-export function combine(left:Row[],right:Row[],library:LibraryItem[]=[],aliases:Record<string,string>={}){
+export function combine(left:Row[],right:Row[],library:LibraryItem[]=[],aliases:Aliases|Record<string,string>={}){
   const rows=new Map<string,Row>();
   const games=library.filter(g=>g.platform==='NDS'&&g.code);
-  for(const item of [...left,...right]){
-    const path=item.id.replace(/^(?:sdmc:|sd:|fat:)?\/*/i,'').toLowerCase();
-    const code=games.find(g=>g.path.toLowerCase()===path)?.code||aliases[path];
-    const id=code||(/^(?:0x)?(?:[a-f0-9]{8}|[a-f0-9]{16})$/i.test(path)?titleId(path):/^[a-z0-9]{4}$/i.test(path)?path.toUpperCase():item.id);
+  const normalize=(id:string)=>id.replaceAll('\\','/').replace(/^(?:sdmc:|sd:|fat:)?\/*/i,'').replace(/\/{2,}/g,'/').toLowerCase();
+  for(const [index,history] of [left,right].entries()) for(const item of history){
+    const path=normalize(item.id);
+    const lookup=Array.isArray(aliases)?aliases[index]:aliases;
+    const mapped=Object.prototype.hasOwnProperty.call(lookup,path)?lookup[path]:undefined;
+    const code=(mapped || (!index && games.find(g=>normalize(g.path)===path)?.code) || '').toUpperCase().replace(/^NTR-/,'');
+    const id=code||(/^(?:0x)?(?:[a-f0-9]{8}|[a-f0-9]{16})$/i.test(path)?titleId(path):/^[a-z0-9]{4}$/i.test(path)?path.toUpperCase():path);
     const prev=rows.get(id);
     rows.set(id,{id,playMinutes:(prev?.playMinutes??0)+item.playMinutes,playCount:(prev?.playCount??0)+item.playCount});
   }

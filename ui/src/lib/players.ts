@@ -15,10 +15,55 @@ export function writePhoto(scope: string, uid: string, photo: string) {
   else localStorage.removeItem(photoKey(scope, uid));
 }
 
+// Read dimensions before asking WebKit to allocate a decoded image. Reject
+// files whose size cannot be established inside the bounded header window.
+export function pictureSize(header: ArrayBuffer, mime: string): [number, number] {
+  const view = new DataView(header);
+  const bytes = new Uint8Array(header);
+  const signature = (offset: number, tag: string) =>
+    [...tag].every((ch, i) => bytes[offset + i] === ch.charCodeAt(0));
+  if (mime === 'image/png' && bytes.length >= 24 && signature(0, '\x89PNG\r\n\x1a\n') &&
+      view.getUint32(8) === 13 && signature(12, 'IHDR')) {
+    return [view.getUint32(16), view.getUint32(20)];
+  }
+  if (mime === 'image/jpeg' && bytes[0] === 255 && bytes[1] === 216) {
+    let pos = 2;
+    while (pos + 4 <= bytes.length && bytes[pos] === 255) {
+      while (bytes[pos] === 255) pos++;
+      const marker = bytes[pos++];
+      if (pos + 2 > bytes.length || marker === 0xda || marker === 0xd9) break;
+      const len = view.getUint16(pos);
+      if (len < 2 || pos + len > bytes.length) break;
+      if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker) && len >= 8) {
+        return [view.getUint16(pos + 5), view.getUint16(pos + 3)];
+      }
+      pos += len;
+    }
+  }
+  if (mime === 'image/webp' && bytes.length >= 30 && signature(0, 'RIFF') && signature(8, 'WEBP')) {
+    if (signature(12, 'VP8X') && view.getUint32(16, true) === 10 && !(bytes[20] & 2)) {
+      const uint24 = (pos: number) => view.getUint16(pos, true) + 65536 * bytes[pos + 2];
+      return [uint24(24) + 1, uint24(27) + 1];
+    }
+    if (signature(12, 'VP8L') && bytes[20] === 0x2f) {
+      const dims = view.getUint32(21, true);
+      return [(dims & 0x3fff) + 1, ((dims >>> 14) & 0x3fff) + 1];
+    }
+    if (signature(12, 'VP8 ') && signature(23,'\x9d\x01\x2a')) {
+      return [view.getUint16(26, true) & 0x3fff, view.getUint16(28, true) & 0x3fff];
+    }
+  }
+  throw new Error('Cannot verify the picture size. Choose a still JPG, PNG or WebP.');
+}
+
 // Keep only a cropped thumbnail, never the source photo or its EXIF metadata.
 export async function thumbnail(file: File) {
   if (file.size > 8 * 1024 * 1024 || !/^image\/(jpeg|png|webp)$/.test(file.type)) {
     throw new Error('Choose a JPG, PNG or WebP up to 8 MB.');
+  }
+  const [width, height] = pictureSize(await file.slice(0, 65536).arrayBuffer(), file.type);
+  if (!width || !height || width * height > 40000000) {
+    throw new Error('Choose a smaller picture up to 40 megapixels.');
   }
   const image = new Image();
   image.src = URL.createObjectURL(file);

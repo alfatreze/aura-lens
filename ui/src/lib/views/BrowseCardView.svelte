@@ -173,8 +173,14 @@
   }
   const options = Object.keys(groups) as Filter[];
   const headings = {games:'Games',homebrew:'Homebrew',packages:'Installers',other:'Other titles and system apps'};
+  const pageSize = 48;
+  let pages = $state<Record<string, number>>({});
+  $effect(() => {
+    void visible;
+    pages = {};
+  });
   const sections = $derived(Object.entries(headings).map(([id, title]) => ({
-    title, books: visible.filter(t => t.group === id),
+    id, title, books: visible.filter(t => t.group === id),
   })).filter(s => s.books.length));
   let openedPath = '';
   $effect(() => {
@@ -233,10 +239,21 @@
       {:else}
         {#if query}<p role="status" class="muted">{visible.length} {visible.length === 1 ? 'match' : 'matches'}</p>{/if}
         {#each sections as group}
+        {@const page = Math.min(pages[group.id] ?? 0, Math.ceil(group.books.length / pageSize) - 1)}
+        {@const offset = page * pageSize}
         <section>
-        <h2 class="group-title">{group.title} <span>{group.books.length}</span></h2>
+        <div class="shelf-header">
+          <h2 class="group-title">{group.title} <span>{group.books.length}</span></h2>
+          {#if group.books.length > pageSize}
+            <nav aria-label={group.title + ' pages'}>
+              <Button size="xs" ariaLabel={'Previous page of '+group.title} disabled={page === 0} onclick={()=>pages[group.id]=page-1}>Previous</Button>
+              <span role="status">{offset+1}–{Math.min(group.books.length,offset+pageSize)}</span>
+              <Button size="xs" ariaLabel={'Next page of '+group.title} disabled={offset+pageSize >= group.books.length} onclick={()=>pages[group.id]=page+1}>Next</Button>
+            </nav>
+          {/if}
+        </div>
         <ul class="shelf" aria-label={group.title}>
-          {#each group.books as item (item.path)}
+          {#each group.books.slice(offset,offset+pageSize) as item (item.path)}
             <li>
               <button class="book" onclick={() => showTitle(item)} aria-haspopup="dialog" title={item.name + ' · ' + item.label}>
                 {@render thumb(item)}
@@ -288,7 +305,7 @@
             </div>
           {/if}
           {#if previewError && !previewOpen}
-            <div class="notice danger" style="margin-bottom: 10px;">{previewError}</div>
+            <div role="alert" class="notice danger" style="margin-bottom: 10px;">{previewError}</div>
           {/if}
           <ul class="item-list">
             {#each saveInventory.groups as grp}
@@ -339,11 +356,16 @@
           </div>
           <p>Save both screens as PNG images on your Mac. Originals stay on the card.</p>
           {#if pullError}
-            <div class="notice danger" style="margin-bottom: 8px;">{pullError}</div>
+            <div role="alert" class="notice danger" style="margin-bottom: 8px;">{pullError}</div>
           {/if}
           {#if pullReport}
-            <div class="notice success" style="margin-bottom: 8px;">
+            <div class={'notice '+(pullReport.failures?.length?'warn':'success')} role="status" style="margin-bottom: 8px;">
               Exported {pullReport.exported_pairs} screenshot pair(s) ({pullReport.png_files_written} PNGs incl. stacked dual-screen images) → <span class="mono">{pullReport.dest_dir}</span>
+              {#if pullReport.failures?.length}
+                <details><summary>{pullReport.failures.length} captures could not be exported completely</summary>
+                  <ul>{#each pullReport.failures as failed}<li>{failed}</li>{/each}</ul>
+                </details>
+              {/if}
             </div>
           {/if}
           <ul class="item-list">
@@ -438,7 +460,7 @@
       <span>Hashing save snapshot files…</span>
     </div>
   {:else if previewError}
-    <div class="notice danger">{previewError}</div>
+    <div role="alert" class="notice danger">{previewError}</div>
   {:else if restorePreview}
     <div class="editor-stack">
       <div class="notice info">
@@ -479,9 +501,12 @@
   .scope {display:flex;gap:2px;border-radius:10px;padding:3px;background:var(--rail)}
   .scope button {background:none;border:none;color:var(--note);font-size:13px;font-family:inherit;font-weight:600;cursor:pointer;padding:9px 13px;border-radius:7px}
   .scope button[aria-pressed=true] {color:var(--ink);background:var(--paper);box-shadow:0 1px 3px #12232120}
-  .group-title {margin:0 0 14px;display:flex;align-items:baseline;gap:9px}
+  .shelf-header,.shelf-header nav {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .shelf-header {justify-content:space-between;margin-bottom:14px}
+  .shelf-header nav {font-size:13px;font-variant-numeric:tabular-nums;color:var(--note)}
+  .group-title {margin:0;display:flex;align-items:baseline;gap:9px}
   .group-title span {font-size:14px;color:var(--note);font-weight:500;letter-spacing:0}
-  @media(max-width:1000px){.scope button{padding-inline:9px}}
+  @container(max-width:740px){.scope button{padding-inline:9px}}
   h2,h3 {font-size:20px;letter-spacing:-.025em;margin:0;font-weight:680;line-height:1.25}
   .library-tools,.find,.art-action,.actions,.section-head,.item-row,.item-title-row {display:flex;align-items:center;gap:10px}
   .library-tools {gap:12px;flex-wrap:wrap;margin:0 0 24px}
@@ -530,5 +555,5 @@
   .mini {width:40px;height:40px;object-fit:contain;border-radius:5px}
   .section-head {justify-content:space-between;margin-bottom:12px;flex-wrap:wrap}
   .row-icon {color:var(--accent)}
-  @media(max-width:1000px){.shelf {grid-template-columns:repeat(auto-fill,minmax(113px,1fr));gap:20px 16px}.library-tools {gap:7px}.find,.art-action {padding-inline:9px;font-size:13px}}
+  @container(max-width:740px){.shelf {grid-template-columns:repeat(auto-fill,minmax(113px,1fr));gap:20px 16px}.library-tools {gap:7px}.find,.art-action {padding-inline:9px;font-size:13px}}
 </style>

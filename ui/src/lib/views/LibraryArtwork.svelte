@@ -12,6 +12,7 @@
   let artError = $state<string | null>(null);
   let artReport = $state<ArtCompileReport | null>(null);
 
+  let resultsPage = $state(0);
   let syncingLibraryArt = $state(false);
   let syncArtError = $state<string | null>(null);
   let syncArtReport = $state<SyncBoxArtReport | null>(null);
@@ -57,6 +58,7 @@
     syncArtError = null;
     syncArtReport = null;
     try {
+      resultsPage = 0;
       syncArtReport = await syncSdBoxArt(cardPath);
       if (syncArtReport.synced) onChanged();
     } catch (err) {
@@ -88,11 +90,11 @@
     </div>
 
     {#if syncArtError}
-      <div class="notice danger">{syncArtError}</div>
+      <div role="alert" class="notice danger">{syncArtError}</div>
     {/if}
     {#if syncArtReport}
       <div
-        class={`notice ${syncArtReport.failed > 0 ? 'warn' : 'success'}`}
+        class={`notice ${syncArtReport.failed > 0 ? 'warn' : syncArtReport.synced > 0 ? 'success' : 'info'}`}
         style="display: flex; flex-direction: column; gap: 6px;"
       >
         <div>
@@ -104,7 +106,7 @@
         </div>
         {#if syncArtReport.items.length > 0}
           <ul style="margin: 0; padding-left: 18px; font-size: 12px; max-height: 180px; overflow-y: auto;">
-            {#each syncArtReport.items.slice(0, 40) as item}
+            {#each syncArtReport.items.slice(resultsPage * 40, (resultsPage + 1) * 40) as item}
               <li>
                 <span class="mono">[{item.platform}] {item.code4}</span>
                 {item.title_hint ? ` (${item.title_hint})` : ''} ·
@@ -112,6 +114,13 @@
               </li>
             {/each}
           </ul>
+          {#if syncArtReport.items.length > 40}
+            <div>
+              <Button size="xs" disabled={resultsPage===0} onclick={()=>resultsPage--}>Previous</Button>
+              Page {resultsPage+1} of {Math.ceil(syncArtReport.items.length/40)}
+              <Button size="xs" disabled={(resultsPage+1)*40 >= syncArtReport.items.length} onclick={()=>resultsPage++}>Next</Button>
+            </div>
+          {/if}
         {/if}
       </div>
     {/if}
@@ -138,7 +147,7 @@
       </div>
 
       <div class="field-block">
-        <label class="field-label" for="art-front">Front Cover (PNG/BMP or https:// URL)</label>
+        <label class="field-label" for="art-front">Front cover (local PNG, JPEG or BMP, or HTTPS from GameTDB or raw.githubusercontent.com)</label>
         <div class="file-row">
           <input id="art-front" class="input mono" type="text" bind:value={artFront} placeholder="/path/front.png" disabled={busy} />
           <Button variant="secondary" size="sm" disabled={busy} onclick={() => pickArtInto('front')}>
@@ -169,7 +178,7 @@
     </div>
 
     {#if artError}
-      <div class="notice danger">{artError}</div>
+      <div role="alert" class="notice danger">{artError}</div>
     {/if}
     {#if artReport}
       {@const isPartialOrFailed =

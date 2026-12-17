@@ -3,7 +3,7 @@ import { isTauriRuntime } from './api';
 import type { LibraryItem } from './library';
 
 export type CoverMode='auto'|'standard'|'icon';
-export const isShop=(item:LibraryItem)=>item.group==='games'&&!!item.catalogName&&item.code.startsWith('CTR-N-');
+export const isShop=(item:LibraryItem)=>item.group==='games'&&!!item.catalogName&&/^(CTR|KTR)-N-/.test(item.code);
 export function coverMode(item:LibraryItem):CoverMode{
   if(!isShop(item))return 'standard';
   try{const mode=localStorage.getItem('lens.cover.'+item.code);return mode==='standard'||mode==='icon'&&item.icon?mode:'auto'}catch{return 'auto'}
@@ -18,7 +18,7 @@ const queue: (() => void)[] = [];
 let running = 0;
 export function displayCover(item: LibraryItem,mode:CoverMode=coverMode(item)): Promise<string | null> {
   const system = item.platform === 'NDS' ? 'ds' : '3ds';
-  const code = (system === 'ds' ? item.code : item.catalogName ? item.code.slice(-4) : '').toUpperCase();
+  const code = (system === 'ds' ? item.code : item.catalogName || /^KTR-[PN]-/.test(item.code) ? item.code.slice(-4) : '').toUpperCase();
   if (!isTauriRuntime() || item.group !== 'games' || !/^[A-Z0-9]{4}$/.test(code) ||
     ['####','XXXX','PASS','HBRE'].includes(code)) return Promise.resolve(null);
   if(mode==='icon')return Promise.resolve(null);

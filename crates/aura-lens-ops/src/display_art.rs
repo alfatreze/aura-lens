@@ -38,19 +38,27 @@ pub async fn display_cover(cache: &Path, sys: &str, code: &str) -> Result<Option
     let dir = cache.join("display-covers-v1").join(sys);
     let path = dir.join(format!("{code}.jpg"));
     let miss = dir.join(format!("{code}.miss"));
-    if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= LIMIT as u64)
-        && let Ok(bytes) = fs::read(&path)
-        && valid(&bytes)
+    let cached = path.clone();
+    let missed = miss.clone();
+    // Decode on the blocking pool even on cache hits. A corrupt cache entry must not reach the webview.
+    if let Some(result) = tokio::task::spawn_blocking(move || {
+        if fs::symlink_metadata(&cached).is_ok_and(|m| m.is_file() && m.len() <= LIMIT as u64)
+            && let Ok(bytes) = fs::read(&cached)
+            && valid(&bytes)
+        {
+            return Some(Some(data(&bytes)));
+        }
+        fs::symlink_metadata(&missed)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age.as_secs() < 86400)
+            .then_some(None)
+    })
+    .await
+    .map_err(|e| e.to_string())?
     {
-        return Ok(Some(data(&bytes)));
-    }
-    if fs::metadata(&miss)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.elapsed().ok())
-        .is_some_and(|age| age.as_secs() < 86400)
-    {
-        return Ok(None);
+        return Ok(result);
     }
     if CLIENT.get().is_none() {
         let _ = CLIENT.set(build_gametdb_client()?);
@@ -84,14 +92,26 @@ pub async fn display_cover(cache: &Path, sys: &str, code: &str) -> Result<Option
                 }
                 bytes.extend_from_slice(&chunk);
             }
-            if valid(&bytes) {
-                write_validated_atomic(&path, &bytes, |b| b == bytes)?;
-                return Ok(Some(data(&bytes)));
+            let dest = path.clone();
+            let ready = tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
+                if !valid(&bytes) {
+                    return Ok(None);
+                }
+                write_validated_atomic(&dest, &bytes, |b| b == bytes)?;
+                Ok(Some(data(&bytes)))
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            if ready.is_some() {
+                return Ok(ready);
             }
         }
     }
     if not_found {
-        let _ = write_validated_atomic(&miss, b"404", |b| b == b"404");
+        let _ = tokio::task::spawn_blocking(move || {
+            write_validated_atomic(&miss, b"404", |b| b == b"404")
+        })
+        .await;
     }
     Ok(None)
 }

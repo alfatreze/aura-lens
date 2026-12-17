@@ -3,9 +3,8 @@ use aura_lens_core::schema::{BackdropEffectDoc, validate_effect_doc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
-use std::env;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, Write};
 use std::net::{TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -118,7 +117,12 @@ pub fn validate_push_filename(raw: &str) -> Result<(), String> {
             return Err("Filename contains disallowed control or path characters".into());
         }
     }
-    let stem = raw.split('.').next().unwrap_or(raw).to_ascii_uppercase();
+    let stem = raw
+        .split('.')
+        .next()
+        .unwrap_or(raw)
+        .trim_end()
+        .to_ascii_uppercase();
     if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || (stem.len() == 4
             && matches!(stem.as_bytes()[3], b'1'..=b'9')
@@ -158,8 +162,11 @@ pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
 }
 
 pub fn sha256_file(path: &Path) -> Result<([u8; 32], u64), String> {
-    let mut f = File::open(path)
-        .map_err(|e| format!("Failed opening file {}: {e}", path.display()))?;
+    let mut f =
+        File::open(path).map_err(|e| format!("Failed opening file {}: {e}", path.display()))?;
+    hash_open_file(&mut f, path)
+}
+fn hash_open_file(f: &mut File, path: &Path) -> Result<([u8; 32], u64), String> {
     let meta_len = f
         .metadata()
         .map_err(|e| format!("Failed reading file size {}: {e}", path.display()))?
@@ -187,7 +194,10 @@ pub fn sha256_file(path: &Path) -> Result<([u8; 32], u64), String> {
         }
     }
     let digest: [u8; 32] = hasher.finalize().into();
-    Ok((digest, total.max(meta_len)))
+    if total != meta_len || f.metadata().map_err(|e| e.to_string())?.len() != total {
+        return Err("File changed during verification. Review it again.".into());
+    }
+    Ok((digest, total))
 }
 
 /// Parses 3DS CIA header + TMD to extract the big-endian 64-bit Title ID if present.
@@ -210,7 +220,9 @@ pub fn extract_cia_title_id(path: &Path) -> u64 {
     let tmd_offset = align64(hdr_sz) + align64(cert_sz) + align64(tik_sz);
     let mut tid_buf = [0u8; 8];
     use std::io::Seek;
-    if f.seek(std::io::SeekFrom::Start(tmd_offset + 0x18C)).is_err() {
+    if f.seek(std::io::SeekFrom::Start(tmd_offset + 0x18C))
+        .is_err()
+    {
         return 0;
     }
     if f.read_exact(&mut tid_buf).is_err() {
@@ -220,15 +232,19 @@ pub fn extract_cia_title_id(path: &Path) -> u64 {
 }
 
 pub fn normalize_host_port(host: &str) -> Result<String, String> {
-    let trimmed = host.trim();
-    if trimmed.is_empty() {
-        return Err("Target 3DS IP/host cannot be empty".into());
-    }
-    if trimmed.contains(':') {
-        Ok(trimmed.to_string())
+    let raw = host.trim();
+    let value = if raw.contains(':') {
+        raw.to_owned()
     } else {
-        Ok(format!("{trimmed}:{PUSH_TCP_PORT}"))
+        format!("{raw}:{PUSH_TCP_PORT}")
+    };
+    let addr: std::net::SocketAddrV4 = value
+        .parse()
+        .map_err(|_| "Use the local IPv4 address and port shown on the 3DS.")?;
+    if !(addr.ip().is_private() || addr.ip().is_link_local()) || addr.port() < 1024 {
+        return Err("Use a local 3DS address and a port from 1024 to 65535.".into());
     }
+    Ok(addr.to_string())
 }
 
 pub fn encode_push_v2_header(
@@ -245,11 +261,13 @@ pub fn encode_push_v2_header(
         return Err("Payload size must be 1 byte to 4 GiB - 1".into());
     }
     if !is_valid_pairing_code(pairing_code) {
-        return Err("Pairing code must be exact 6 numeric digits from your 3DS Receive sheet".into());
+        return Err(
+            "Pairing code must be exact 6 numeric digits from your 3DS Receive sheet".into(),
+        );
     }
 
-    let name_len = u16::try_from(filename.len())
-        .map_err(|_| "Filename exceeds 128 bytes".to_string())?;
+    let name_len =
+        u16::try_from(filename.len()).map_err(|_| "Filename exceeds 128 bytes".to_string())?;
 
     let mut out = [0u8; PUSH_V2_HEADER_SIZE];
     out[0..4].copy_from_slice(b"AURA");
@@ -278,7 +296,11 @@ pub fn parse_discovery_reply(raw: &str) -> Option<Discovered3ds> {
     let ip = parts.next()?.trim();
     let port: u16 = parts.next()?.trim().parse().ok()?;
     let model = parts.next()?.trim();
-    if ip.is_empty() || model.is_empty() {
+    if parts.next().is_some()
+        || model.is_empty()
+        || port < 1024
+        || (ip != "0.0.0.0" && normalize_host_port(&format!("{ip}:{port}")).is_err())
+    {
         return None;
     }
     Some(Discovered3ds {
@@ -314,7 +336,10 @@ pub fn discover_3ds_receivers(timeout: Duration) -> Result<Vec<Discovered3ds>, S
                         item.ip = src.ip().to_string();
                     }
                     let key = format!("{}:{}", item.ip, item.tcp_port);
-                    if seen.insert(key) {
+                    if item.ip == src.ip().to_string()
+                        && normalize_host_port(&key).is_ok()
+                        && seen.insert(key)
+                    {
                         results.push(item);
                     }
                 }
@@ -351,11 +376,7 @@ pub fn expected_push_accept(
     format!("ACCEPT:{}", hex_encode_32(&mac))
 }
 
-pub fn expected_push_ack(
-    pairing_code: &str,
-    nonce: &[u8; 8],
-    payload_sha256: &[u8; 32],
-) -> String {
+pub fn expected_push_ack(pairing_code: &str, nonce: &[u8; 8], payload_sha256: &[u8; 32]) -> String {
     let mut msg = Vec::with_capacity(3 + 8 + 32);
     msg.extend_from_slice(b"OK|");
     msg.extend_from_slice(nonce);
@@ -400,8 +421,9 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_len: usize) -> std::io::Res
             reader.consume(take);
         }
     }
-    String::from_utf8(buf)
-        .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, format!("Invalid UTF-8 line: {e}")))
+    String::from_utf8(buf).map_err(|e| {
+        std::io::Error::new(ErrorKind::InvalidData, format!("Invalid UTF-8 line: {e}"))
+    })
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -452,7 +474,9 @@ fn read_sprite_dims_under_64(path: &Path) -> Result<(u32, u32), String> {
         let h_signed = i32::from_le_bytes(hdr[22..26].try_into().unwrap_or([0; 4]));
         (w, h_signed.unsigned_abs())
     } else {
-        return Err(format!("Unsupported sprite format '.{ext}' (use PNG or BMP <= 64x64)"));
+        return Err(format!(
+            "Unsupported sprite format '.{ext}' (use PNG or BMP <= 64x64)"
+        ));
     };
 
     if w == 0 || h == 0 || w > 64 || h > 64 {
@@ -474,8 +498,8 @@ pub fn validate_effect_pack_path(path: &Path) -> Result<EffectPackValidation, St
     }
     let raw = fs::read_to_string(&json_path)
         .map_err(|e| format!("Failed reading {}: {e}", json_path.display()))?;
-    let doc: BackdropEffectDoc = serde_json::from_str(&raw)
-        .map_err(|e| format!("Invalid effect JSON: {e}"))?;
+    let doc: BackdropEffectDoc =
+        serde_json::from_str(&raw).map_err(|e| format!("Invalid effect JSON: {e}"))?;
     validate_effect_doc(&doc)?;
     if doc.id.contains("__") {
         return Err(format!(
@@ -543,7 +567,9 @@ pub fn preview_transfer(path: &Path) -> Result<TransferPreview, String> {
         validate_push_filename(name)?;
         let metadata = fs::metadata(path).map_err(|e| format!("Cannot read {name}. {e}"))?;
         if !metadata.is_file() || !(1..=PUSH_MAX_PAYLOAD_BYTES).contains(&metadata.len()) {
-            return Err(format!("Choose a nonempty file smaller than 4 GiB. Check {name}."));
+            return Err(format!(
+                "Choose a nonempty file smaller than 4 GiB. Check {name}."
+            ));
         }
         Ok(metadata.len())
     }
@@ -568,15 +594,28 @@ pub fn preview_transfer(path: &Path) -> Result<TransferPreview, String> {
     } else {
         (size(path, filename(path)?)?, None)
     };
-    Ok(TransferPreview { kind, total_bytes, effect })
+    Ok(TransferPreview {
+        kind,
+        total_bytes,
+        effect,
+    })
 }
 
 pub(crate) fn connect_receiver(addr: &str) -> Result<(TcpStream, TcpStream), String> {
-    let stream = TcpStream::connect(addr)
-        .map_err(|e| format!("Failed connecting to Aura on {addr}: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(90)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(45)));
-    let reader = stream.try_clone().map_err(|e| format!("Failed cloning TCP stream: {e}"))?;
+    let stream = TcpStream::connect_timeout(
+        &addr.parse().map_err(|_| "Invalid receiver address")?,
+        Duration::from_secs(12),
+    )
+    .map_err(|e| format!("Failed connecting to Aura on {addr}: {e}"))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(90)))
+        .map_err(|e| e.to_string())?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(45)))
+        .map_err(|e| e.to_string())?;
+    let reader = stream
+        .try_clone()
+        .map_err(|e| format!("Failed cloning TCP stream: {e}"))?;
     Ok((reader, stream))
 }
 
@@ -592,8 +631,59 @@ where
     F: FnMut(u64, u64),
 {
     push_via(
-        host_port, pairing_code, file_path, kind, wire_filename, None, connect_receiver, on_progress,
+        host_port,
+        pairing_code,
+        file_path,
+        kind,
+        wire_filename,
+        None,
+        connect_receiver,
+        on_progress,
     )
+}
+
+fn verifying_budget(total_bytes: u64) -> u64 {
+    (total_bytes.div_ceil(512 * 1024) + 64).clamp(120, 16384)
+}
+
+fn read_final_receipt(
+    mut reader: impl BufRead,
+    sent: u64,
+    wire_filename: &str,
+    expected_ack: &str,
+) -> Result<String, String> {
+    // Aura sends a heartbeat every 64 reads of 8 KiB, including a partial
+    // final read. Reserve one additional line for the authenticated receipt.
+    let heartbeat_limit = verifying_budget(sent);
+    let mut ack_out = None;
+    for _ in 0..=heartbeat_limit {
+        let line = match read_bounded_line(&mut reader, MAX_CONTROL_LINE_BYTES) {
+            Ok(l) => l,
+            Err(e) => {
+                return Err(format!(
+                    "UnknownCommit: Transfer of '{wire_filename}' finished streaming ({sent} bytes), \
+but the 3DS connection timed out or dropped before final ACK ({e}). \
+Inspect your 3DS Receive sheet / SD card before retrying."
+                ));
+            }
+        };
+        let trimmed = line.trim().to_string();
+        if trimmed == "VERIFYING" {
+            continue;
+        }
+        if !constant_time_eq(trimmed.as_bytes(), expected_ack.as_bytes()) {
+            return Err(format!(
+                "Aura 3DS rejected push or failed ACK authentication: {trimmed}"
+            ));
+        }
+        ack_out = Some(trimmed);
+        break;
+    }
+    ack_out.ok_or_else(|| {
+            format!(
+                "UnknownCommit: 3DS exceeded VERIFYING heartbeat limit while committing '{wire_filename}'."
+            )
+        })
 }
 
 pub(crate) fn push_via<F, R: Read, W: Write>(
@@ -617,17 +707,37 @@ where
     }
     validate_push_filename(&wire_filename)?;
 
-    let addr = normalize_host_port(host_port)?;
-    let (sha256, total_bytes) = sha256_file(file_path)?;
+    let addr = normalize_host_port(host_port).or_else(|e| {
+        // Unit tests use an ephemeral TCP receiver on the same machine.
+        #[cfg(test)]
+        if let Ok(local) = host_port.parse::<std::net::SocketAddrV4>()
+            && local.ip().is_loopback()
+            && local.port() >= 1024
+        {
+            return Ok(local.to_string());
+        }
+        Err(e)
+    })?;
+    let mut source = File::open(file_path).map_err(|e| e.to_string())?;
+    let (sha256, total_bytes) = hash_open_file(&mut source, file_path)?;
     let sha256_hex = hex_encode_32(&sha256);
     if reviewed_hash.is_some_and(|expected| expected != sha256_hex) {
         return Err("File changed after review. Review the batch again.".into());
     }
-    let title_id = if kind == PushKind::Cia {
-        extract_cia_title_id(file_path)
-    } else {
-        0
+    let title_id = match kind {
+        PushKind::Cia => crate::batch::validate_cia(&mut source, total_bytes)?,
+        PushKind::NdsRom => {
+            let mut hdr = [0; 0x160];
+            source
+                .rewind()
+                .and_then(|_| source.read_exact(&mut hdr))
+                .map_err(|_| "Incomplete DS game header.")?;
+            crate::batch::validate_nds(&hdr, total_bytes)?;
+            0
+        }
+        _ => 0,
     };
+    source.rewind().map_err(|e| e.to_string())?;
     let nonce = generate_nonce()?;
     let expected_accept = expected_push_accept(pairing_code, &nonce, &sha256);
     let expected_ack = expected_push_ack(pairing_code, &nonce, &sha256);
@@ -666,8 +776,7 @@ where
         ));
     }
 
-    let mut f = File::open(file_path)
-        .map_err(|e| format!("Failed reopening {}: {e}", file_path.display()))?;
+    let mut f = source.take(total_bytes);
     let mut chunk = [0u8; 64 * 1024];
     let mut sent = 0u64;
     loop {
@@ -683,42 +792,14 @@ where
         sent += n as u64;
         on_progress(sent, total_bytes);
     }
+    if sent != total_bytes {
+        return Err("File shrank during transfer. Review it again.".into());
+    }
     stream
         .flush()
-        .map_err(|e| format!("Failed flushing TCP stream: {e}"))?;
+        .map_err(|e| format!("UnknownCommit: Failed flushing TCP stream: {e}"))?;
 
-    let final_ack = {
-        const MAX_VERIFYING_HEARTBEATS: usize = 120;
-        let mut ack_out = None;
-        for _ in 0..MAX_VERIFYING_HEARTBEATS {
-            let line = match read_bounded_line(&mut reader, MAX_CONTROL_LINE_BYTES) {
-                Ok(l) => l,
-                Err(e) => {
-                    return Err(format!(
-                        "UnknownCommit: Transfer of '{wire_filename}' finished streaming ({sent} bytes), \
-but the 3DS connection timed out or dropped before final ACK ({e}). \
-Inspect your 3DS Receive sheet / SD card before retrying."
-                    ));
-                }
-            };
-            let trimmed = line.trim().to_string();
-            if trimmed == "VERIFYING" {
-                continue;
-            }
-            if !constant_time_eq(trimmed.as_bytes(), expected_ack.as_bytes()) {
-                return Err(format!(
-                    "Aura 3DS rejected push or failed ACK authentication: {trimmed}"
-                ));
-            }
-            ack_out = Some(trimmed);
-            break;
-        }
-        ack_out.ok_or_else(|| {
-            format!(
-                "UnknownCommit: 3DS exceeded VERIFYING heartbeat limit while committing '{wire_filename}'."
-            )
-        })?
-    };
+    let final_ack = read_final_receipt(&mut reader, sent, &wire_filename, &expected_ack)?;
 
     Ok(PushReport {
         host_port: addr,
@@ -753,9 +834,14 @@ where
         .and_then(|n| n.to_str())
         .ok_or_else(|| "Invalid UTF-8 filename".to_string())?
         .to_string();
-    push_file_with_kind_and_name(host_port, pairing_code, file_path, kind, filename, |d, t| {
-        on_progress(d, t)
-    })
+    push_file_with_kind_and_name(
+        host_port,
+        pairing_code,
+        file_path,
+        kind,
+        filename,
+        |d, t| on_progress(d, t),
+    )
 }
 
 /// Validates and pushes an `effect.json` pack (pushing all `<= 64x64` sprites first, then `effect.json`)
@@ -810,89 +896,15 @@ where
     Ok(reports)
 }
 
-pub fn detect_local_aura_3ds_build() -> Option<(Option<String>, Option<String>)> {
-    let mut roots: Vec<PathBuf> = Vec::new();
-    if let Ok(cwd) = env::current_dir() {
-        roots.push(cwd.clone());
-        if let Some(p) = cwd.parent() {
-            roots.push(p.to_path_buf());
-        }
-        if let Some(gp) = cwd.parent().and_then(|x| x.parent()) {
-            roots.push(gp.to_path_buf());
-        }
-    }
-    if let Ok(exe) = env::current_exe() {
-        for anc in exe.ancestors().take(6) {
-            roots.push(anc.to_path_buf());
-        }
-    }
-    roots.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
-    if let Some(ws) = Path::new(env!("CARGO_MANIFEST_DIR")).parent().and_then(|p| p.parent()) {
-        roots.push(ws.to_path_buf());
-        if let Some(eco) = ws.parent() {
-            roots.push(eco.to_path_buf());
-        }
-    }
-
-    for root in roots {
-        let base = if root.join("Aura.3dsx").is_file() || root.join("Aura.cia").is_file() {
-            Some(root.clone())
-        } else if root.join("aura/Aura.3dsx").is_file() || root.join("aura/Aura.cia").is_file() {
-            Some(root.join("aura"))
-        } else if root.join("ds-ecosystem/aura/Aura.3dsx").is_file() {
-            Some(root.join("ds-ecosystem/aura"))
-        } else {
-            None
-        };
-        if let Some(dir) = base {
-            let dsx = dir.join("Aura.3dsx");
-            let cia = dir.join("Aura.cia");
-            return Some((
-                dsx.is_file().then(|| dsx.display().to_string()),
-                cia.is_file().then(|| cia.display().to_string()),
-            ));
-        }
-    }
-    None
+fn bundled_path(bundle: &Path, name: &str) -> Option<String> {
+    crate::ds_support::bundled_file(bundle, name).ok()?;
+    Some(bundle.join(name).display().to_string())
 }
 
-pub fn detect_local_aura_twl_bridge_build() -> Option<String> {
-    let mut roots: Vec<PathBuf> = Vec::new();
-    if let Ok(cwd) = env::current_dir() {
-        roots.push(cwd.clone());
-        if let Some(p) = cwd.parent() {
-            roots.push(p.to_path_buf());
-        }
-        if let Some(gp) = cwd.parent().and_then(|x| x.parent()) {
-            roots.push(gp.to_path_buf());
-        }
-    }
-    if let Ok(exe) = env::current_exe() {
-        for anc in exe.ancestors().take(6) {
-            roots.push(anc.to_path_buf());
-        }
-    }
-    roots.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
-    if let Some(ws) = Path::new(env!("CARGO_MANIFEST_DIR")).parent().and_then(|p| p.parent()) {
-        roots.push(ws.to_path_buf());
-        if let Some(eco) = ws.parent() {
-            roots.push(eco.to_path_buf());
-        }
-    }
-
-    for root in roots {
-        let candidates = [
-            root.join("twl-bridge/AURA_TWL_BRIDGE.nds"),
-            root.join("aura/twl-bridge/AURA_TWL_BRIDGE.nds"),
-            root.join("ds-ecosystem/aura/twl-bridge/AURA_TWL_BRIDGE.nds"),
-        ];
-        for cand in candidates {
-            if cand.is_file() {
-                return Some(cand.display().to_string());
-            }
-        }
-    }
-    None
+pub fn detect_local_aura_3ds_build(bundle: &Path) -> Option<(Option<String>, Option<String>)> {
+    let dsx = bundled_path(bundle, "Aura.3dsx");
+    let cia = bundled_path(bundle, "Aura.cia");
+    (dsx.is_some() || cia.is_some()).then_some((dsx, cia))
 }
 
 struct BundleStageItem {
@@ -954,16 +966,23 @@ pub fn stage_aura_3ds_bundle_from_paths(
         specs.push(("_aura/AURA_TWL_BRIDGE.nds", bridge));
     }
 
-    let files = specs.into_iter().map(|(rel, src)| {
-        fs::read(src).map(|bytes| (rel, bytes))
-            .map_err(|e| format!("Failed reading {}: {e}", src.display()))
-    }).collect::<Result<Vec<_>, _>>()?;
+    let files = specs
+        .into_iter()
+        .map(|(rel, src)| {
+            fs::read(src)
+                .map(|bytes| (rel, bytes))
+                .map_err(|e| format!("Failed reading {}: {e}", src.display()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let _guard = VolumeWriteGuard::acquire(card_path)?;
     stage_locked(card_path, files)
 }
 
 /// The caller holds the volume guard through validation, promotion and rollback.
-pub(crate) fn stage_locked(card_path: &Path, specs: Vec<(&'static str, Vec<u8>)>) -> Result<AuraStageReport, String> {
+pub(crate) fn stage_locked(
+    card_path: &Path,
+    specs: Vec<(&'static str, Vec<u8>)>,
+) -> Result<AuraStageReport, String> {
     for (rel, _) in &specs {
         crate::batch::directory(card_path, rel, false)?;
     }
@@ -974,13 +993,14 @@ pub(crate) fn stage_locked(card_path: &Path, specs: Vec<(&'static str, Vec<u8>)>
     let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
     let staging_dir = aura_dir.join(format!(".stage_bundle_{}_{seq}", std::process::id()));
     if fs::symlink_metadata(&staging_dir).is_ok() {
-        return Err(format!(
-            "Staging collision at {}",
-            staging_dir.display()
-        ));
+        return Err(format!("Staging collision at {}", staging_dir.display()));
     }
-    fs::create_dir_all(&staging_dir)
-        .map_err(|e| format!("Failed creating bundle staging dir {}: {e}", staging_dir.display()))?;
+    fs::create_dir_all(&staging_dir).map_err(|e| {
+        format!(
+            "Failed creating bundle staging dir {}: {e}",
+            staging_dir.display()
+        )
+    })?;
 
     let outcome: Result<AuraStageReport, String> = (|| {
         let mut items: Vec<BundleStageItem> = Vec::with_capacity(specs.len());
@@ -1040,12 +1060,8 @@ pub(crate) fn stage_locked(card_path: &Path, specs: Vec<(&'static str, Vec<u8>)>
             }
 
             for item in &mut items {
-                fs::rename(&item.staged_path, &item.dest_path).map_err(|e| {
-                    format!(
-                        "Failed finalizing {}: {e}",
-                        item.dest_path.display()
-                    )
-                })?;
+                fs::rename(&item.staged_path, &item.dest_path)
+                    .map_err(|e| format!("Failed finalizing {}: {e}", item.dest_path.display()))?;
                 item.promoted = true;
 
                 let readback = fs::read(&item.dest_path).map_err(|e| {
@@ -1099,9 +1115,17 @@ pub(crate) fn stage_locked(card_path: &Path, specs: Vec<(&'static str, Vec<u8>)>
         })
     })();
 
-    if outcome.is_err() && fs::read_dir(&staging_dir).is_ok_and(|mut entries|
-        entries.any(|e| e.is_ok_and(|file| file.path().extension().is_some_and(|ext| ext == "prev")))) {
-        return Err(format!("Rollback incomplete. Previous files preserved at {}", staging_dir.display()));
+    if outcome.is_err()
+        && fs::read_dir(&staging_dir).is_ok_and(|mut entries| {
+            entries.any(|e| {
+                e.is_ok_and(|file| file.path().extension().is_some_and(|ext| ext == "prev"))
+            })
+        })
+    {
+        return Err(format!(
+            "Rollback incomplete. Previous files preserved at {}",
+            staging_dir.display()
+        ));
     }
     let _ = fs::remove_dir_all(&staging_dir);
     outcome
@@ -1109,20 +1133,20 @@ pub(crate) fn stage_locked(card_path: &Path, specs: Vec<(&'static str, Vec<u8>)>
 
 /// Atomically stages Aura.3dsx (`/3ds/Aura/Aura.3dsx`), Aura.cia (`/cias/Aura.cia`),
 /// and AURA_TWL_BRIDGE.nds (`/_aura/AURA_TWL_BRIDGE.nds`) to a 3DS SD card.
-pub fn stage_aura_3ds_to_sd(card_path: &Path) -> Result<AuraStageReport, String> {
-    if !card_path.is_dir() {
-        return Err(format!("SD card folder not found: {}", card_path.display()));
+pub fn stage_aura_3ds_to_sd(card_path: &Path, bundle: &Path) -> Result<AuraStageReport, String> {
+    let _guard = VolumeWriteGuard::acquire(card_path)?;
+    if crate::batch::mount(card_path)?.target != aura_lens_core::DeviceTarget::Nintendo3ds {
+        return Err("Choose a recognized 3DS SD card.".into());
     }
-    let (dsx_opt, cia_opt) = detect_local_aura_3ds_build().ok_or_else(|| {
-        "Local Aura 3DS build (Aura.3dsx / Aura.cia) was not found in the workspace.".to_string()
-    })?;
-    let bridge_opt = detect_local_aura_twl_bridge_build();
-    stage_aura_3ds_bundle_from_paths(
-        card_path,
-        dsx_opt.as_deref().map(Path::new),
-        cia_opt.as_deref().map(Path::new),
-        bridge_opt.as_deref().map(Path::new),
-    )
+    let mut files = Vec::new();
+    for (name, rel) in [
+        ("Aura.3dsx", "3ds/Aura/Aura.3dsx"),
+        ("Aura.cia", "cias/Aura.cia"),
+        ("AURA_TWL_BRIDGE.nds", "_aura/AURA_TWL_BRIDGE.nds"),
+    ] {
+        files.push((rel, crate::ds_support::bundled_file(bundle, name)?));
+    }
+    stage_locked(card_path, files)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1199,7 +1223,17 @@ pub fn evaluate_aura_sd_status_from_paths(
         Some(sd_sha == local_sha)
     };
 
-    if !any_on_sd {
+    if !home_menu_installed && sd_dsx.is_none() && sd_cia.is_file() {
+        return (
+            AuraUpdateState::NotInstalled,
+            "The Aura installer is on the card. Finish installation on your 3DS.".into(),
+            Vec::new(),
+            None,
+            compare_pair(Some(&sd_cia), local_cia),
+            None,
+        );
+    }
+    if !any_on_sd || (!home_menu_installed && sd_dsx.is_none()) {
         return (
             AuraUpdateState::NotInstalled,
             "Aura is not installed on this 3DS SD card yet.".into(),
@@ -1262,7 +1296,11 @@ pub fn evaluate_aura_sd_status_from_paths(
 }
 
 /// Checks local Aura artifact SHA-256 parity plus Luma3DS / GodMode9 versions on the 3DS SD card.
-pub async fn check_3ds_software_status(card_path: &Path) -> Result<ThreeDsSoftwareStatus, String> {
+pub async fn check_3ds_software_status(
+    card_path: &Path,
+    bundle: &Path,
+) -> Result<ThreeDsSoftwareStatus, String> {
+    let bundle = bundle.to_path_buf();
     let card_owned = card_path.to_path_buf();
     let (report, aura_state, aura_detail, aura_outdated_files, dsx_m, cia_m, bridge_m) =
         tokio::task::spawn_blocking(move || -> Result<_, String> {
@@ -1271,8 +1309,8 @@ pub async fn check_3ds_software_status(card_path: &Path) -> Result<ThreeDsSoftwa
                 Some(aura_lens_core::DeviceTarget::Nintendo3ds),
             )
             .map_err(|e| e.message)?;
-            let (dsx_opt, cia_opt) = detect_local_aura_3ds_build().unwrap_or((None, None));
-            let bridge_opt = detect_local_aura_twl_bridge_build();
+            let (dsx_opt, cia_opt) = detect_local_aura_3ds_build(&bundle).unwrap_or((None, None));
+            let bridge_opt = bundled_path(&bundle, "AURA_TWL_BRIDGE.nds");
             let (a_state, a_detail, a_outdated, dm, cm, bm) = evaluate_aura_sd_status_from_paths(
                 &card_owned,
                 dsx_opt.as_deref().map(Path::new),
@@ -1367,9 +1405,70 @@ pub async fn check_3ds_software_status(card_path: &Path) -> Result<ThreeDsSoftwa
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::batch::tests::{make_cia, make_nds};
     use std::net::TcpListener;
     use std::thread;
     use tempfile::TempDir;
+
+    #[test]
+    fn large_receipts_consume_progress_lines_and_still_require_a_valid_ack() {
+        let auth = expected_push_ack("123456", &[1; 8], &[7; 32]);
+        for beats in [119u64, 120, 121, 256, 4096, 8192] {
+            let bytes = (beats * 512 * 1024 - 8191).min(PUSH_MAX_PAYLOAD_BYTES);
+            let mut messages = "VERIFYING\n".repeat(beats as usize);
+            messages.push_str(&format!("{auth}\n"));
+            assert_eq!(
+                read_final_receipt(messages.as_bytes(), bytes, "Demo.nds", &auth).unwrap(),
+                auth
+            );
+        }
+        let excess = "VERIFYING\n".repeat(122);
+        assert!(
+            read_final_receipt(excess.as_bytes(), 100, "Demo.nds", &auth)
+                .unwrap_err()
+                .contains("UnknownCommit")
+        );
+    }
+
+    #[test]
+    fn restricts_push_to_lan_and_validates_direct_files_before_connecting() {
+        for value in [
+            "127.0.0.1:5000",
+            "localhost",
+            "8.8.8.8",
+            "10.0.0.1:80",
+            "::1",
+        ] {
+            assert!(normalize_host_port(value).is_err());
+        }
+        assert_eq!(
+            normalize_host_port("169.254.1.1").unwrap(),
+            "169.254.1.1:5000"
+        );
+        assert!(parse_discovery_reply("AURA2|8.8.8.8|5000|New").is_none());
+        let d = TempDir::new().unwrap();
+        for (file, bytes) in [
+            ("bad.cia", make_cia(0x000400100a0a0000)),
+            ("bad.nds", vec![0; 1000]),
+        ] {
+            let path = d.path().join(file);
+            fs::write(&path, bytes).unwrap();
+            let e = push_file_to_3ds("127.0.0.1:49001", "123456", &path, |_, _| {}).unwrap_err();
+            assert!(
+                e.contains("base applications") || e.contains("checksum"),
+                "{e}"
+            );
+        }
+    }
+
+    #[test]
+    fn staged_cia_does_not_imply_installation() {
+        let d = TempDir::new().unwrap();
+        fs::create_dir(d.path().join("cias")).unwrap();
+        fs::write(d.path().join("cias/Aura.cia"), b"cia").unwrap();
+        let status = evaluate_aura_sd_status_from_paths(d.path(), None, None, None, false);
+        assert!(status.1.contains("Finish installation"));
+    }
 
     #[test]
     fn previews_transfers_before_connecting() {
@@ -1406,7 +1505,10 @@ mod tests {
             let mut enc = png::Encoder::new(File::create(&sprite).unwrap(), 4, 4);
             enc.set_color(png::ColorType::Rgba);
             enc.set_depth(png::BitDepth::Eight);
-            enc.write_header().unwrap().write_image_data(&[255; 64]).unwrap();
+            enc.write_header()
+                .unwrap()
+                .write_image_data(&[255; 64])
+                .unwrap();
         }
         let bytes = fs::metadata(&sprite).unwrap().len() + fs::metadata(&manifest).unwrap().len();
         for path in [&root, &manifest] {
@@ -1419,10 +1521,22 @@ mod tests {
 
     #[test]
     fn infers_kind_and_rejects_unknown_ext() {
-        assert_eq!(PushKind::infer_from_path(Path::new("game.cia")).unwrap(), PushKind::Cia);
-        assert_eq!(PushKind::infer_from_path(Path::new("rom.NDS")).unwrap(), PushKind::NdsRom);
-        assert_eq!(PushKind::infer_from_path(Path::new("cyber-berry.json")).unwrap(), PushKind::ThemeJson);
-        assert_eq!(PushKind::infer_from_path(Path::new("AENE.bmp")).unwrap(), PushKind::CoverBmp);
+        assert_eq!(
+            PushKind::infer_from_path(Path::new("game.cia")).unwrap(),
+            PushKind::Cia
+        );
+        assert_eq!(
+            PushKind::infer_from_path(Path::new("rom.NDS")).unwrap(),
+            PushKind::NdsRom
+        );
+        assert_eq!(
+            PushKind::infer_from_path(Path::new("cyber-berry.json")).unwrap(),
+            PushKind::ThemeJson
+        );
+        assert_eq!(
+            PushKind::infer_from_path(Path::new("AENE.bmp")).unwrap(),
+            PushKind::CoverBmp
+        );
         assert!(PushKind::infer_from_path(Path::new("bad.txt")).is_err());
     }
 
@@ -1493,7 +1607,8 @@ mod tests {
     fn loopback_tcp_push_v2_authenticates_accepts_and_verifies_sha256() {
         let td = TempDir::new().unwrap();
         let cia_path = td.path().join("HomebrewDemo.cia");
-        let payload: Vec<u8> = (0..150_000).map(|i| (i % 251) as u8).collect();
+        let mut payload = make_cia(0x000400000a0a0000);
+        payload.resize(150_000, 1);
         fs::write(&cia_path, &payload).unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1547,14 +1662,17 @@ mod tests {
         assert_eq!(report.server_ack, expected_ack);
         assert!(report.server_ack.starts_with("OK:"));
         assert_eq!(report.sha256_hex.len(), 64);
-        assert_eq!(progress_updates.last().copied().unwrap(), (150_000, 150_000));
+        assert_eq!(
+            progress_updates.last().copied().unwrap(),
+            (150_000, 150_000)
+        );
     }
 
     #[test]
     fn loopback_tcp_push_v2_propagates_decline_and_bad_hmac() {
         let td = TempDir::new().unwrap();
         let nds_path = td.path().join("Demo.nds");
-        fs::write(&nds_path, b"NDS_ROM_DATA").unwrap();
+        fs::write(&nds_path, make_nds(1)).unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1677,7 +1795,10 @@ mod tests {
         let reports = push_effect_pack_v2(&addr.to_string(), "123456", &fx_dir, |_, _| {}).unwrap();
         let (kinds, names) = handle.join().unwrap();
         assert_eq!(reports.len(), 2);
-        assert_eq!(kinds, vec![PushKind::EffectSprite as u8, PushKind::EffectJson as u8]);
+        assert_eq!(
+            kinds,
+            vec![PushKind::EffectSprite as u8, PushKind::EffectJson as u8]
+        );
         assert_eq!(names, vec!["starburst__star.png", "starburst.json"]);
     }
 
@@ -1689,7 +1810,7 @@ mod tests {
 
         let td = TempDir::new().unwrap();
         let nds_path = td.path().join("Demo.nds");
-        fs::write(&nds_path, b"NDS_DATA").unwrap();
+        fs::write(&nds_path, make_nds(1)).unwrap();
 
         // 1. Bare "OK" rejected
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1738,7 +1859,8 @@ mod tests {
             let fake_ack = format!("OK:{}", "00".repeat(32));
             sock.write_all(format!("{fake_ack}\n").as_bytes()).unwrap();
         });
-        let err2 = push_file_to_3ds(&addr2.to_string(), "123456", &nds_path, |_, _| {}).unwrap_err();
+        let err2 =
+            push_file_to_3ds(&addr2.to_string(), "123456", &nds_path, |_, _| {}).unwrap_err();
         handle2.join().unwrap();
         assert!(err2.contains("ACK authentication"));
     }
@@ -1865,7 +1987,8 @@ mod tests {
         fs::write(&cia, b"CIA_BYTES").unwrap();
         fs::write(&bridge, b"TWL_BRIDGE_BYTES").unwrap();
 
-        let rep = stage_aura_3ds_bundle_from_paths(&sd, Some(&dsx), Some(&cia), Some(&bridge)).unwrap();
+        let rep =
+            stage_aura_3ds_bundle_from_paths(&sd, Some(&dsx), Some(&cia), Some(&bridge)).unwrap();
         assert_eq!(rep.staged_3dsx_rel.as_deref(), Some("3ds/Aura/Aura.3dsx"));
         assert_eq!(rep.staged_cia_rel.as_deref(), Some("cias/Aura.cia"));
         assert_eq!(
@@ -1873,7 +1996,10 @@ mod tests {
             Some("_aura/AURA_TWL_BRIDGE.nds")
         );
         assert!(rep.sha256_verified);
-        assert_eq!(fs::read(sd.join("3ds/Aura/Aura.3dsx")).unwrap(), b"3DSX_BYTES");
+        assert_eq!(
+            fs::read(sd.join("3ds/Aura/Aura.3dsx")).unwrap(),
+            b"3DSX_BYTES"
+        );
         assert_eq!(fs::read(sd.join("cias/Aura.cia")).unwrap(), b"CIA_BYTES");
         assert_eq!(
             fs::read(sd.join("_aura/AURA_TWL_BRIDGE.nds")).unwrap(),
@@ -1885,7 +2011,7 @@ mod tests {
     fn p1_11_and_r2_11_accept_hmac_verifying_heartbeats_bounded_lines_and_unknown_commit() {
         let td = TempDir::new().unwrap();
         let nds_path = td.path().join("Demo.nds");
-        fs::write(&nds_path, b"NDS_HEARTBEAT_DATA").unwrap();
+        fs::write(&nds_path, make_nds(1)).unwrap();
 
         // 1. Bare unauthenticated ACCEPT\n MUST be rejected before streaming
         let listener1 = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1899,7 +2025,8 @@ mod tests {
             sock.read_exact(&mut name_buf).unwrap();
             sock.write_all(b"ACCEPT\n").unwrap();
         });
-        let err1 = push_file_to_3ds(&addr1.to_string(), "123456", &nds_path, |_, _| {}).unwrap_err();
+        let err1 =
+            push_file_to_3ds(&addr1.to_string(), "123456", &nds_path, |_, _| {}).unwrap_err();
         h1.join().unwrap();
         assert!(err1.contains("Tap-to-Accept authentication"));
 
@@ -1958,7 +2085,8 @@ mod tests {
             sock.write_all(b"VERIFYING\n").unwrap();
             drop(sock);
         });
-        let err3 = push_file_to_3ds(&addr3.to_string(), "123456", &nds_path, |_, _| {}).unwrap_err();
+        let err3 =
+            push_file_to_3ds(&addr3.to_string(), "123456", &nds_path, |_, _| {}).unwrap_err();
         h3.join().unwrap();
         assert!(err3.contains("UnknownCommit"));
 
@@ -1993,7 +2121,10 @@ mod tests {
         assert!(!err.is_empty());
 
         // Prior 3dsx MUST be rolled back intact, no partial bridge written, and .part sibling untouched
-        assert_eq!(fs::read(sd.join("3ds/Aura/Aura.3dsx")).unwrap(), b"OLD_3DSX");
+        assert_eq!(
+            fs::read(sd.join("3ds/Aura/Aura.3dsx")).unwrap(),
+            b"OLD_3DSX"
+        );
         assert_eq!(
             fs::read(sd.join("3ds/Aura/Aura.part")).unwrap(),
             b"KEEP_UNRELATED_PART"
@@ -2056,7 +2187,11 @@ mod tests {
 
         for rel in &refs {
             let full = ui_public.join(rel);
-            assert!(full.is_file(), "Missing UI static asset: {}", full.display());
+            assert!(
+                full.is_file(),
+                "Missing UI static asset: {}",
+                full.display()
+            );
             assert!(
                 fs::metadata(&full).unwrap().len() > 0,
                 "Empty UI static asset: {}",
@@ -2092,8 +2227,7 @@ mod tests {
         assert_eq!(st_unknown, AuraUpdateState::InstalledUnknownLocal);
 
         // 3. Staged matching files -> UpToDate
-        stage_aura_3ds_bundle_from_paths(sd.path(), Some(&dsx), Some(&cia), Some(&bridge))
-            .unwrap();
+        stage_aura_3ds_bundle_from_paths(sd.path(), Some(&dsx), Some(&cia), Some(&bridge)).unwrap();
         let (st_ok, _, outdated, dm, cm, bm) = evaluate_aura_sd_status_from_paths(
             sd.path(),
             Some(&dsx),

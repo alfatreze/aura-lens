@@ -291,4 +291,11 @@
   .review {display:grid;gap:12px}
   .app>small,footer span {color:var(--text-muted);font-size:13px}
   footer {border-top:1px solid var(--border-subtle);padding-top:14px}
+  @media(prefers-color-scheme:dark) {
+    .choice {color:var(--ink)}
+    .green {--tint:#18392e;--action:#a2e8c1}
+    .purple {--tint:#302c4b;--action:#c5bdff}
+    .orange {--tint:#432d20;--action:#ffc298}
+    .choice b {color:#121e1b}
+  }
 </style>

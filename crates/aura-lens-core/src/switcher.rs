@@ -476,7 +476,7 @@ pub fn inspect_switcher(card_path: &Path, target: DeviceTarget) -> Result<Switch
     }
 
     let boot_rel = boot_entry_rel_path(target);
-    let boot_abs = card_path.join(boot_rel);
+    let boot_abs = crate::verify::card_child(card_path, boot_rel)?;
     let mut switcher_installed = false;
     let mut switcher_size_bytes = None;
     let mut has_existing_non_switcher_boot = false;
@@ -494,10 +494,10 @@ pub fn inspect_switcher(card_path: &Path, target: DeviceTarget) -> Result<Switch
         }
     }
 
-    let has_pico_loader_runtime = card_path.join("_pico/picoLoader7.bin").is_file()
-        && card_path.join("_pico/picoLoader9.bin").is_file();
+    let has_pico_loader_runtime = crate::verify::card_child(card_path, "_pico/picoLoader7.bin")?.is_file()
+        && crate::verify::card_child(card_path, "_pico/picoLoader9.bin")?.is_file();
 
-    let cfg_path = card_path.join(SWITCHER_CONFIG_REL_PATH);
+    let cfg_path = crate::verify::card_child(card_path, SWITCHER_CONFIG_REL_PATH)?;
     let mut warnings = Vec::new();
     let mut config = if cfg_path.is_file() {
         let raw = fs::read_to_string(&cfg_path).map_err(|e| {
@@ -522,7 +522,7 @@ pub fn inspect_switcher(card_path: &Path, target: DeviceTarget) -> Result<Switch
     let mut shells = Vec::with_capacity(config.shells.len());
     for entry in &config.shells {
         let rel = entry.nds_path.trim_start_matches('/');
-        let abs = card_path.join(rel);
+        let abs = crate::verify::card_child(card_path, rel)?;
         let (file_exists, file_size_bytes) = if abs.is_file() {
             let sz = fs::metadata(&abs).ok().map(|m| m.len());
             (true, sz)
@@ -559,7 +559,7 @@ pub fn inspect_switcher(card_path: &Path, target: DeviceTarget) -> Result<Switch
         );
     }
 
-    if target == DeviceTarget::M3dsReal && !card_path.join("SYSTEM/g6dsload.eng").is_file() {
+    if target == DeviceTarget::M3dsReal && !crate::verify::card_child(card_path, "SYSTEM/g6dsload.eng")?.is_file() {
         warnings.push(
             "M3 DS Real boot shim (/SYSTEM/g6dsload.eng) is missing — M3 DS Real needs the Pico M3 boot shim to launch /_picoboot.nds."
                 .into(),

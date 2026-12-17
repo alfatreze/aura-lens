@@ -24,6 +24,7 @@ pub struct ScreenshotGalleryReport {
 pub struct ScreenshotPullReport {
     pub dest_dir: String,
     pub exported_pairs: usize,
+    pub failures: Vec<String>,
     pub png_files_written: usize,
 }
 
@@ -34,6 +35,9 @@ struct RgbaBuf {
 }
 
 fn decode_bmp(path: &Path) -> Result<RgbaBuf, String> {
+    if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() <= 8 * 1024 * 1024) {
+        return Err("Expected a regular BMP under 8 MiB.".into());
+    }
     let bytes =
         fs::read(path).map_err(|e| format!("Failed reading BMP {}: {e}", path.display()))?;
     if bytes.len() < 54 || &bytes[0..2] != b"BM" {
@@ -49,6 +53,9 @@ fn decode_bmp(path: &Path) -> Result<RgbaBuf, String> {
     }
     let width = w as u32;
     let height = h_signed.unsigned_abs();
+    if width > 2048 || height > 2048 {
+        return Err("Screenshot exceeds 2048 pixels per side.".into());
+    }
     let top_down = h_signed < 0;
     let row_stride = (((width as usize) * (bpp as usize) + 31) / 32) * 4;
     let mut rgba = vec![255u8; (width as usize) * (height as usize) * 4];
@@ -79,7 +86,8 @@ fn decode_bmp(path: &Path) -> Result<RgbaBuf, String> {
 }
 
 fn write_png(path: &Path, img: &RgbaBuf) -> Result<(), String> {
-    let f = File::create(path).map_err(|e| format!("Failed creating {}: {e}", path.display()))?;
+    let f =
+        File::create_new(path).map_err(|e| format!("Failed creating {}: {e}", path.display()))?;
     let mut enc = png::Encoder::new(f, img.width, img.height);
     enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Eight);
@@ -193,65 +201,73 @@ pub fn pull_screenshots_to_mac(
     let mut exported_pairs = 0usize;
     let mut png_files_written = 0usize;
 
+    let mut failures = Vec::new();
     for pair in &gallery.pairs {
-        let top_img = pair
-            .top_rel_path
-            .as_ref()
-            .map(|r| decode_bmp(&card_path.join(r)))
-            .transpose()?;
-        let bot_img = pair
-            .bot_rel_path
-            .as_ref()
-            .map(|r| decode_bmp(&card_path.join(r)))
-            .transpose()?;
+        let result = (|| -> Result<(), String> {
+            let top_img = pair
+                .top_rel_path
+                .as_ref()
+                .map(|r| decode_bmp(&crate::executor::resolve_confined_card_path(card_path, r)?))
+                .transpose()?;
+            let bot_img = pair
+                .bot_rel_path
+                .as_ref()
+                .map(|r| decode_bmp(&crate::executor::resolve_confined_card_path(card_path, r)?))
+                .transpose()?;
 
-        if let Some(ref t) = top_img {
-            write_png(&dest_dir.join(format!("{}_top.png", pair.stem)), t)?;
-            png_files_written += 1;
-        }
-        if let Some(ref b) = bot_img {
-            write_png(&dest_dir.join(format!("{}_bot.png", pair.stem)), b)?;
-            png_files_written += 1;
-        }
-
-        if let (Some(t), Some(b)) = (&top_img, &bot_img) {
-            let cw = t.width.max(b.width);
-            let ch = t.height + b.height + 8;
-            let mut dual = vec![0u8; (cw as usize) * (ch as usize) * 4];
-            for px in dual.chunks_exact_mut(4) {
-                px[0] = 18;
-                px[1] = 14;
-                px[2] = 28;
-                px[3] = 255;
+            if let Some(ref t) = top_img {
+                write_png(&dest_dir.join(format!("{}_top.png", pair.stem)), t)?;
+                png_files_written += 1;
             }
-            let blit = |canvas: &mut [u8], img: &RgbaBuf, ox: u32, oy: u32| {
-                for y in 0..img.height {
-                    for x in 0..img.width {
-                        let s = ((y * img.width + x) as usize) * 4;
-                        let d = (((oy + y) * cw + (ox + x)) as usize) * 4;
-                        canvas[d..d + 4].copy_from_slice(&img.rgba[s..s + 4]);
-                    }
-                }
-            };
-            blit(&mut dual, t, (cw - t.width) / 2, 0);
-            blit(&mut dual, b, (cw - b.width) / 2, t.height + 8);
-            write_png(
-                &dest_dir.join(format!("{}_dual.png", pair.stem)),
-                &RgbaBuf {
-                    width: cw,
-                    height: ch,
-                    rgba: dual,
-                },
-            )?;
-            png_files_written += 1;
-        }
+            if let Some(ref b) = bot_img {
+                write_png(&dest_dir.join(format!("{}_bot.png", pair.stem)), b)?;
+                png_files_written += 1;
+            }
 
-        if top_img.is_some() || bot_img.is_some() {
-            exported_pairs += 1;
+            if let (Some(t), Some(b)) = (&top_img, &bot_img) {
+                let cw = t.width.max(b.width);
+                let ch = t.height + b.height + 8;
+                let mut dual = vec![0u8; (cw as usize) * (ch as usize) * 4];
+                for px in dual.chunks_exact_mut(4) {
+                    px[0] = 18;
+                    px[1] = 14;
+                    px[2] = 28;
+                    px[3] = 255;
+                }
+                let blit = |canvas: &mut [u8], img: &RgbaBuf, ox: u32, oy: u32| {
+                    for y in 0..img.height {
+                        for x in 0..img.width {
+                            let s = ((y * img.width + x) as usize) * 4;
+                            let d = (((oy + y) * cw + (ox + x)) as usize) * 4;
+                            canvas[d..d + 4].copy_from_slice(&img.rgba[s..s + 4]);
+                        }
+                    }
+                };
+                blit(&mut dual, t, (cw - t.width) / 2, 0);
+                blit(&mut dual, b, (cw - b.width) / 2, t.height + 8);
+                write_png(
+                    &dest_dir.join(format!("{}_dual.png", pair.stem)),
+                    &RgbaBuf {
+                        width: cw,
+                        height: ch,
+                        rgba: dual,
+                    },
+                )?;
+                png_files_written += 1;
+            }
+
+            if top_img.is_some() || bot_img.is_some() {
+                exported_pairs += 1;
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            failures.push(format!("{} — {error}", pair.stem));
         }
     }
 
     Ok(ScreenshotPullReport {
+        failures,
         dest_dir: dest_dir.display().to_string(),
         exported_pairs,
         png_files_written,
@@ -299,7 +315,10 @@ mod tests {
         assert_eq!(gallery.pairs[0].stem, "bot_0001");
 
         let dest = TempDir::new().unwrap();
+        fs::write(ss_dir.join("bad_0002_top.bmp"), b"BROKEN").unwrap();
         let pulled = pull_screenshots_to_mac(card.path(), dest.path()).unwrap();
+        assert_eq!(pulled.failures.len(), 1);
+        assert!(pulled.failures[0].contains("bad_0002"));
         assert_eq!(pulled.exported_pairs, 1);
         assert_eq!(pulled.png_files_written, 3);
         assert!(dest.path().join("bot_0001_top.png").is_file());

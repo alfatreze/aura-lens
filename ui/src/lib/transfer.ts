@@ -10,11 +10,11 @@ export function receiverAddress(raw: string): string | null {
   if (!match) return null;
   const host = match[1];
   const port = Number(match[2] ?? 5000);
-  if (port < 1 || port > 65535 || host.length > 253) return null;
+  if (port < 1024 || port > 65535) return null;
   const parts = host.split('.');
-  if (/^[0-9.]+$/.test(host)) {
-    if (parts.length !== 4 || parts.some(p => !/^(0|[1-9]\d{0,2})$/.test(p) || +p > 255)) return null;
-  } else if (parts.some(p => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(p))) return null;
+  if (parts.length !== 4 || parts.some(p => !/^(0|[1-9]\d{0,2})$/.test(p) || +p > 255)) return null;
+  const [a,b] = parts.map(Number);
+  if (!(a===10 || a===172 && b>=16 && b<=31 || a===192 && b===168 || a===169 && b===254)) return null;
   return host + ':' + port;
 }
 

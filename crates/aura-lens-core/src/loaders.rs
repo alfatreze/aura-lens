@@ -337,8 +337,8 @@ struct ReadPairResult {
 fn read_loader_pair(dir: &Path, label: &str) -> ReadPairResult {
     let p9 = dir.join("picoLoader9.bin");
     let p7 = dir.join("picoLoader7.bin");
-    let has_9 = p9.is_file();
-    let has_7 = p7.is_file();
+    let has_9 = p9.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() <= PLOAD_MAX_ARM9_SIZE);
+    let has_7 = p7.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() <= PLOAD_MAX_ARM7_SIZE);
 
     if !has_9 || !has_7 {
         return ReadPairResult {
@@ -426,9 +426,9 @@ pub fn inspect_pico_loaders(card_path: &Path) -> Result<PicoLoaderInventory, Cor
     }
 
     let mut warnings = Vec::new();
-    if card_path.join(PICO_BACKUP_DIR_REL).exists()
-        || card_path.join(PICO_SWAP_JOURNAL_REL).is_file()
-        || card_path.join(PICO_TX_DIR_REL).exists()
+    if crate::verify::card_child(card_path, PICO_BACKUP_DIR_REL)?.exists()
+        || crate::verify::card_child(card_path, PICO_SWAP_JOURNAL_REL)?.is_file()
+        || crate::verify::card_child(card_path, PICO_TX_DIR_REL)?.exists()
     {
         warnings.push(
             "Interrupted Pico-Loader swap detected (_lumen/.pico_swap.json or .pico_tx present). Re-run loader switch to recover cleanly."
@@ -436,7 +436,7 @@ pub fn inspect_pico_loaders(card_path: &Path) -> Result<PicoLoaderInventory, Cor
         );
     }
 
-    let active_dir = card_path.join(PICO_ACTIVE_DIR_REL);
+    let active_dir = crate::verify::card_child(card_path, PICO_ACTIVE_DIR_REL)?;
     let active_read = read_loader_pair(&active_dir, "/_pico");
     if let Some(w) = active_read.warning {
         warnings.push(w);
@@ -464,7 +464,7 @@ pub fn inspect_pico_loaders(card_path: &Path) -> Result<PicoLoaderInventory, Cor
         }
     }
 
-    let loaders_root = card_path.join(LUMEN_LOADERS_DIR_REL);
+    let loaders_root = crate::verify::card_child(card_path, LUMEN_LOADERS_DIR_REL)?;
     let mut ordered_ids: Vec<String> = BUILTIN_LOADER_META
         .iter()
         .map(|m| m.id.to_string())
@@ -497,7 +497,7 @@ pub fn inspect_pico_loaders(card_path: &Path) -> Result<PicoLoaderInventory, Cor
 
     for id in ordered_ids {
         let (name, family, recommended, experimental_warning) = meta_for_pack_id(&id);
-        let pack_dir = loaders_root.join(&id);
+        let pack_dir = crate::verify::card_child(card_path, &format!("{LUMEN_LOADERS_DIR_REL}/{id}"))?;
         let pair = read_loader_pair(&pack_dir, &format!("/{LUMEN_LOADERS_DIR_REL}/{id}"));
         if let Some(w) = pair.warning {
             warnings.push(w);

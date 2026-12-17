@@ -1,5 +1,5 @@
 use crate::error::{CoreError, ErrorCode};
-use crate::inspect::{AppCategory, inspect_card};
+use crate::inspect::{AppCategory, dir_size_bytes, inspect_card};
 use crate::verify::validate_rel_path;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,6 +10,33 @@ use std::path::Path;
 const MAX_SCAN_ENTRIES: usize = 8_000;
 const MAX_SCAN_DEPTH: usize = 6;
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
+
+/// A title folder may be a save-only remnant after uninstalling a CIA.
+pub fn installed_app(title_dir: &Path) -> bool {
+    let content = title_dir.join("content");
+    if ![title_dir, &content].iter().all(|dir| fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())) {
+        return false;
+    }
+    fs::read_dir(content).is_ok_and(|entries| entries.flatten().any(|entry| {
+        entry.path().extension().is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+            && entry.file_type().is_ok_and(|kind| kind.is_file())
+            && entry.metadata().is_ok_and(|meta| meta.len() > 0)
+    }))
+}
+
+#[cfg(test)]
+#[test]
+fn distinguishes_installed_app_from_save_only_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let title = root.path().join("00040000/0f800100");
+    fs::create_dir_all(title.join("data")).unwrap();
+    assert!(!installed_app(&title));
+    fs::create_dir_all(title.join("content")).unwrap();
+    fs::write(title.join("content/00000000.app"), []).unwrap();
+    assert!(!installed_app(&title));
+    fs::write(title.join("content/00000000.APP"), b"content").unwrap();
+    assert!(installed_app(&title));
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GameEntry {
@@ -245,33 +272,6 @@ fn read_nds_internal_title(path: &Path) -> Option<String> {
     } else {
         Some(title.to_string())
     }
-}
-
-fn dir_size_bytes(path: &Path) -> u64 {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return 0;
-    };
-    if meta.file_type().is_symlink() {
-        return 0;
-    }
-    if meta.is_file() {
-        return meta.len();
-    }
-    if !meta.is_dir() {
-        return 0;
-    }
-    let mut total = 0u64;
-    let Ok(entries) = fs::read_dir(path) else {
-        return 0;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with("._") || name == ".DS_Store" {
-            continue;
-        }
-        total = total.saturating_add(dir_size_bytes(&entry.path()));
-    }
-    total
 }
 
 fn normalize_bool_value(val: &str) -> String {
@@ -648,7 +648,7 @@ pub fn browse_card(root: &Path) -> Result<CardInventory, CoreError> {
                     let low = entry.file_name().to_string_lossy().into_owned();
                     if low.len() == 8
                         && low.bytes().all(|b| b.is_ascii_hexdigit())
-                        && entry.file_type().is_ok_and(|t| t.is_dir())
+                        && installed_app(&entry.path())
                     {
                         installed_paths
                             .entry(low.to_ascii_lowercase())

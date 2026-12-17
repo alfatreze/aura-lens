@@ -1,4 +1,5 @@
-use std::process::Command;
+use sha2::{Digest, Sha256};
+use std::{fs, process::Command};
 
 fn git(dir: &str, args: &[&str]) -> Option<String> {
     let output = Command::new("git")
@@ -28,17 +29,86 @@ fn revision(dir: &str) -> String {
     {
         println!("cargo:rerun-if-changed={path}");
     }
-    git(dir, &["rev-parse", "--short=12", "HEAD"])
-        .filter(|s| s.len() == 12 && s.bytes().all(|c| c.is_ascii_hexdigit()))
-        .unwrap_or_else(|| "unknown".into())
+    if let Some(index) = git_path("index") {
+        println!("cargo:rerun-if-changed={index}");
+    }
+    let Some(commit) = git(dir, &["rev-parse", "HEAD"])
+        .filter(|s| s.len() >= 12 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+    else {
+        return "unknown".into();
+    };
+    let dirty = if git(dir, &["--no-optional-locks", "status", "--porcelain"])
+        .is_some_and(|s| s.is_empty())
+    {
+        ""
+    } else {
+        "-dirty"
+    };
+    format!("{}{dirty}", &commit[..12])
+}
+
+fn verify_resources() -> String {
+    let inventory: serde_json::Value = serde_json::from_slice(
+        &fs::read("../packs/PROVENANCE.json").expect("Missing ARM manifest"),
+    )
+    .expect("Invalid ARM manifest");
+    let rows = inventory["embeddedBinaries"].as_array().unwrap();
+    let mut revision = None;
+    for name in [
+        "Aura.3dsx",
+        "Aura.cia",
+        "AURA_TWL_BRIDGE.nds",
+        "AuraProbe.nds",
+        "LAUNCHER.nds",
+    ] {
+        let path = format!("ds/{name}");
+        let mut entries = rows.iter().filter(|r| r["path"] == path);
+        let row = entries
+            .next()
+            .unwrap_or_else(|| panic!("Missing manifest entry for {name}"));
+        assert!(
+            entries.next().is_none(),
+            "Duplicate ARM manifest entry for {name}"
+        );
+        let data = fs::read(format!("../packs/{path}"))
+            .unwrap_or_else(|_| panic!("Missing resource {name}"));
+        let hash = format!("{:x}", Sha256::digest(&data));
+        assert_eq!(row["sha256"], hash, "Incorrect digest for {name}");
+        assert_eq!(row["sizeBytes"], data.len(), "Incorrect length for {name}");
+        if name == "Aura.3dsx" {
+            let source = row["sourceRevision"].as_str().unwrap();
+            let id = source.trim_end_matches("-dirty");
+            assert!(id.len() == 40 && id.bytes().all(|c| c.is_ascii_hexdigit()));
+            let dirty = if source.ends_with("-dirty")
+                || row["coreRevision"]
+                    .as_str()
+                    .is_some_and(|s| s.ends_with("-dirty"))
+            {
+                "-dirty"
+            } else {
+                ""
+            };
+            revision = Some(format!("{}{dirty}@{}", &id[..12], &hash[..12]));
+        }
+    }
+    revision.unwrap()
 }
 
 fn main() {
     println!("cargo:rustc-env=AURA_LENS_REVISION={}", revision("."));
-    println!(
-        "cargo:rustc-env=AURA_DS_REVISION={}",
-        revision("../../aura")
-    );
-    println!("cargo:rerun-if-changed=src");
+    println!("cargo:rustc-env=AURA_DS_REVISION={}", verify_resources());
+    for path in [
+        "src",
+        "../crates",
+        "../packs",
+        "../ui/src",
+        "../scripts",
+        "../NOTICE",
+        "../Cargo.lock",
+        "tauri.conf.json",
+        "tauri.dev.conf.json",
+    ] {
+        println!("cargo:rerun-if-changed={path}");
+    }
     tauri_build::build()
 }

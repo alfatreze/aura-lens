@@ -1,4 +1,14 @@
-import { invoke } from '@tauri-apps/api/core';
+import { invoke as nativeInvoke } from '@tauri-apps/api/core';
+
+export async function invoke<T>(command:string, args?:Record<string,unknown>):Promise<T>{
+  try {return await nativeInvoke<T>(command,args)}
+  catch(e) {
+    if(String(e).includes('UNRESOLVED_SD_JOB') && typeof window!=='undefined'){
+      window.dispatchEvent(new CustomEvent('lens:pending-job',{detail:args?.cardPath??args?.path}));
+    }
+    throw e;
+  }
+}
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-dialog';
 import {
@@ -119,6 +129,7 @@ export async function stageLocalUf2(localPath: string): Promise<ResolvedArtifact
 export async function inspectCard(
   cardPath: string,
   targetOverride?: DeviceTarget | null,
+  expectedToken?: string,
 ): Promise<CardReport> {
   if (!isTauriRuntime()) {
     const volume = MOCK_VOLUMES.find(v => v.path === cardPath);
@@ -140,7 +151,7 @@ export async function inspectCard(
     };
   }
   return invoke<CardReport>('inspect_card', {
-    cardPath,
+    cardPath, expectedToken,
     targetOverride: targetOverride && targetOverride !== 'unknown' ? targetOverride : null,
   });
 }
@@ -235,9 +246,9 @@ export async function runExecutePlan(
   });
 }
 
-export async function ejectVolume(path: string): Promise<string> {
+export async function ejectVolume(path: string,expectedToken?:string): Promise<string> {
   if (!isTauriRuntime()) return `Safely ejected ${path} (mock)`;
-  return invoke<string>('eject_volume', { path });
+  return invoke<string>('eject_volume', { path,expectedToken });
 }
 
 export async function getActiveVolumeJob(
@@ -791,8 +802,8 @@ let mockActive3dsOwners: ActiveSaveOwnerRecord[] = [
   },
 ];
 
-let mockQuarantinedSaves: QuarantinedSaveEntry[] = [];
-let mockPendingQuarantineReconcile: PendingQuarantineReconcileEntry[] = [];
+const mockQuarantinedSaves: QuarantinedSaveEntry[] = [];
+const mockPendingQuarantineReconcile: PendingQuarantineReconcileEntry[] = [];
 
 function buildMockProfilesInventory(cardPath: string): ProfilesInventory {
   return {
@@ -943,30 +954,28 @@ export async function transferProfileDsSave(
   });
 }
 
-export async function resolveQuarantinedSave(
-  cardPath: string,
-  quarantineDirName: string,
-  assignedUid: string,
-): Promise<ProfilesInventory> {
-  if (!isTauriRuntime()) {
-    const entry = mockQuarantinedSaves.find((q) => q.dirName === quarantineDirName);
-    if (!entry) {
-      throw new Error(`Quarantined save not found: ${quarantineDirName}`);
-    }
-    mockPendingQuarantineReconcile = [
-      ...mockPendingQuarantineReconcile.filter((r) => r.titleIdHex !== entry.titleIdHex),
-      {
-        titleIdHex: entry.titleIdHex,
-        assignedUid,
-        sha256: '4f8d2b1c9e70a3126b44d19f22c8103a8b55d601e4a7f90c231b00aa12345678',
-        quarantineDir: `/_aura/profiles/.quarantine/${quarantineDirName}`,
-      },
-    ];
-    return buildMockProfilesInventory(cardPath);
+export async function supportSnapshot(path: string | null, history: boolean): Promise<import('./support').Snapshot> {
+  if (isTauriRuntime()) return invoke('support_snapshot', { path, history });
+  // Browser fixtures cannot inspect cards or obtain private desktop logs.
+  return {
+    version: 'preview', channel: 'preview', revision: 'offline',
+    aura_source_revision: null, os: 'browser', arch: 'unknown',
+    session: history ? [] : null, card: null,
+  };
+}
+
+export async function saveSupportFile(report: string | null): Promise<boolean> {
+  if (isTauriRuntime()) return invoke('save_support_file', { report });
+  if (report === null) throw new Error('Save the test app from Aura Lens on your Mac.');
+  if (typeof document === 'undefined') throw new Error('Open the report in a browser to save it.');
+  const url = URL.createObjectURL(new Blob([report], { type: 'application/json' }));
+  try {
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `Aura-report-${Date.now()}.json`;
+    link.click();
+    return true;
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
-  return invoke<ProfilesInventory>('resolve_quarantined_save', {
-    cardPath,
-    quarantineDirName,
-    assignedUid,
-  });
 }

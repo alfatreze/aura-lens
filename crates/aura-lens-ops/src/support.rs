@@ -15,12 +15,21 @@ pub struct CardFacts {
 #[derive(Default, Serialize, Debug)]
 struct Events {
     status: &'static str,
+    boot: Option<&'static str>,
     recent: Vec<&'static str>,
     warnings: usize,
     errors: usize,
 }
 
 const AURA: &[&str] = &[
+    "AURA.boot_n3ds",
+    "AURA.boot_o3ds",
+    "DS1.path_invalid",
+    "DS1.save_probe_failed",
+    "DS1.binding_failed",
+    "DS1.legacy_probe_failed",
+    "DS1.migration_failed",
+    "DS1.ini_failed",
     "DS1.slot_selected",
     "DS1.slot_changed",
     "DS1.sd_selected",
@@ -36,6 +45,9 @@ const AURA: &[&str] = &[
     "DS1.bridge_armed",
 ];
 const BRIDGE: &[&str] = &[
+    "DS1.boot",
+    "DS1.request_expired",
+    "DS1.request_invalid",
     "DS1.request",
     "DS1.claim_failed",
     "DS1.bootstrap_invalid",
@@ -65,7 +77,21 @@ fn events(root: &Path, rel: &str, bridge: bool) -> Events {
     if !meta.is_file() || meta.len() > 128 * 1024 {
         return result;
     }
-    let Ok(f) = fs::File::open(path) else {
+    let mut options = fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+    }
+    let Ok(f) = options.open(path) else {
+        return result;
+    };
+    if !f
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.len() <= 128 * 1024)
+    {
         return result;
     };
     let mut bytes = Vec::new();
@@ -88,6 +114,22 @@ fn events(root: &Path, rel: &str, bridge: bool) -> Events {
             line.strip_prefix(b"[INFO] ")
         };
         if let Some(code) = allowed.iter().find(|code| Some(code.as_bytes()) == message) {
+            if matches!(*code, "DS1.boot" | "AURA.boot_n3ds" | "AURA.boot_o3ds") {
+                // Older runs can include an already-resolved error.
+                result.recent.clear();
+                result.boot = Some(*code);
+                result.errors = 0;
+                result.warnings = 0;
+            }
+            if bridge
+                && (code.ends_with("_failed")
+                    || matches!(
+                        *code,
+                        "DS1.bootstrap_invalid" | "DS1.request_expired" | "DS1.request_invalid"
+                    ))
+            {
+                result.errors += 1;
+            }
             if result.recent.len() == 16 {
                 result.recent.remove(0);
             }
@@ -112,8 +154,8 @@ pub fn inspect(root: &Path) -> Result<CardFacts, String> {
         ),
         ("bootstrap", "_nds/nds-bootstrap-release.nds"),
         ("save_size_table", "_aura/ds/ROMList.h"),
-        ("bridge_loader7", "_aura/ds/picoLoader7.bin"),
-        ("bridge_loader9", "_aura/ds/picoLoader9.bin"),
+        ("bridge_loader7", "_aura/picoLoader7.bin"),
+        ("bridge_loader9", "_aura/picoLoader9.bin"),
         ("cart_loader7", "_pico/picoLoader7.bin"),
         ("cart_loader9", "_pico/picoLoader9.bin"),
         ("picoboot", "_picoboot.nds"),
@@ -171,6 +213,23 @@ mod tests {
             assert!(!report.contains(secret));
         }
     }
+    #[test]
+    fn only_counts_recognized_bridge_failures_in_the_last_run() {
+        let t = tempfile::tempdir().unwrap();
+        let log = t.path().join("test");
+        fs::write(&log, b"[TWL] DS1.handoff_failed\n[TWL] DS1.boot\n[TWL] DS1.bootstrap_invalid\n[TWL] DS1.stage_failed\n[TWL] DS1.secret_failed\n[TWL] DS1.handoff_failed\n").unwrap();
+        let data = events(t.path(), "test", true);
+        assert_eq!(data.errors, 3);
+        assert_eq!(data.boot, Some("DS1.boot"));
+        assert!(!data.recent.contains(&"DS1.secret_failed"));
+        fs::write(log,b"[INFO] AURA.boot_o3ds\n[ERR] secret\n[INFO] AURA.boot_n3ds\n[WARN] DS1.binding_failed\n").unwrap();
+        let data = events(t.path(), "test", false);
+        assert_eq!(data.errors, 0);
+        assert_eq!(data.warnings, 1);
+        assert_eq!(data.boot, Some("AURA.boot_n3ds"));
+        assert_eq!(data.recent, ["AURA.boot_n3ds", "DS1.binding_failed"]);
+    }
+
     #[test]
     fn log_evidence_is_bounded() {
         let t = tempfile::tempdir().unwrap();

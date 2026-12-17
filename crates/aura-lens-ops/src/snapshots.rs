@@ -25,6 +25,19 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(io)
 }
 
+// Publish the verified save directory first. A manifest without a directory
+// blocks recovery on Aura. A failed second rename must leave the source intact.
+fn publish(stage: &Path, target: &Path, temp_meta: &Path, dest_meta: &Path) -> Result<(), String> {
+    fs::rename(stage, target).map_err(io)?;
+    if let Err(e) = fs::rename(temp_meta, dest_meta) {
+        fs::rename(target, stage).map_err(|rollback| {
+            format!("The copied save needs recovery. Its source is safe. {e} (rollback failed: {rollback})")
+        })?;
+        return Err(io(e));
+    }
+    Ok(())
+}
+
 pub fn transfer(
     root: &Path,
     from: &str,
@@ -98,6 +111,7 @@ pub fn transfer(
     for base in [&src, &dst] {
         for suffix in [
             ".bak",
+            ".part",
             ".incoming",
             ".meta.json.bak",
             ".bak.meta.json",
@@ -158,11 +172,7 @@ pub fn transfer(
         }
         absent(&dst)?;
         absent(&format!("{dst}.meta.json"))?;
-        fs::rename(&temp_meta, &dest_meta).map_err(io)?;
-        if let Err(e) = fs::rename(&stage, &target) {
-            let _ = fs::rename(&dest_meta, &temp_meta);
-            return Err(io(e));
-        }
+        publish(&stage, &target, &temp_meta, &dest_meta)?;
         if collect_3ds_save_tree(&target).map_err(|e| e.message)?.1 != digest
             || fs::read(&dest_meta).map_err(io)? != bytes
         {
@@ -203,6 +213,18 @@ mod tests {
     use super::*;
     use crate::profiles::create_profile;
     #[test]
+    fn failed_manifest_publish_rolls_back_directory() {
+        let t = tempfile::tempdir().unwrap();
+        let stage = t.path().join("stage");
+        let target = t.path().join("target");
+        let meta = t.path().join("target.meta.json");
+        fs::create_dir(&stage).unwrap();
+        fs::write(stage.join("save"), b"progress").unwrap();
+        assert!(publish(&stage, &target, &t.path().join("missing"), &meta).is_err());
+        assert_eq!(fs::read(stage.join("save")).unwrap(), b"progress");
+        assert!(!target.exists() && !meta.exists());
+    }
+    #[test]
     fn v2_snapshot_transfer_preserves_live_ownership_and_archives_move() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -234,6 +256,11 @@ mod tests {
         fs::write(src.join("progress"), b"edit").unwrap();
         assert!(transfer(root, "owner001", a, id, false).is_err());
         fs::write(src.join("progress"), b"data").unwrap();
+        let incomplete = slot(a).with_extension("part");
+        fs::create_dir(&incomplete).unwrap();
+        assert!(transfer(root, "owner001", a, id, false).is_err());
+        assert!(incomplete.exists() && !slot(a).exists());
+        fs::remove_dir(incomplete).unwrap();
         transfer(root, "owner001", a, id, false).unwrap();
         assert!(transfer(root, "owner001", a, id, false).is_err());
         assert!(transfer(root, a, "owner001", id, false).is_err());

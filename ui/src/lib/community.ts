@@ -7,7 +7,7 @@ export interface Listing {
   systems:string[]; categories:string[]; ids:number[]; version:string; repo:string; files:string[]; page:string;
 }
 export interface Release {
-  token:string; path:string; version:string; sha:string; published_hash:boolean;
+  token:string; path:string; version:string; sha:string; published_hash:boolean; recovery?:boolean;
   size:number; same:boolean; replacing:boolean; repo:string;
 }
 export const essentials = [
@@ -23,9 +23,9 @@ const systemOf = (file:string) => file.endsWith('.nds')?'DS':'3DS';
 export type Presence={id:string;installed:number[];files:string[];menu:boolean};
 export const requirement=(a:Listing,f:string)=>a.requirements?.[f]||(f.endsWith('.nds')?'ds':a.hardware??'3ds');
 export function compatible(rule:string,model:string){
-  return rule==='ds'||rule==='3ds'&&model!=='ds'||rule==='new'&&model==='new3ds'||rule==='old'&&model==='old3ds';
+  return rule==='ds'||(rule==='3ds'||rule==='dsi')&&model!=='ds'||rule==='new'&&model==='new3ds'||rule==='old'&&model==='old3ds';
 }
-export const platformName=(rule:string)=>rule==='new'?'New 3DS only':rule==='old'?'Original 3DS only':rule==='ds'?'DS':'3DS';
+export const platformName=(rule:string)=>rule==='new'?'New 3DS only':rule==='old'?'Original 3DS only':rule==='dsi'?'DSi mode required':rule==='ds'?'DS':'3DS';
 export function community(rows:Listing[],report:Pick<CardReport,'target'|'installed_modern_titles'>,inventory:CardInventory|null,presence:Presence|null=null) {
   const consoleSD=report.target==='nintendo_3ds';
   const installed=new Set(presence?.installed??Object.keys(inventory?.installed_paths??{}).map(id=>Number.parseInt(id,16)));
@@ -45,7 +45,7 @@ export function community(rows:Listing[],report:Pick<CardReport,'target'|'instal
     const key=consoleSD?essentials.findIndex(([slug])=>slug===entry.slug):-1;
     const [,title,description]=essentials[key]??['',entry.title,entry.description];
     const files=entry.files.filter(f=>entry.systems.includes(systemOf(f)) && (consoleSD||systemOf(f)==='DS'));
-    const home=consoleSD && ((!presence && key>=0 && report.installed_modern_titles.includes(title)) || entry.ids.some(id=>installed.has(id*256)));
+    const home=consoleSD && (((!presence || !entry.ids.length) && key>=0 && report.installed_modern_titles.includes(title)) || entry.ids.some(id=>installed.has(id*256)));
     const homeIcon=items.find(i=>i.kind==='installed' && i.icon && (i.name===title || entry.ids.some(id=>Number.parseInt(i.id.slice(-8),16)===id*256)))?.icon;
     const paths=local.filter(i=>{
       const exe=inventory?.media?.[i.path]?.executable||i.path;

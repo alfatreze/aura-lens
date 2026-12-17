@@ -37,7 +37,7 @@ export const MOCK_VOLUMES: VolumeInfo[] = [
     ['ARCHIVE', 'unknown', 16, 7, 'usb_storage'],
     ['EXTERNAL', 'unknown', 3726, 950, 'external_drive'],
   ] as const).map(([name, detected_target, total, free, media_kind]) => ({
-    name, media_kind, path: `/Volumes/${name}-MOCK`, detected_target,
+    name, media_kind, setup_eligible: name === 'UNTITLED', path: `/Volumes/${name}-MOCK`, detected_target,
     total_bytes: total * 2 ** 30, available_bytes: free * 2 ** 30,
     is_removable: media_kind !== 'external_drive', has_3ds_markers: false,
   })),

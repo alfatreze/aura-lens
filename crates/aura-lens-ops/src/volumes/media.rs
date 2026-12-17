@@ -21,7 +21,7 @@ impl MediaKind {
     pub(super) fn fixed_drive(self) -> bool {
         matches!(
             self,
-            Self::Nvme | Self::Ssd | Self::HardDrive | Self::ExternalDrive
+            Self::Unknown | Self::Nvme | Self::Ssd | Self::HardDrive | Self::ExternalDrive
         )
     }
 }
@@ -109,7 +109,7 @@ fn classify(registry: &str, mounts: &str) -> BTreeMap<PathBuf, MediaKind> {
             MediaKind::UsbStorage
         } else if location == Some("External") && removable == Some("No") {
             MediaKind::ExternalDrive
-        } else if bus == Some("USB") {
+        } else if bus == Some("USB") && removable == Some("Yes") {
             MediaKind::UsbStorage
         } else {
             MediaKind::Unknown
@@ -126,11 +126,17 @@ fn classify(registry: &str, mounts: &str) -> BTreeMap<PathBuf, MediaKind> {
         .lines()
         .filter_map(|line| {
             let (disk, rest) = line.strip_prefix("/dev/")?.split_once(" on ")?;
-            let (mount, _) = rest.rsplit_once(" (")?;
+            let (mount, attrs) = rest.rsplit_once(" (")?;
             if !mount.starts_with("/Volumes/") {
                 return None;
             }
-            Some((PathBuf::from(mount), *disks.get(disk)?))
+            let kind = *disks.get(disk)?;
+            if !kind.fixed_drive()
+                && !matches!(attrs.split([',', ')']).next(), Some("msdos" | "exfat"))
+            {
+                return None;
+            }
+            Some((PathBuf::from(mount), kind))
         })
         .collect()
 }
@@ -167,6 +173,10 @@ mod tests {
         );
         assert_eq!(found[Path::new("/Volumes/SSD")], MediaKind::Sd);
         assert!(classify("", mounts).is_empty());
+        for fs in ["apfs", "hfs", "smbfs", "nfs", "webdav"] {
+            let mount = format!("/dev/disk5s1 on /Volumes/Unknown ({fs}, local)");
+            assert!(classify(registry, &mount).is_empty());
+        }
         let reader = classify(&registry.replace("ASM246X", "SD/MMC Card Reader"), mounts);
         assert_eq!(reader[Path::new("/Volumes/SD Card")], MediaKind::UsbStorage);
     }

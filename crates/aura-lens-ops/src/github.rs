@@ -7,7 +7,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -163,6 +163,31 @@ pub async fn fetch_latest_3ds_cfw_tags() -> (Option<String>, Option<String>) {
     (luma_tag, gm9_tag)
 }
 
+const UNKNOWN_SIZE_LIMIT: u64 = 128 << 20;
+const MAX_ARTIFACT_BYTES: u64 = 512 << 20;
+
+fn download_limit(expected_size: Option<u64>) -> Result<u64,String> {
+    match expected_size {
+        Some(size @ 1..=MAX_ARTIFACT_BYTES) => Ok(size),
+        Some(_) => Err("Invalid or oversized software package.".into()),
+        None => Ok(UNKNOWN_SIZE_LIMIT),
+    }
+}
+
+async fn bounded_response(mut response: reqwest::Response, limit:u64) -> Result<Vec<u8>,String> {
+    if response.content_length().is_some_and(|n| n > limit) {
+        return Err("Download exceeds the allowed size.".into());
+    }
+    let mut bytes=Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e|format!("Download interrupted: {e}"))? {
+        if chunk.len() as u64 > limit - bytes.len() as u64 {
+            return Err("Download exceeds the allowed size.".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 pub(crate) async fn fetch_latest_release(client: &Client, repo: &str) -> Result<GithubRelease, String> {
     let url = format!("https://api.github.com/repos/{repo}/releases/latest");
     validate_github_url(&url)?;
@@ -175,8 +200,7 @@ pub(crate) async fn fetch_latest_release(client: &Client, repo: &str) -> Result<
     if !resp.status().is_success() {
         return Err(format!("GitHub API returned {} for {repo}", resp.status()));
     }
-    resp.json::<GithubRelease>()
-        .await
+    serde_json::from_slice::<GithubRelease>(&bounded_response(resp,4 << 20).await?)
         .map_err(|e| format!("Invalid JSON from {repo}: {e}"))
 }
 
@@ -200,8 +224,12 @@ pub fn verify_cached_artifact_file(
             dest_file.display()
         ));
     }
-    let existing = fs::read(dest_file)
+    let limit = download_limit(expected_size)?;
+    if meta.len() > limit { return Err("Cached artifact exceeds the allowed size.".into()); }
+    let mut existing = Vec::new();
+    File::open(dest_file).and_then(|f| f.take(limit+1).read_to_end(&mut existing))
         .map_err(|e| format!("Failed reading cached {}: {e}", dest_file.display()))?;
+    if existing.len() as u64 > limit {return Err("Cached artifact exceeds the allowed size.".into());}
     if existing.is_empty() {
         return Err(format!("Cached artifact {} is empty.", dest_file.display()));
     }
@@ -245,7 +273,7 @@ pub fn verify_cached_artifact_file(
             ));
         }
         Ok(sc_meta) => {
-            if sc_meta.file_type().is_symlink() || !sc_meta.is_file() {
+            if sc_meta.file_type().is_symlink() || !sc_meta.is_file() || sc_meta.len() > 1024 {
                 return Err(format!(
                     "Cache SHA sidecar {} is not a regular file.",
                     sidecar.display()
@@ -308,6 +336,27 @@ pub(crate) async fn download_and_cache_verified(
     expected_sha256: Option<&str>,
 ) -> Result<ResolvedArtifact, String> {
     let url = validate_github_url(download_url)?;
+    // No automatic downloads from unresolved flashcart mirrors. Apply the same
+    // policy before reusing a cache entry from an older Lens version.
+    let provenance: serde_json::Value =
+        serde_json::from_str(include_str!("../../../packs/PROVENANCE.json"))
+            .map_err(|_| "Cannot verify package provenance.")?;
+    let unreviewed = provenance["externalDownloads"]
+        .as_array()
+        .ok_or("Missing package provenance.")?
+        .iter()
+        .filter(|entry| entry["provenanceStatus"] == "review-required")
+        .any(|entry| {
+            entry["artifactIds"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|v| v == id))
+        });
+    if unreviewed
+        || matches!(url.host_str(), Some("archive.flashcarts.net" | "mirrors.flashcarts.net"))
+        || url.path().to_ascii_lowercase().starts_with("/sanrax/ysmenu-custom-packages/")
+    {
+        return Err("Automatic download unavailable while this package’s origin and license are under review.".into());
+    }
     let safe_tag: String = version_tag
         .chars()
         .map(|c| {
@@ -318,10 +367,18 @@ pub(crate) async fn download_and_cache_verified(
             }
         })
         .collect();
-    let dest_dir = cache_dir.join(id).join(&safe_tag);
+    download_limit(expected_size)?;
+    for segment in [id, &safe_tag, filename] {
+        if segment.contains('/') || segment.trim()!=segment {
+            return Err("Invalid software cache path.".into());
+        }
+        aura_lens_core::validate_rel_path(segment).map_err(|e| e.message)?;
+    }
+    fs::create_dir_all(cache_dir).map_err(|e|e.to_string())?;
+    let dest_file = crate::executor::resolve_confined_card_path(cache_dir,&format!("{id}/{safe_tag}/{filename}"))?;
+    let dest_dir = dest_file.parent().ok_or("Missing cache folder.")?;
     fs::create_dir_all(&dest_dir)
         .map_err(|e| format!("Failed creating cache dir {}: {e}", dest_dir.display()))?;
-    let dest_file = dest_dir.join(filename);
 
     let bytes = match verify_cached_artifact_file(&dest_file, expected_size, expected_sha256) {
         Ok(existing) => existing,
@@ -353,11 +410,7 @@ async fn fetch_bytes_verified(
     if !resp.status().is_success() {
         return Err(format!("Download failed ({}) for {url}", resp.status()));
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed reading bytes from {url}: {e}"))?
-        .to_vec();
+    let bytes = bounded_response(resp,download_limit(expected_size)?).await?;
     if bytes.is_empty() {
         return Err(format!("Downloaded empty artifact from {url}"));
     }
@@ -379,25 +432,18 @@ async fn fetch_bytes_verified(
         }
     }
 
-    let tmp = dest_file.with_extension("download.tmp");
-    {
-        let mut f = File::create(&tmp)
-            .map_err(|e| format!("Failed creating cache temp file {}: {e}", tmp.display()))?;
-        f.write_all(&bytes)
-            .map_err(|e| format!("Failed writing cache file {}: {e}", tmp.display()))?;
-        f.sync_all()
-            .map_err(|e| format!("Failed syncing cache file {}: {e}", tmp.display()))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dest_file.parent().ok_or("Missing cache folder.")?)
+        .map_err(|e|format!("Cannot stage cache download: {e}"))?;
+    tmp.write_all(&bytes).map_err(|e|format!("Cannot write cache download: {e}"))?;
+    tmp.as_file().sync_all().map_err(|e|format!("Cannot flush cache download: {e}"))?;
+    let mut digest = sha2::Sha256::default();
+    let mut reader = tmp.reopen().map_err(|e|e.to_string())?;
+    let len = std::io::copy(&mut reader,&mut digest).map_err(|e|e.to_string())?;
+    use sha2::Digest;
+    if len != bytes.len() as u64 || format!("{:x}",digest.finalize()) != actual_sha {
+        return Err("Cache readback SHA-256 mismatch.".into());
     }
-    let read_back = fs::read(&tmp)
-        .map_err(|e| format!("Failed verifying cache file {}: {e}", tmp.display()))?;
-    if sha256_hex(&read_back) != actual_sha {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!(
-            "Cache readback SHA-256 mismatch for {}",
-            dest_file.display()
-        ));
-    }
-    fs::rename(&tmp, dest_file).map_err(|e| format!("Failed finalizing cache file: {e}"))?;
+    tmp.persist(dest_file).map_err(|e|format!("Failed finalizing cache file: {e}"))?;
     let sidecar_bytes = format!("{actual_sha}\n");
     let expected_sidecar = sidecar_bytes.as_bytes();
     atomic_fs::write_validated_atomic(&cache_sha_sidecar_path(dest_file), expected_sidecar, |b| {
@@ -1465,6 +1511,40 @@ pub fn cached_artifact_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    #[test]
+    fn pending_provenance_never_reuses_cache_or_starts_download() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data: serde_json::Value =
+            serde_json::from_str(include_str!("../../../packs/PROVENANCE.json")).unwrap();
+        let client = build_client().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        for entry in data["externalDownloads"].as_array().unwrap() {
+            if entry["provenanceStatus"] == "review-required" {
+                for id in entry["artifactIds"].as_array().unwrap() {
+                    let result = rt.block_on(download_and_cache_verified(
+                        &client, tmp.path(), id.as_str().unwrap(), "v1", "demo.zip",
+                        "https://github.com/example/demo/releases/download/v1/demo.zip",
+                        None, None,
+                    ));
+                    assert!(result.unwrap_err().contains("under review"));
+                }
+            }
+        }
+        assert_eq!(tmp.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn unpinned_and_oversized_downloads_have_absolute_limits() {
+        assert_eq!(download_limit(None).unwrap(),128 << 20);
+        assert!(download_limit(Some(0)).is_err());
+        assert!(download_limit(Some(MAX_ARTIFACT_BYTES+1)).is_err());
+        let cache = tempfile::tempdir().unwrap();
+        let file = cache.path().join("large.zip");
+        File::create(&file).unwrap().set_len(UNKNOWN_SIZE_LIMIT+1).unwrap();
+        assert!(verify_cached_artifact_file(&file,None,None).unwrap_err().contains("allowed size"));
+    }
 
     #[test]
     fn allowlist_blocks_non_github_hosts_and_http() {

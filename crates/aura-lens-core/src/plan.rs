@@ -183,6 +183,7 @@ pub enum PlanOp {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MigrationPlan {
+    pub reviewed_root: Option<(String, String, DeviceTarget)>,
     pub plan_id: String,
     pub phase: MigrationPhaseId,
     pub title: String,
@@ -419,6 +420,9 @@ pub fn build_migration_plan(
     artifacts: &BTreeMap<String, ResolvedArtifact>,
     include_cleanup: bool,
 ) -> Result<MigrationPlan, CoreError> {
+    if report.detected_target == DeviceTarget::Unknown && !report.is_empty {
+        return Err(CoreError::new(ErrorCode::UnsupportedState, "Unrecognized files found. Use an empty SD card to start a new setup."));
+    }
     if phase.is_3ds_phase()
         && !report.is_3ds_card
         && !(phase == MigrationPhaseId::UpdateLumaOnly
@@ -1495,11 +1499,13 @@ pub fn build_migration_plan(
         .iter()
         .any(|op| matches!(op, PlanOp::DeleteRelPath { .. }));
 
-    let canonical_payload = serde_json::to_vec(&(&phase, &operations))
+    let reviewed_root = Some((report.card_path.clone(),report.root_token.clone(),report.detected_target));
+    let canonical_payload = serde_json::to_vec(&(&reviewed_root, &phase, &operations))
         .map_err(|e| CoreError::new(ErrorCode::Serialization, e.to_string()))?;
     let plan_id = sha256_hex(&canonical_payload)[..16].to_string();
 
     Ok(MigrationPlan {
+        reviewed_root,
         plan_id,
         phase,
         title: workflow.title.clone(),
@@ -1769,7 +1775,7 @@ mod tests {
         assert_eq!(crate::pack::builtin_packs().len(), 4);
 
         let sd_dir = tempdir().unwrap();
-        fs::create_dir_all(sd_dir.path().join("3ds")).unwrap();
+
         let m3_report = crate::inspect::inspect_card_for_target(
             sd_dir.path(),
             Some(crate::inspect::DeviceTarget::M3dsReal),

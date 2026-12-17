@@ -5,17 +5,16 @@ mod ds;
 mod support;
 
 use aura_lens_core::{
-    BootHotkey, CardReport, CatalogShellSpec, ConsoleCheckInput, ConsoleModel,
-    DeviceTarget, MigrationPhaseId, MigrationPlan, PackBundle, PicoLoaderInventory,
-    ProfilesInventory, Region, ResolvedArtifact, SaveBackupInventory, SaveRestorePreview,
-    ShellFamily, SwitcherConfig, SwitcherStatus, UserProfile, browse_card as core_browse_card,
+    BootHotkey, CardReport, CatalogShellSpec, ConsoleCheckInput, ConsoleModel, DeviceTarget,
+    MigrationPhaseId, MigrationPlan, PackBundle, PicoLoaderInventory, ProfilesInventory, Region,
+    ResolvedArtifact, SaveBackupInventory, SaveRestorePreview, ShellFamily, SwitcherConfig,
+    SwitcherStatus, UserProfile, browse_card as core_browse_card,
     build_migration_plan as core_build_plan, builtin_3ds_pack, builtin_packs,
     inspect_card_for_target as core_inspect_card_for_target,
-    inspect_pico_loaders as core_inspect_pico_loaders,
-    inspect_profiles as core_inspect_profiles, list_save_backups as core_list_save_backups,
-    preview_save_restore as core_preview_save_restore, validate_editable_config_path,
+    inspect_pico_loaders as core_inspect_pico_loaders, inspect_profiles as core_inspect_profiles,
+    list_save_backups as core_list_save_backups, preview_save_restore as core_preview_save_restore,
+    validate_editable_config_path,
 };
-use aura_lens_ops::{console_saves, homebrew};
 use aura_lens_ops::artwork::{
     ArtCompileReport, ArtCompileRequest, SyncBoxArtReport, compile_dual_target_art,
     sync_sd_box_art as ops_sync_sd_box_art,
@@ -52,9 +51,10 @@ use aura_lens_ops::push::{
 };
 use aura_lens_ops::switcher;
 use aura_lens_ops::volumes::{
-    VolumeInfo, eject_volume as os_eject_volume, list_volumes as os_list_volumes,
+    VolumeInfo, eject_selected as os_eject_volume, list_volumes as os_list_volumes,
     reveal_in_finder as os_reveal_in_finder,
 };
+use aura_lens_ops::{console_saves, homebrew, volumes};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -91,11 +91,36 @@ impl Drop for VolumeJobReleaseGuard {
 }
 
 fn canonical_volume_key(card_path: &str) -> String {
-    let trimmed = card_path.trim();
+    if card_path.starts_with("air:") {
+        return card_path.to_owned();
+    }
+    let trimmed = card_path;
     std::fs::canonicalize(trimmed)
         .unwrap_or_else(|_| PathBuf::from(trimmed))
         .display()
         .to_string()
+}
+
+fn air_key(address: &str) -> String {
+    // One writer per console across FTPD and Push, even when ports differ.
+    format!(
+        "air:{}",
+        address
+            .trim()
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase()
+    )
+}
+
+fn ds_bundle(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app
+        .path()
+        .resource_dir()
+        .map_err(|e| e.to_string())?
+        .join("ds"))
 }
 
 fn unix_now_secs() -> u64 {
@@ -106,16 +131,45 @@ fn unix_now_secs() -> u64 {
 }
 
 fn acquire_volume_job(
-    state: &tauri::State<'_, ActiveVolumeJobs>,
+    state: &ActiveVolumeJobs,
     card_path: &str,
     operation: &str,
 ) -> Result<VolumeJobReleaseGuard, String> {
-    let key = canonical_volume_key(card_path);
+    let mut key = canonical_volume_key(card_path);
     let mut map = state
         .inner
         .lock()
         .map_err(|_| "Volume job tracker lock poisoned".to_string())?;
-    if let Some(existing) = map.get(&key) {
+    let read = operation.starts_with("read_");
+    let prefix = format!("read:{}:{key}:", key.len());
+    if read
+        && map
+            .iter()
+            .any(|(k, job)| k.starts_with(&prefix) && job.operation == operation && !job.timed_out)
+    {
+        return Err("This scan is already running. Wait for it to finish.".into());
+    }
+    if let Some(existing) = map
+        .get(&key)
+        .filter(|job| {
+            !read
+                || operation == "read_inspect_card"
+                || job.operation == "eject_volume"
+                || job.timed_out
+        })
+        .or_else(|| {
+            map.iter()
+                .find(|(k, job)| {
+                    k.starts_with(&prefix)
+                        && (operation == "eject_volume"
+                            || job.timed_out
+                            || (job.operation == "read_inspect_card"
+                                && (!read || operation == "read_inspect_card"))
+                            || job.operation == operation)
+                })
+                .map(|(_, job)| job)
+        })
+    {
         let status = if existing.timed_out {
             "timed_out"
         } else {
@@ -125,6 +179,13 @@ fn acquire_volume_job(
             "UNRESOLVED_SD_JOB:{}:{status}:An SD operation ('{}') is still active on '{}'. Wait for it to exit before starting another operation or ejecting.",
             existing.operation, existing.operation, card_path
         ));
+    }
+    if read {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        key = format!(
+            "{prefix}{}",
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
     }
     map.insert(
         key.clone(),
@@ -141,10 +202,10 @@ fn acquire_volume_job(
     })
 }
 
-fn mark_volume_job_timed_out(state: &tauri::State<'_, ActiveVolumeJobs>, card_path: &str) {
-    let key = canonical_volume_key(card_path);
+fn mark_volume_job_timed_out(state: &ActiveVolumeJobs, card_path: &str) {
+    let key = card_path;
     if let Ok(mut map) = state.inner.lock()
-        && let Some(entry) = map.get_mut(&key)
+        && let Some(entry) = map.get_mut(key)
     {
         entry.timed_out = true;
     }
@@ -164,10 +225,25 @@ where
     let started = std::time::Instant::now();
     let guard = match acquire_volume_job(state, card_path, operation) {
         Ok(guard) => guard,
-        Err(e) => return support::finish(operation, started, Err(e)),
+        Err(e) => return support::finish_at(operation, started, Err(e), card_path),
     };
+    let locked_key = guard.volume_key.clone();
+    let destination = card_path.to_string();
     let mut task = tauri::async_runtime::spawn_blocking(move || {
         let _guard = guard;
+        if !destination.starts_with("air:")
+            && !operation.starts_with("read_")
+            && !matches!(
+                operation,
+                "eject_volume"
+                    | "transfer_game"
+                    | "sync_players"
+                    | "backup_card"
+                    | "resume_backup_card"
+            )
+        {
+            volumes::require_review(Path::new(&destination), operation == "execute_plan")?;
+        }
         work()
     });
     let result = match timeout_secs {
@@ -175,7 +251,7 @@ where
             Ok(Ok(res)) => res,
             Ok(Err(e)) => Err(format!("{operation} task panicked: {e}")),
             Err(_) => {
-                mark_volume_job_timed_out(state, card_path);
+                mark_volume_job_timed_out(state, &locked_key);
                 Err(format!(
                     "UNRESOLVED_SD_JOB:{operation}:timed_out:Timed out waiting for '{operation}' on '{card_path}'. The SD writer thread may still be running; wait until it completes before retrying or ejecting."
                 ))
@@ -186,7 +262,7 @@ where
             Err(e) => Err(format!("{operation} task panicked: {e}")),
         },
     };
-    support::finish(operation, started, result)
+    support::finish_at(operation, started, result, card_path)
 }
 
 async fn run_tracked_async_job<T, Fut>(
@@ -203,10 +279,25 @@ where
     let started = std::time::Instant::now();
     let guard = match acquire_volume_job(state, card_path, operation) {
         Ok(guard) => guard,
-        Err(e) => return support::finish(operation, started, Err(e)),
+        Err(e) => return support::finish_at(operation, started, Err(e), card_path),
     };
+    let locked_key = guard.volume_key.clone();
+    let destination = card_path.to_string();
     let mut task = tauri::async_runtime::spawn(async move {
         let _guard = guard;
+        if !destination.starts_with("air:")
+            && !operation.starts_with("read_")
+            && !matches!(
+                operation,
+                "eject_volume"
+                    | "transfer_game"
+                    | "sync_players"
+                    | "backup_card"
+                    | "resume_backup_card"
+            )
+        {
+            volumes::require_review(Path::new(&destination), operation == "execute_plan")?;
+        }
         fut.await
     });
     let result = match timeout_secs {
@@ -214,7 +305,7 @@ where
             Ok(Ok(res)) => res,
             Ok(Err(e)) => Err(format!("{operation} task panicked: {e}")),
             Err(_) => {
-                mark_volume_job_timed_out(state, card_path);
+                mark_volume_job_timed_out(state, &locked_key);
                 Err(format!(
                     "UNRESOLVED_SD_JOB:{operation}:timed_out:Timed out waiting for '{operation}' on '{card_path}'. The SD writer task may still be running; wait until it completes before retrying or ejecting."
                 ))
@@ -225,7 +316,7 @@ where
             Err(e) => Err(format!("{operation} task panicked: {e}")),
         },
     };
-    support::finish(operation, started, result)
+    support::finish_at(operation, started, result, card_path)
 }
 
 #[tauri::command]
@@ -238,7 +329,15 @@ fn get_active_volume_job(
         .inner
         .lock()
         .map_err(|_| "Volume job tracker lock poisoned".to_string())?;
-    Ok(map.get(&key).cloned())
+    let prefix = format!("read:{}:{key}:", key.len());
+    Ok(map
+        .get(&key)
+        .or_else(|| {
+            map.iter()
+                .find(|(k, job)| k.starts_with(&prefix) && job.timed_out)
+                .map(|(_, job)| job)
+        })
+        .cloned())
 }
 
 fn app_cache_dir(app: &AppHandle) -> Result<PathBuf, String> {
@@ -286,33 +385,60 @@ async fn list_volumes() -> Result<Vec<VolumeInfo>, String> {
 
 #[tauri::command]
 async fn inspect_card(
+    jobs: tauri::State<'_, ActiveVolumeJobs>,
     card_path: String,
     target_override: Option<DeviceTarget>,
+    expected_token: Option<String>,
 ) -> Result<CardReport, String> {
-    let path_for_err = card_path.clone();
-    let task = tauri::async_runtime::spawn_blocking(move || {
-        core_inspect_card_for_target(Path::new(&card_path), target_override).map_err(|e| e.message)
-    });
-    match tokio::time::timeout(Duration::from_secs(15), task).await {
-        Ok(Ok(res)) => res,
-        Ok(Err(e)) => Err(format!("Card inspection task panicked: {e}")),
-        Err(_) => Err(format!(
-            "Timed out scanning '{path_for_err}' — the SD card reader may be stalled or unresponsive. Try unplugging and re-inserting the SD card, then click Re-scan."
-        )),
-    }
+    let key = card_path.clone();
+    run_tracked_blocking_job(&jobs, &key, "read_inspect_card", Some(30), move || {
+        if !Path::new(&card_path).is_absolute() {
+            return Err("Select an absolute card path.".into());
+        }
+        let report = core_inspect_card_for_target(Path::new(&card_path), target_override)
+            .map_err(|e| e.message)?;
+        if expected_token
+            .as_ref()
+            .is_some_and(|t| t != &report.root_token)
+        {
+            return Err("Card changed. Refresh drives before continuing.".into());
+        }
+        if report.detected_target != DeviceTarget::Unknown || target_override.is_some() {
+            volumes::bind_report(&report)?;
+        }
+        Ok(report)
+    })
+    .await
 }
 
 #[tauri::command]
-async fn sync_players(app:AppHandle,jobs:tauri::State<'_,ActiveVolumeJobs>,connection:console_saves::sync::Connection,selection:Option<console_saves::sync::Selection>,approval:Option<console_saves::sync::Approval>)->Result<console_saves::sync::Pair,String>{
-    let journal=app_journal_dir(&app)?;
-    let lite=connection.lite.clone();
-    let aura=acquire_volume_job(&jobs,&connection.aura,"sync_players")?;
-    run_tracked_blocking_job(&jobs,&lite,"sync_players",None,move||{
-        let _guard=aura;
-        console_saves::sync::run(connection,selection,approval,&journal)
-    }).await
+async fn sync_players(
+    app: AppHandle,
+    jobs: tauri::State<'_, ActiveVolumeJobs>,
+    connection: console_saves::sync::Connection,
+    selection: Option<console_saves::sync::Selection>,
+    approval: Option<console_saves::sync::Approval>,
+) -> Result<console_saves::sync::Pair, String> {
+    let journal = app_journal_dir(&app)?;
+    let lite = connection.lite.clone();
+    if !connection.wifi && canonical_volume_key(&lite) == canonical_volume_key(&connection.aura) {
+        return Err("Select two different cards for profile sync.".into());
+    }
+    let key = if connection.wifi {
+        air_key(&connection.aura)
+    } else {
+        connection.aura.clone()
+    };
+    let aura = acquire_volume_job(&jobs, &key, "sync_players")?;
+    run_tracked_blocking_job(&jobs, &lite, "sync_players", None, move || {
+        let _guard = aura;
+        console_saves::sync::run(connection, selection, approval, &journal)
+    })
+    .await
 }
 
+#[derive(Default)]
+struct PendingPlan(Mutex<Option<MigrationPlan>>);
 #[derive(Default)]
 struct PendingApp(Mutex<Option<homebrew::Review>>);
 
@@ -327,27 +453,73 @@ async fn community_page(app: AppHandle, slug: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn shortcut_scan(card_path: String, target: DeviceTarget, wifi: Option<String>) -> Result<homebrew::ShortcutScan, String> {
-    tauri::async_runtime::spawn_blocking(move || homebrew::shortcut_scan(Path::new(&card_path), target, wifi))
-        .await.map_err(|e| e.to_string())?
+async fn shortcut_scan(
+    jobs: tauri::State<'_, ActiveVolumeJobs>,
+    card_path: String,
+    target: DeviceTarget,
+    wifi: Option<String>,
+) -> Result<homebrew::ShortcutScan, String> {
+    let key = wifi
+        .as_deref()
+        .map(air_key)
+        .unwrap_or_else(|| card_path.clone());
+    run_tracked_blocking_job(
+        &jobs,
+        &key,
+        if wifi.is_some() {
+            "ftpd_shortcut_scan"
+        } else {
+            "read_shortcut_scan"
+        },
+        Some(30),
+        move || homebrew::shortcut_scan(Path::new(&card_path), target, wifi),
+    )
+    .await
 }
 
 #[tauri::command]
-async fn homebrew_presence(card_path:String,wifi:Option<String>)->Result<homebrew::Presence,String>{
-    tauri::async_runtime::spawn_blocking(move||homebrew::presence(Path::new(&card_path),wifi)).await.map_err(|e|e.to_string())?
+async fn homebrew_presence(
+    jobs: tauri::State<'_, ActiveVolumeJobs>,
+    card_path: String,
+    wifi: Option<String>,
+) -> Result<homebrew::Presence, String> {
+    let key = wifi
+        .as_deref()
+        .map(air_key)
+        .unwrap_or_else(|| card_path.clone());
+    run_tracked_blocking_job(
+        &jobs,
+        &key,
+        if wifi.is_some() {
+            "ftpd_homebrew_presence"
+        } else {
+            "read_homebrew_presence"
+        },
+        Some(30),
+        move || homebrew::presence(Path::new(&card_path), wifi),
+    )
+    .await
 }
 
 #[tauri::command]
 async fn review_homebrew(
-    app: AppHandle, jobs: tauri::State<'_, ActiveVolumeJobs>, pending: tauri::State<'_, PendingApp>,
-    card_path: String, slug: String, file: String, model: ConsoleModel, wifi:Option<String>,expected_id:Option<String>,
+    app: AppHandle,
+    jobs: tauri::State<'_, ActiveVolumeJobs>,
+    pending: tauri::State<'_, PendingApp>,
+    card_path: String,
+    slug: String,
+    file: String,
+    model: ConsoleModel,
+    wifi: Option<String>,
+    expected_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let cache = app_cache_dir(&app)?;
     let root = PathBuf::from(&card_path);
-    let review = run_tracked_async_job(&jobs, &card_path, "review_homebrew", None, async move {
-        tokio::time::timeout(Duration::from_secs(90), homebrew::prepare(&cache, &root, &slug, &file, model, wifi,expected_id))
-            .await.map_err(|_| "Download timed out. Try again.")?
-    }).await?;
+    let key = wifi.as_deref().map(air_key).unwrap_or(card_path);
+    let review = run_tracked_async_job(&jobs, &key, "review_homebrew", None, async move {
+        homebrew::prepare(&cache, &root, &slug, &file, model, wifi, expected_id).await
+    })
+    .await?;
     let result = serde_json::to_value(&review).map_err(|e| e.to_string())?;
     *pending.0.lock().map_err(|_| "Release review unavailable")? = Some(review);
     Ok(result)
@@ -355,21 +527,33 @@ async fn review_homebrew(
 
 #[tauri::command]
 async fn apply_homebrew(
-    app: AppHandle, jobs: tauri::State<'_, ActiveVolumeJobs>, pending: tauri::State<'_, PendingApp>,
-    card_path: String, token: String,
+    app: AppHandle,
+    jobs: tauri::State<'_, ActiveVolumeJobs>,
+    pending: tauri::State<'_, PendingApp>,
+    card_path: String,
+    token: String,
 ) -> Result<Option<String>, String> {
     let journal = app_journal_dir(&app)?;
     let root = PathBuf::from(&card_path);
-    let review = pending.0.lock().map_err(|_| "Release review unavailable")?
-        .take().ok_or("Check the release again.")?;
-    run_tracked_blocking_job(&jobs, &card_path, "apply_homebrew", None, move || {
+    let review = pending
+        .0
+        .lock()
+        .map_err(|_| "Release review unavailable")?
+        .take()
+        .ok_or("Check the release again.")?;
+    let key = review.wireless_address().map(air_key).unwrap_or(card_path);
+    run_tracked_blocking_job(&jobs, &key, "apply_homebrew", None, move || {
         review.apply(&root, &token, &journal)
-    }).await
+    })
+    .await
 }
 
 #[tauri::command]
-async fn check_3ds_software_status(card_path: String) -> Result<ThreeDsSoftwareStatus, String> {
-    push::check_3ds_software_status(Path::new(&card_path)).await
+async fn check_3ds_software_status(
+    app: AppHandle,
+    card_path: String,
+) -> Result<ThreeDsSoftwareStatus, String> {
+    push::check_3ds_software_status(Path::new(&card_path), &ds_bundle(&app)?).await
 }
 
 #[tauri::command]
@@ -408,14 +592,18 @@ async fn stage_local_uf2(app: AppHandle, local_path: String) -> Result<ResolvedA
 
 #[tauri::command]
 fn build_migration_plan(
+    pending: tauri::State<'_, PendingPlan>,
     report: CardReport,
     console_check: ConsoleCheckInput,
     phase: MigrationPhaseId,
     artifacts: BTreeMap<String, ResolvedArtifact>,
     include_cleanup: bool,
 ) -> Result<MigrationPlan, String> {
-    core_build_plan(&report, &console_check, phase, &artifacts, include_cleanup)
-        .map_err(|e| e.message)
+    volumes::require_review(Path::new(&report.card_path), true)?;
+    let plan = core_build_plan(&report, &console_check, phase, &artifacts, include_cleanup)
+        .map_err(|e| e.message)?;
+    *pending.0.lock().map_err(|_| "Plan unavailable")? = Some(plan.clone());
+    Ok(plan)
 }
 
 #[tauri::command]
@@ -464,6 +652,7 @@ async fn run_resume_backup_card(
 
 #[tauri::command]
 async fn run_execute_plan(
+    pending: tauri::State<'_, PendingPlan>,
     app: AppHandle,
     jobs: tauri::State<'_, ActiveVolumeJobs>,
     card_path: String,
@@ -472,6 +661,14 @@ async fn run_execute_plan(
     confirm_writes: bool,
     confirm_deletes: bool,
 ) -> Result<ExecutionReport, String> {
+    let plan = pending
+        .0
+        .lock()
+        .map_err(|_| "Plan unavailable")?
+        .as_ref()
+        .filter(|p| p.plan_id == plan.plan_id)
+        .cloned()
+        .ok_or("Rebuild and review this plan first.")?;
     let cache = app_cache_dir(&app)?;
     let journal = app_journal_dir(&app)?;
     let card_for_work = card_path.clone();
@@ -498,81 +695,76 @@ async fn run_execute_plan(
 async fn eject_volume(
     jobs: tauri::State<'_, ActiveVolumeJobs>,
     path: String,
+    expected_token: String,
 ) -> Result<String, String> {
-    let key = canonical_volume_key(&path);
-    {
-        let map = jobs
-            .inner
-            .lock()
-            .map_err(|_| "Volume job tracker lock poisoned".to_string())?;
-        if let Some(existing) = map.get(&key) {
-            let status = if existing.timed_out {
-                "timed_out"
-            } else {
-                "running"
-            };
-            return Err(format!(
-                "UNRESOLVED_SD_JOB:{}:{status}:Cannot eject '{path}' while SD operation '{}' is still active.",
-                existing.operation, existing.operation
-            ));
-        }
-    }
-    let path_for_err = path.clone();
-    let task = tauri::async_runtime::spawn_blocking(move || os_eject_volume(&path));
-    match tokio::time::timeout(Duration::from_secs(20), task).await {
-        Ok(Ok(res)) => res,
-        Ok(Err(e)) => Err(format!("Eject task panicked: {e}")),
-        Err(_) => Err(format!(
-            "Timed out waiting for macOS to eject '{path_for_err}'. Check if Finder or another app is still using the SD card."
-        )),
-    }
+    let destination = path.clone();
+    run_tracked_blocking_job(&jobs, &path, "eject_volume", Some(20), move || {
+        os_eject_volume(&destination, &expected_token)
+    })
+    .await
 }
 
 #[tauri::command]
-async fn eshop_cover(app:AppHandle, code:String)->Result<String,String>{
-    aura_lens_ops::details::eshop_cover(&app_cache_dir(&app)?,&code).await
+async fn open_attribution(url: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || aura_lens_ops::details::open_attribution(url))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-async fn game_details(app:AppHandle,system:String,code:String,tid:String)->Result<serde_json::Value,String>{
-    aura_lens_ops::details::details(&app_cache_dir(&app)?,&system,&code,&tid).await
+async fn eshop_cover(app: AppHandle, code: String) -> Result<String, String> {
+    aura_lens_ops::details::eshop_cover(&app_cache_dir(&app)?, &code).await
+}
+
+#[tauri::command]
+async fn game_details(
+    app: AppHandle,
+    system: String,
+    code: String,
+    tid: String,
+) -> Result<serde_json::Value, String> {
+    aura_lens_ops::details::details(&app_cache_dir(&app)?, &system, &code, &tid).await
 }
 #[tauri::command]
-async fn game_picture(app:AppHandle,url:String)->Result<String,String>{
-    aura_lens_ops::details::picture(&app_cache_dir(&app)?,&url).await
+async fn game_picture(app: AppHandle, url: String) -> Result<String, String> {
+    aura_lens_ops::details::picture(&app_cache_dir(&app)?, &url).await
 }
 #[tauri::command]
-async fn display_cover(app: AppHandle, system: String, code: String) -> Result<Option<String>, String> {
+async fn display_cover(
+    app: AppHandle,
+    system: String,
+    code: String,
+) -> Result<Option<String>, String> {
     let cache = app_cache_dir(&app)?;
     aura_lens_ops::display_art::display_cover(&cache, &system, &code).await
 }
 
 #[tauri::command]
-async fn browse_card(card_path: String) -> Result<aura_lens_ops::library::LibraryInventory, String> {
-    let path_for_err = card_path.clone();
-    let task = tauri::async_runtime::spawn_blocking(move || {
+async fn browse_card(
+    jobs: tauri::State<'_, ActiveVolumeJobs>,
+    card_path: String,
+) -> Result<aura_lens_ops::library::LibraryInventory, String> {
+    let key = card_path.clone();
+    run_tracked_blocking_job(&jobs, &key, "read_browse_card", Some(30), move || {
         let root = Path::new(&card_path);
         core_browse_card(root)
             .map(|base| aura_lens_ops::library::enrich(root, base))
             .map_err(|e| e.message)
-    });
-    match tokio::time::timeout(Duration::from_secs(15), task).await {
-        Ok(Ok(res)) => res,
-        Ok(Err(e)) => Err(format!("Browse task panicked: {e}")),
-        Err(_) => Err(format!(
-            "Timed out browsing '{path_for_err}' — the SD card reader may be stalled."
-        )),
-    }
+    })
+    .await
 }
 
 #[tauri::command]
-async fn read_config_file(card_path: String, rel_path: String) -> Result<String, String> {
-    let task = tauri::async_runtime::spawn_blocking(move || {
+async fn read_config_file(
+    jobs: tauri::State<'_, ActiveVolumeJobs>,
+    card_path: String,
+    rel_path: String,
+) -> Result<String, String> {
+    let key = card_path.clone();
+    run_tracked_blocking_job(&jobs, &key, "read_config_file", Some(30), move || {
         validate_editable_config_path(&rel_path).map_err(|e| e.message)?;
-        let path = aura_lens_ops::executor::resolve_confined_card_path(
-            Path::new(&card_path),
-            &rel_path,
-        )?;
+        let path =
+            aura_lens_ops::executor::resolve_confined_card_path(Path::new(&card_path), &rel_path)?;
         let meta = std::fs::metadata(&path)
             .map_err(|e| format!("Failed reading config {rel_path}: {e}"))?;
         if meta.len() > 256 * 1024 {
@@ -580,12 +772,8 @@ async fn read_config_file(card_path: String, rel_path: String) -> Result<String,
         }
         std::fs::read_to_string(&path)
             .map_err(|e| format!("Failed reading UTF-8 config {rel_path}: {e}"))
-    });
-    match tokio::time::timeout(Duration::from_secs(10), task).await {
-        Ok(Ok(res)) => res,
-        Ok(Err(e)) => Err(format!("Read config task panicked: {e}")),
-        Err(_) => Err("Timed out reading config file from SD card.".into()),
-    }
+    })
+    .await
 }
 
 #[tauri::command]
@@ -605,15 +793,16 @@ async fn save_config_file(
 }
 
 #[tauri::command]
-async fn inspect_switcher(card_path: String, target: DeviceTarget) -> Result<SwitcherStatus, String> {
-    let task = tauri::async_runtime::spawn_blocking(move || {
+async fn inspect_switcher(
+    jobs: tauri::State<'_, ActiveVolumeJobs>,
+    card_path: String,
+    target: DeviceTarget,
+) -> Result<SwitcherStatus, String> {
+    let key = card_path.clone();
+    run_tracked_blocking_job(&jobs, &key, "read_inspect_switcher", Some(30), move || {
         switcher::inspect_switcher(Path::new(&card_path), target)
-    });
-    match tokio::time::timeout(Duration::from_secs(15), task).await {
-        Ok(Ok(res)) => res,
-        Ok(Err(e)) => Err(format!("Switcher inspect task panicked: {e}")),
-        Err(_) => Err("Timed out inspecting multi-shell switcher on SD card.".into()),
-    }
+    })
+    .await
 }
 
 #[tauri::command]
@@ -622,8 +811,8 @@ fn get_shell_catalog(target: DeviceTarget) -> Vec<CatalogShellSpec> {
 }
 
 #[tauri::command]
-fn detect_local_sakura_build() -> Option<String> {
-    switcher::detect_local_sakura_build()
+fn detect_local_sakura_build(app: AppHandle) -> Option<String> {
+    switcher::detect_local_sakura_build(&ds_bundle(&app).ok()?)
 }
 
 #[tauri::command]
@@ -670,6 +859,7 @@ async fn add_community_shell(
     let card_for_work = card_path.clone();
     run_tracked_async_job(&jobs, &card_path, "add_community_shell", None, async move {
         switcher::add_community_shell(
+            &ds_bundle(&app)?,
             &cache,
             Path::new(&card_for_work),
             target,
@@ -722,9 +912,13 @@ async fn save_switcher_config(
     config: SwitcherConfig,
 ) -> Result<SwitcherStatus, String> {
     let card_for_work = card_path.clone();
-    run_tracked_blocking_job(&jobs, &card_path, "save_switcher_config", Some(10), move || {
-        switcher::save_switcher_config(Path::new(&card_for_work), target, config)
-    })
+    run_tracked_blocking_job(
+        &jobs,
+        &card_path,
+        "save_switcher_config",
+        Some(10),
+        move || switcher::save_switcher_config(Path::new(&card_for_work), target, config),
+    )
     .await
 }
 
@@ -743,15 +937,19 @@ async fn remove_shell(
 }
 
 #[tauri::command]
-async fn inspect_pico_loaders(card_path: String) -> Result<PicoLoaderInventory, String> {
-    let task = tauri::async_runtime::spawn_blocking(move || {
-        core_inspect_pico_loaders(Path::new(&card_path)).map_err(|e| e.message)
-    });
-    match tokio::time::timeout(Duration::from_secs(15), task).await {
-        Ok(Ok(res)) => res,
-        Ok(Err(e)) => Err(format!("Pico-Loader inspect task panicked: {e}")),
-        Err(_) => Err("Timed out inspecting Pico-Loader packs on SD card.".into()),
-    }
+async fn inspect_pico_loaders(
+    jobs: tauri::State<'_, ActiveVolumeJobs>,
+    card_path: String,
+) -> Result<PicoLoaderInventory, String> {
+    let key = card_path.clone();
+    run_tracked_blocking_job(
+        &jobs,
+        &key,
+        "read_inspect_pico_loaders",
+        Some(30),
+        move || core_inspect_pico_loaders(Path::new(&card_path)).map_err(|e| e.message),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -761,21 +959,25 @@ async fn switch_pico_loader(
     pack_id: String,
 ) -> Result<PicoLoaderInventory, String> {
     let card_for_work = card_path.clone();
-    run_tracked_blocking_job(&jobs, &card_path, "switch_pico_loader", Some(20), move || {
-        ops_switch_active_pico_loader(Path::new(&card_for_work), &pack_id)
-    })
+    run_tracked_blocking_job(
+        &jobs,
+        &card_path,
+        "switch_pico_loader",
+        Some(20),
+        move || ops_switch_active_pico_loader(Path::new(&card_for_work), &pack_id),
+    )
     .await
 }
 
 #[tauri::command]
 async fn push_file_to_3ds(
+    jobs: tauri::State<'_, ActiveVolumeJobs>,
     app: AppHandle,
     host_port: String,
     pairing_code: String,
     file_path: String,
 ) -> Result<PushReport, String> {
-    let started = std::time::Instant::now();
-    let task = tauri::async_runtime::spawn_blocking(move || {
+    run_tracked_blocking_job(&jobs, &air_key(&host_port), "air_sync", None, move || {
         push::push_file_to_3ds(
             &host_port,
             &pairing_code,
@@ -798,13 +1000,8 @@ async fn push_file_to_3ds(
                 );
             },
         )
-    });
-    let result = match tokio::time::timeout(Duration::from_secs(180), task).await {
-        Ok(Ok(res)) => res,
-        Ok(Err(e)) => Err(format!("Push task panicked: {e}")),
-        Err(_) => Err("Timed out pushing file to Aura on 3DS.".into()),
-    };
-    support::finish("air_sync", started, result)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -821,42 +1018,43 @@ fn validate_effect_pack(path: String) -> Result<push::EffectPackValidation, Stri
 
 #[tauri::command]
 async fn push_effect_pack_to_3ds(
+    jobs: tauri::State<'_, ActiveVolumeJobs>,
     app: AppHandle,
     host_port: String,
     pairing_code: String,
     effect_path: String,
 ) -> Result<Vec<PushReport>, String> {
-    let started = std::time::Instant::now();
-    let task = tauri::async_runtime::spawn_blocking(move || {
-        push::push_effect_pack_v2(
-            &host_port,
-            &pairing_code,
-            Path::new(&effect_path),
-            |done, total| {
-                let _ = app.emit(
-                    "aura-lens://progress",
-                    ProgressEvent {
-                        kind: "push".into(),
-                        current: done,
-                        total,
-                        label: effect_path.clone(),
-                        bytes_done: done,
-                        bytes_total: total,
-                        file_bytes_done: done,
-                        file_bytes_total: total,
-                        speed_bytes_per_sec: 0,
-                        eta_seconds: None,
-                    },
-                );
-            },
-        )
-    });
-    let result = match tokio::time::timeout(Duration::from_secs(180), task).await {
-        Ok(Ok(res)) => res,
-        Ok(Err(e)) => Err(format!("Effect pack push panicked: {e}")),
-        Err(_) => Err("Timed out pushing Backdrop FX pack to Aura on 3DS.".into()),
-    };
-    support::finish("air_sync_effect", started, result)
+    run_tracked_blocking_job(
+        &jobs,
+        &air_key(&host_port),
+        "air_sync_effect",
+        None,
+        move || {
+            push::push_effect_pack_v2(
+                &host_port,
+                &pairing_code,
+                Path::new(&effect_path),
+                |done, total| {
+                    let _ = app.emit(
+                        "aura-lens://progress",
+                        ProgressEvent {
+                            kind: "push".into(),
+                            current: done,
+                            total,
+                            label: effect_path.clone(),
+                            bytes_done: done,
+                            bytes_total: total,
+                            file_bytes_done: done,
+                            file_bytes_total: total,
+                            speed_bytes_per_sec: 0,
+                            eta_seconds: None,
+                        },
+                    );
+                },
+            )
+        },
+    )
+    .await
 }
 
 #[tauri::command]
@@ -874,32 +1072,41 @@ async fn discover_3ds_receivers() -> Result<Vec<Discovered3ds>, String> {
 }
 
 #[tauri::command]
-fn detect_local_aura_3ds_build() -> Option<(Option<String>, Option<String>)> {
-    push::detect_local_aura_3ds_build()
+fn detect_local_aura_3ds_build(app: AppHandle) -> Option<(Option<String>, Option<String>)> {
+    push::detect_local_aura_3ds_build(&ds_bundle(&app).ok()?)
 }
 
 #[tauri::command]
 async fn stage_aura_3ds_to_sd(
+    app: AppHandle,
     jobs: tauri::State<'_, ActiveVolumeJobs>,
     card_path: String,
 ) -> Result<AuraStageReport, String> {
     let card_for_work = card_path.clone();
-    run_tracked_blocking_job(&jobs, &card_path, "stage_aura_3ds_to_sd", Some(20), move || {
-        push::stage_aura_3ds_to_sd(Path::new(&card_for_work))
-    })
+    run_tracked_blocking_job(
+        &jobs,
+        &card_path,
+        "stage_aura_3ds_to_sd",
+        Some(20),
+        move || push::stage_aura_3ds_to_sd(Path::new(&card_for_work), &ds_bundle(&app)?),
+    )
     .await
 }
 
 #[tauri::command]
-async fn inspect_card_health(card_path: String) -> Result<CardHealthReport, String> {
-    let task = tauri::async_runtime::spawn_blocking(move || {
-        ops_inspect_card_health(Path::new(&card_path))
-    });
-    match tokio::time::timeout(Duration::from_secs(15), task).await {
-        Ok(Ok(res)) => res,
-        Ok(Err(e)) => Err(format!("Card health check panicked: {e}")),
-        Err(_) => Err("Timed out inspecting SD card health.".into()),
-    }
+async fn inspect_card_health(
+    jobs: tauri::State<'_, ActiveVolumeJobs>,
+    card_path: String,
+) -> Result<CardHealthReport, String> {
+    let key = card_path.clone();
+    run_tracked_blocking_job(
+        &jobs,
+        &key,
+        "read_inspect_card_health",
+        Some(30),
+        move || ops_inspect_card_health(Path::new(&card_path)),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -908,78 +1115,124 @@ async fn sweep_apple_double(
     card_path: String,
     dry_run: bool,
 ) -> Result<AppleDoubleSweepReport, String> {
-    if dry_run {
-        let task = tauri::async_runtime::spawn_blocking(move || {
-            ops_sweep_apple_double(Path::new(&card_path), true)
-        });
-        return match tokio::time::timeout(Duration::from_secs(20), task).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(e)) => Err(format!("AppleDouble sweep panicked: {e}")),
-            Err(_) => Err("Timed out sweeping ._* metadata files.".into()),
-        };
-    }
     let card_for_work = card_path.clone();
-    run_tracked_blocking_job(&jobs, &card_path, "sweep_apple_double", Some(20), move || {
-        ops_sweep_apple_double(Path::new(&card_for_work), false)
+    run_tracked_blocking_job(
+        &jobs,
+        &card_path,
+        if dry_run {
+            "read_sweep"
+        } else {
+            "sweep_apple_double"
+        },
+        Some(20),
+        move || ops_sweep_apple_double(Path::new(&card_for_work), dry_run),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn scan_console_saves(
+    jobs: tauri::State<'_, ActiveVolumeJobs>,
+    card_path: Option<PathBuf>,
+    address: Option<String>,
+) -> Result<Vec<console_saves::Save>, String> {
+    let key = address
+        .as_deref()
+        .map(air_key)
+        .or_else(|| card_path.as_ref().map(|p| p.display().to_string()))
+        .ok_or("Select a card or connect to FTPD.")?;
+    run_tracked_blocking_job(
+        &jobs,
+        &key,
+        if address.is_some() {
+            "ftpd_scan_console_saves"
+        } else {
+            "read_scan_console_saves"
+        },
+        None,
+        move || console_saves::scan(card_path.as_deref(), address.as_deref()),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn copy_console_saves(
+    jobs: tauri::State<'_, ActiveVolumeJobs>,
+    card_path: Option<PathBuf>,
+    address: Option<String>,
+    paths: Vec<String>,
+    dest: PathBuf,
+) -> Result<console_saves::Receipt, String> {
+    let key = address
+        .as_deref()
+        .map(air_key)
+        .or_else(|| card_path.as_ref().map(|p| p.display().to_string()))
+        .ok_or("Select a card or connect to FTPD.")?;
+    run_tracked_blocking_job(
+        &jobs,
+        &key,
+        if address.is_some() {
+            "ftpd_copy_console_saves"
+        } else {
+            "read_copy_console_saves"
+        },
+        None,
+        move || console_saves::copy(card_path.as_deref(), address.as_deref(), &paths, &dest),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn list_save_backups(
+    jobs: tauri::State<'_, ActiveVolumeJobs>,
+    card_path: String,
+) -> Result<SaveBackupInventory, String> {
+    let key = card_path.clone();
+    run_tracked_blocking_job(&jobs, &key, "read_list_save_backups", Some(30), move || {
+        Ok::<_, String>(core_list_save_backups(Path::new(&card_path)))
     })
     .await
 }
 
 #[tauri::command]
-async fn scan_console_saves(card_path: Option<PathBuf>, address: Option<String>) -> Result<Vec<console_saves::Save>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        console_saves::scan(card_path.as_deref(), address.as_deref())
-    }).await.map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-async fn copy_console_saves(card_path: Option<PathBuf>, address: Option<String>, paths: Vec<String>, dest: PathBuf) -> Result<console_saves::Receipt, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        console_saves::copy(card_path.as_deref(), address.as_deref(), &paths, &dest)
-    }).await.map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-async fn list_save_backups(card_path: String) -> Result<SaveBackupInventory, String> {
-    let task = tauri::async_runtime::spawn_blocking(move || {
-        Ok::<_, String>(core_list_save_backups(Path::new(&card_path)))
-    });
-    match tokio::time::timeout(Duration::from_secs(15), task).await {
-        Ok(Ok(res)) => res,
-        Ok(Err(e)) => Err(format!("Save backup scan panicked: {e}")),
-        Err(_) => Err("Timed out scanning Checkpoint/Aura save backups.".into()),
-    }
-}
-
-#[tauri::command]
 async fn preview_save_restore(
+    jobs: tauri::State<'_, ActiveVolumeJobs>,
     card_path: String,
     snapshot_rel_path: String,
 ) -> Result<SaveRestorePreview, String> {
-    let task = tauri::async_runtime::spawn_blocking(move || {
-        core_preview_save_restore(Path::new(&card_path), &snapshot_rel_path)
-    });
-    match tokio::time::timeout(Duration::from_secs(15), task).await {
-        Ok(Ok(res)) => res,
-        Ok(Err(e)) => Err(format!("Save restore preview panicked: {e}")),
-        Err(_) => Err("Timed out building dry-run save restore preview.".into()),
-    }
+    let key = card_path.clone();
+    run_tracked_blocking_job(
+        &jobs,
+        &key,
+        "read_preview_save_restore",
+        Some(30),
+        move || core_preview_save_restore(Path::new(&card_path), &snapshot_rel_path),
+    )
+    .await
 }
 
 #[tauri::command]
 async fn export_save_snapshot(
+    jobs: tauri::State<'_, ActiveVolumeJobs>,
     card_path: String,
     snapshot_rel_path: String,
     dest_dir: String,
 ) -> Result<SaveExportReport, String> {
-    let task = tauri::async_runtime::spawn_blocking(move || {
-        ops_export_save_snapshot(Path::new(&card_path), &snapshot_rel_path, Path::new(&dest_dir))
-    });
-    match tokio::time::timeout(Duration::from_secs(20), task).await {
-        Ok(Ok(res)) => res,
-        Ok(Err(e)) => Err(format!("Save export panicked: {e}")),
-        Err(_) => Err("Timed out exporting save backup to Mac.".into()),
-    }
+    let key = card_path.clone();
+    run_tracked_blocking_job(
+        &jobs,
+        &key,
+        "read_export_save_snapshot",
+        Some(30),
+        move || {
+            ops_export_save_snapshot(
+                Path::new(&card_path),
+                &snapshot_rel_path,
+                Path::new(&dest_dir),
+            )
+        },
+    )
+    .await
 }
 
 #[tauri::command]
@@ -989,9 +1242,13 @@ async fn compile_game_art(
     request: ArtCompileRequest,
 ) -> Result<ArtCompileReport, String> {
     let card_for_work = card_path.clone();
-    run_tracked_async_job(&jobs, &card_path, "compile_game_art", Some(30), async move {
-        compile_dual_target_art(Path::new(&card_for_work), &request).await
-    })
+    run_tracked_async_job(
+        &jobs,
+        &card_path,
+        "compile_game_art",
+        Some(30),
+        async move { compile_dual_target_art(Path::new(&card_for_work), &request).await },
+    )
     .await
 }
 
@@ -1001,64 +1258,76 @@ async fn sync_sd_box_art(
     card_path: String,
 ) -> Result<SyncBoxArtReport, String> {
     let card_for_work = card_path.clone();
-    run_tracked_async_job(&jobs, &card_path, "sync_sd_box_art", Some(300), async move {
-        ops_sync_sd_box_art(Path::new(&card_for_work)).await
-    })
+    run_tracked_async_job(
+        &jobs,
+        &card_path,
+        "sync_sd_box_art",
+        Some(300),
+        async move { ops_sync_sd_box_art(Path::new(&card_for_work)).await },
+    )
     .await
 }
 
 #[tauri::command]
-async fn list_rosalina_screenshots(card_path: String) -> Result<ScreenshotGalleryReport, String> {
-    let task = tauri::async_runtime::spawn_blocking(move || {
-        ops_list_rosalina_screenshots(Path::new(&card_path))
-    });
-    match tokio::time::timeout(Duration::from_secs(10), task).await {
-        Ok(Ok(res)) => res,
-        Ok(Err(e)) => Err(format!("Screenshot scan panicked: {e}")),
-        Err(_) => Err("Timed out scanning Rosalina screenshots.".into()),
-    }
+async fn list_rosalina_screenshots(
+    jobs: tauri::State<'_, ActiveVolumeJobs>,
+    card_path: String,
+) -> Result<ScreenshotGalleryReport, String> {
+    let key = card_path.clone();
+    run_tracked_blocking_job(
+        &jobs,
+        &key,
+        "read_list_rosalina_screenshots",
+        Some(30),
+        move || ops_list_rosalina_screenshots(Path::new(&card_path)),
+    )
+    .await
 }
 
 #[tauri::command]
 async fn pull_screenshots_to_mac(
+    jobs: tauri::State<'_, ActiveVolumeJobs>,
     card_path: String,
     dest_dir: String,
 ) -> Result<ScreenshotPullReport, String> {
-    let task = tauri::async_runtime::spawn_blocking(move || {
-        ops_pull_screenshots_to_mac(Path::new(&card_path), Path::new(&dest_dir))
-    });
-    match tokio::time::timeout(Duration::from_secs(30), task).await {
-        Ok(Ok(res)) => res,
-        Ok(Err(e)) => Err(format!("Screenshot pull panicked: {e}")),
-        Err(_) => Err("Timed out exporting Rosalina screenshots to Mac.".into()),
-    }
+    let key = card_path.clone();
+    run_tracked_blocking_job(
+        &jobs,
+        &key,
+        "read_pull_screenshots_to_mac",
+        Some(30),
+        move || ops_pull_screenshots_to_mac(Path::new(&card_path), Path::new(&dest_dir)),
+    )
+    .await
 }
 
 #[tauri::command]
 async fn export_library_play_card(
+    jobs: tauri::State<'_, ActiveVolumeJobs>,
     card_path: String,
     output_png_path: String,
 ) -> Result<PlayCardExportReport, String> {
-    let task = tauri::async_runtime::spawn_blocking(move || {
-        export_library_play_card_png(Path::new(&card_path), Path::new(&output_png_path))
-    });
-    match tokio::time::timeout(Duration::from_secs(15), task).await {
-        Ok(Ok(res)) => res,
-        Ok(Err(e)) => Err(format!("Play card exporter panicked: {e}")),
-        Err(_) => Err("Timed out generating Library & Play Card PNG.".into()),
-    }
+    let key = card_path.clone();
+    run_tracked_blocking_job(
+        &jobs,
+        &key,
+        "read_export_library_play_card",
+        Some(30),
+        move || export_library_play_card_png(Path::new(&card_path), Path::new(&output_png_path)),
+    )
+    .await
 }
 
 #[tauri::command]
-async fn inspect_profiles(card_path: String) -> Result<ProfilesInventory, String> {
-    let task = tauri::async_runtime::spawn_blocking(move || {
+async fn inspect_profiles(
+    jobs: tauri::State<'_, ActiveVolumeJobs>,
+    card_path: String,
+) -> Result<ProfilesInventory, String> {
+    let key = card_path.clone();
+    run_tracked_blocking_job(&jobs, &key, "read_inspect_profiles", Some(30), move || {
         core_inspect_profiles(Path::new(&card_path)).map_err(|e| e.message)
-    });
-    match tokio::time::timeout(Duration::from_secs(15), task).await {
-        Ok(Ok(res)) => res,
-        Ok(Err(e)) => Err(format!("Profiles inspect task panicked: {e}")),
-        Err(_) => Err("Timed out inspecting multi-user profiles on SD card.".into()),
-    }
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1113,13 +1382,22 @@ async fn delete_profile(
 
 #[tauri::command]
 async fn transfer_profile_snapshot(
-    jobs: tauri::State<'_, ActiveVolumeJobs>, card_path: String,
-    from_uid: String, to_uid: String, title: String, moving: bool,
+    jobs: tauri::State<'_, ActiveVolumeJobs>,
+    card_path: String,
+    from_uid: String,
+    to_uid: String,
+    title: String,
+    moving: bool,
 ) -> Result<(), String> {
     let root = PathBuf::from(&card_path);
-    run_tracked_blocking_job(&jobs, &card_path, "transfer_profile_snapshot", None, move || {
-        aura_lens_ops::snapshots::transfer(&root, &from_uid, &to_uid, &title, moving)
-    }).await
+    run_tracked_blocking_job(
+        &jobs,
+        &card_path,
+        "transfer_profile_snapshot",
+        None,
+        move || aura_lens_ops::snapshots::transfer(&root, &from_uid, &to_uid, &title, moving),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1191,14 +1469,22 @@ pub fn run() {
     tauri::Builder::default()
         .manage(ActiveVolumeJobs::default())
         .manage(PendingApp::default())
+        .manage(PendingPlan::default())
         .manage(batches::Pending::default())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
+            open_attribution,
             get_builtin_pack,
             get_builtin_packs,
             list_volumes,
             inspect_card,
-            sync_players, shortcut_scan, homebrew_presence, community_apps, community_page, review_homebrew, apply_homebrew,
+            sync_players,
+            shortcut_scan,
+            homebrew_presence,
+            community_apps,
+            community_page,
+            review_homebrew,
+            apply_homebrew,
             check_3ds_software_status,
             check_upstream_releases,
             stage_local_uf2,
@@ -1209,7 +1495,10 @@ pub fn run() {
             eject_volume,
             get_active_volume_job,
             browse_card,
-            display_cover, eshop_cover, game_details, game_picture,
+            display_cover,
+            eshop_cover,
+            game_details,
+            game_picture,
             read_config_file,
             save_config_file,
             reveal_in_finder,
@@ -1223,9 +1512,12 @@ pub fn run() {
             remove_shell,
             inspect_pico_loaders,
             switch_pico_loader,
-            batches::review_games, batches::transfer_game,
-            ds::ds_status, ds::ds_setup,
-            support::support_snapshot, support::save_support_file,
+            batches::review_games,
+            batches::transfer_game,
+            ds::ds_status,
+            ds::ds_setup,
+            support::support_snapshot,
+            support::save_support_file,
             push_file_to_3ds,
             preview_transfer,
             validate_effect_pack,
@@ -1255,4 +1547,34 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Aura Lens");
+}
+
+#[cfg(test)]
+mod job_tests {
+    use super::*;
+    #[test]
+    fn readers_hold_off_ejection_and_timeouts_keep_the_exact_key() {
+        let jobs = ActiveVolumeJobs::default();
+        let card = tempfile::tempdir().unwrap();
+        let path = card.path().to_str().unwrap();
+        let read = acquire_volume_job(&jobs, path, "read_browse_card").unwrap();
+        assert!(acquire_volume_job(&jobs, path, "read_browse_card").is_err());
+        assert!(acquire_volume_job(&jobs, path, "eject_volume").is_err());
+        mark_volume_job_timed_out(&jobs, &read.volume_key);
+        assert!(jobs.inner.lock().unwrap()[&read.volume_key].timed_out);
+        assert!(acquire_volume_job(&jobs, path, "execute_plan").is_err());
+        drop(read);
+        let eject = acquire_volume_job(&jobs, path, "eject_volume").unwrap();
+        assert!(acquire_volume_job(&jobs, path, "read_browse_card").is_err());
+        assert!(acquire_volume_job(&jobs, path, "execute_plan").is_err());
+        drop(eject);
+        assert!(jobs.inner.lock().unwrap().is_empty());
+    }
+    #[test]
+    fn pushes_and_ftp_cannot_write_the_same_console_concurrently() {
+        let jobs = ActiveVolumeJobs::default();
+        let _push = acquire_volume_job(&jobs, &air_key("192.168.1.8:2048"), "air_sync").unwrap();
+        assert!(acquire_volume_job(&jobs, &air_key("192.168.1.8:5000"), "ftpd_copy").is_err());
+        assert!(acquire_volume_job(&jobs, &air_key("192.168.1.9:5000"), "ftpd_copy").is_ok());
+    }
 }

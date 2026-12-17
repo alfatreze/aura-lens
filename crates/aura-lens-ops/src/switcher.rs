@@ -1,4 +1,5 @@
-use crate::executor::VolumeWriteGuard;
+use crate::executor::{VolumeWriteGuard,resolve_confined_card_path};
+use crate::archive::{open_zip,read_member};
 use crate::github::{
     build_client, cached_artifact_path, download_and_cache, fetch_akmenu_next_asset_by_id,
     fetch_latest_release, fetch_pico_loader_asset, fetch_sanrax_ysmenu_asset,
@@ -13,11 +14,9 @@ use aura_lens_core::{
 };
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
-use zip::ZipArchive;
 
 const EMBEDDED_SWITCHER_NDS: &[u8] = include_bytes!("../../../packs/lumen/LUMEN_SWITCHER.nds");
 const EMBEDDED_SWITCHER_MANIFEST_JSON: &str =
@@ -100,7 +99,7 @@ pub(crate) fn version_existing_boot_file(
     if !is_root_boot_binary(boot_rel) {
         return Ok(None);
     }
-    let boot_abs = card_path.join(boot_rel);
+    let boot_abs = resolve_confined_card_path(card_path, boot_rel)?;
     if !boot_abs.is_file() {
         return Ok(None);
     }
@@ -117,11 +116,11 @@ pub(crate) fn version_existing_boot_file(
     let ts = unix_now();
     let mut backup_rel = format!("_lumen/backups/boot_{ts}/{boot_rel}");
     let mut suffix = 0u32;
-    while card_path.join(&backup_rel).exists() {
+    while resolve_confined_card_path(card_path, &backup_rel)?.exists() {
         suffix += 1;
         backup_rel = format!("_lumen/backups/boot_{ts}_{suffix}/{boot_rel}");
     }
-    let backup_abs = card_path.join(&backup_rel);
+    let backup_abs = resolve_confined_card_path(card_path, &backup_rel)?;
     atomic_write_bytes(&backup_abs, &existing)?;
     let read_back = fs::read(&backup_abs)
         .map_err(|e| format!("Failed verifying boot backup {}: {e}", backup_abs.display()))?;
@@ -140,28 +139,19 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-fn write_asset_bytes(dest: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed creating parent directory {}: {e}", parent.display()))?;
-    }
-    fs::write(dest, bytes)
-        .map_err(|e| format!("Failed writing file {}: {e}", dest.display()))
-}
-
 fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed creating parent directory {}: {e}", parent.display()))?;
     }
     let tmp_name = format!(
-        ".{}.dsdoc.tmp",
+        ".{}.dsdoc.tmp.{}",
         dest.file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("switcher")
+            .unwrap_or("switcher"),std::process::id()
     );
     let tmp = dest.with_file_name(tmp_name);
-    let mut f = File::create(&tmp)
+    let mut f = File::create_new(&tmp)
         .map_err(|e| format!("Failed creating temp file {}: {e}", tmp.display()))?;
     f.write_all(bytes)
         .map_err(|e| format!("Failed writing temp file {}: {e}", tmp.display()))?;
@@ -174,7 +164,7 @@ fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 fn load_or_default_config(card_path: &Path) -> Result<SwitcherConfig, String> {
-    let cfg_path = card_path.join("_switcher/config.json");
+    let cfg_path = resolve_confined_card_path(card_path, "_switcher/config.json")?;
     if cfg_path.is_file() {
         let raw = fs::read_to_string(&cfg_path)
             .map_err(|e| format!("Failed reading _switcher/config.json: {e}"))?;
@@ -191,7 +181,7 @@ fn save_config_disk(card_path: &Path, config: &mut SwitcherConfig) -> Result<(),
     validate_switcher_config(config).map_err(|e| e.message)?;
     let bytes = serde_json::to_vec_pretty(config)
         .map_err(|e| format!("Failed serializing switcher config: {e}"))?;
-    atomic_write_bytes(&card_path.join("_switcher/config.json"), &bytes)
+    atomic_write_bytes(&resolve_confined_card_path(card_path, "_switcher/config.json")?, &bytes)
 }
 
 fn make_unique_shell_id(cfg: &SwitcherConfig, base: &str, version: &str) -> Result<String, String> {
@@ -219,7 +209,7 @@ where
 {
     let file = File::open(zip_path)
         .map_err(|e| format!("Failed opening archive {}: {e}", zip_path.display()))?;
-    let mut archive = ZipArchive::new(file)
+    let mut archive = open_zip(file)
         .map_err(|e| format!("Failed reading ZIP {}: {e}", zip_path.display()))?;
 
     for i in 0..archive.len() {
@@ -237,39 +227,11 @@ where
             continue;
         };
         validate_rel_path(&dest_rel).map_err(|e| e.message)?;
-        let mut buf = Vec::new();
-        entry
-            .read_to_end(&mut buf)
-            .map_err(|e| format!("Failed reading archive entry {}: {e}", entry.name()))?;
+        let buf = read_member(&mut entry)?;
         if is_root_boot_binary(&dest_rel) {
             version_existing_boot_file(card_path, &dest_rel, &buf)?;
         }
-        write_asset_bytes(&card_path.join(&dest_rel), &buf)?;
-    }
-    Ok(())
-}
-
-fn extract_7z_to_temp(archive_path: &Path, temp_dir: &Path) -> Result<(), String> {
-    if temp_dir.exists() {
-        fs::remove_dir_all(temp_dir)
-            .map_err(|e| format!("Failed clearing temp extract dir: {e}"))?;
-    }
-    fs::create_dir_all(temp_dir)
-        .map_err(|e| format!("Failed creating temp extract dir: {e}"))?;
-
-    let status = Command::new("/usr/bin/tar")
-        .arg("-xf")
-        .arg(archive_path)
-        .arg("-C")
-        .arg(temp_dir)
-        .status()
-        .map_err(|e| format!("Failed running archive extractor (/usr/bin/tar): {e}"))?;
-
-    if !status.success() {
-        return Err(format!(
-            "Failed extracting {} — try Add Local .nds after extracting manually.",
-            archive_path.display()
-        ));
+        atomic_write_bytes(&resolve_confined_card_path(card_path, &dest_rel)?, &buf)?;
     }
     Ok(())
 }
@@ -278,7 +240,7 @@ fn copy_extracted_tree(src_root: &Path, src_sub: &str, dest_root: &Path, dest_re
     let base = if src_sub.is_empty() {
         src_root.to_path_buf()
     } else {
-        src_root.join(src_sub)
+        resolve_confined_card_path(src_root, src_sub)?
     };
     if !base.is_dir() {
         return Ok(());
@@ -309,7 +271,7 @@ fn copy_extracted_tree(src_root: &Path, src_sub: &str, dest_root: &Path, dest_re
                 validate_rel_path(&dest_rel).map_err(|e| e.message)?;
                 let bytes = fs::read(&p)
                     .map_err(|e| format!("Failed reading extracted file {}: {e}", p.display()))?;
-                write_asset_bytes(&dest_root.join(&dest_rel), &bytes)?;
+                atomic_write_bytes(&resolve_confined_card_path(dest_root, &dest_rel)?, &bytes)?;
             }
         }
         Ok(())
@@ -361,7 +323,7 @@ pub fn install_pico_loader_zip_to_card(
 ) -> Result<(), String> {
     let file = File::open(zip_path)
         .map_err(|e| format!("Failed opening archive {}: {e}", zip_path.display()))?;
-    let mut archive = ZipArchive::new(file)
+    let mut archive = open_zip(file)
         .map_err(|e| format!("Failed reading ZIP {}: {e}", zip_path.display()))?;
 
     let mut loader_9: Option<Vec<u8>> = None;
@@ -393,10 +355,7 @@ pub fn install_pico_loader_zip_to_card(
         }
         validate_rel_path(&candidate_rel).map_err(|e| e.message)?;
 
-        let mut buf = Vec::new();
-        entry
-            .read_to_end(&mut buf)
-            .map_err(|e| format!("Failed reading archive entry {}: {e}", entry.name()))?;
+        let buf = read_member(&mut entry)?;
 
         if candidate_rel == "_pico/picoLoader9.bin" {
             loader_9 = Some(buf);
@@ -434,7 +393,7 @@ pub fn install_pico_loader_zip_to_card(
     // Coordinate core loader pair swap first; support files are snapshotted & rolled back if any write fails.
     let mut prev_support: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
     for (rel, _) in &support_files {
-        let abs = card_path.join(rel);
+        let abs = resolve_confined_card_path(card_path, rel)?;
         let prev = match fs::symlink_metadata(&abs) {
             Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => Some(
                 fs::read(&abs)
@@ -455,7 +414,7 @@ pub fn install_pico_loader_zip_to_card(
     install_pico_loader_binaries_tx_inner(card_path, pack_id, &bytes_9, &bytes_7)?;
 
     for (rel, bytes) in support_files {
-        if let Err(err) = atomic_write_bytes(&card_path.join(&rel), &bytes) {
+        if let Err(err) = atomic_write_bytes(&resolve_confined_card_path(card_path, &rel)?, &bytes) {
             for (abs, prev_opt) in prev_support {
                 if let Some(old) = prev_opt {
                     let _ = atomic_write_bytes(&abs, &old);
@@ -474,8 +433,8 @@ async fn ensure_pico_loader_runtime(
     card_path: &Path,
     target: DeviceTarget,
 ) -> Result<(), String> {
-    if card_path.join("_pico/picoLoader7.bin").is_file()
-        && card_path.join("_pico/picoLoader9.bin").is_file()
+    if resolve_confined_card_path(card_path, "_pico/picoLoader7.bin")?.is_file()
+        && resolve_confined_card_path(card_path, "_pico/picoLoader9.bin")?.is_file()
     {
         return Ok(());
     }
@@ -508,7 +467,7 @@ async fn ensure_m3_pico_boot_shims(
     cache_dir: &Path,
     card_path: &Path,
 ) -> Result<(), String> {
-    if card_path.join("SYSTEM/g6dsload.eng").is_file() {
+    if resolve_confined_card_path(card_path, "SYSTEM/g6dsload.eng")?.is_file() {
         return Ok(());
     }
 
@@ -524,6 +483,7 @@ async fn ensure_m3_pico_boot_shims(
     .await?;
     let zip_path = cached_artifact_path(cache_dir, &art.id, &art.version_tag, &art.filename);
 
+    let _guard = VolumeWriteGuard::acquire(card_path)?;
     extract_zip_filtered(&zip_path, card_path, |name| {
         if matches!(
             name,
@@ -548,33 +508,9 @@ pub fn get_shell_catalog(target: DeviceTarget) -> Vec<CatalogShellSpec> {
     builtin_shell_catalog(target)
 }
 
-pub fn detect_local_aura_lite_build() -> Option<String> {
-    let workspace_parent = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .and_then(|p| p.parent())
-        .map(|p| p.to_path_buf());
-    let candidates = [
-        workspace_parent
-            .as_ref()
-            .map(|p| p.join("aura-lite/LAUNCHER.nds")),
-        workspace_parent
-            .as_ref()
-            .map(|p| p.join("sakura-infinite/LAUNCHER.nds")),
-        Some(PathBuf::from(
-            "/Users/abel.santos/Downloads/DEV PROJECTS/ds-ecosystem/aura-lite/LAUNCHER.nds",
-        )),
-    ];
-    for cand in candidates.into_iter().flatten() {
-        if cand.is_file() {
-            return Some(cand.display().to_string());
-        }
-    }
-    None
-}
-
-pub fn detect_local_sakura_build() -> Option<String> {
-    detect_local_aura_lite_build()
+pub fn detect_local_sakura_build(bundle: &Path) -> Option<String> {
+    crate::ds_support::bundled_file(bundle, "LAUNCHER.nds").ok()?;
+    Some(bundle.join("LAUNCHER.nds").display().to_string())
 }
 
 fn ensure_switcher_supported(target: DeviceTarget) -> Result<(), String> {
@@ -621,7 +557,7 @@ pub async fn install_switcher_bootloader(
 
     let _guard = VolumeWriteGuard::acquire(card_path)?;
     let boot_rel = boot_entry_rel_path(target);
-    let boot_abs = card_path.join(boot_rel);
+    let boot_abs = resolve_confined_card_path(card_path, boot_rel)?;
     let mut cfg = load_or_default_config(card_path)?;
 
     // Preserve any existing non-switcher launcher non-destructively AND version any existing boot file!
@@ -631,7 +567,7 @@ pub async fn install_switcher_bootloader(
         && existing_bytes.len() >= 512
     {
         let backup_rel = "_switcher/shells/previous-boot/boot.nds";
-        let backup_abs = card_path.join(backup_rel);
+        let backup_abs = resolve_confined_card_path(card_path, backup_rel)?;
         if !backup_abs.is_file() {
             atomic_write_bytes(&backup_abs, &existing_bytes)?;
         }
@@ -709,7 +645,7 @@ pub fn add_local_shell(
     };
     let id = make_unique_shell_id(&cfg, &display_name, &clean_ver)?;
     let dest_rel = format!("_switcher/shells/{id}/boot.nds");
-    atomic_write_bytes(&card_path.join(&dest_rel), &bytes)?;
+    atomic_write_bytes(&resolve_confined_card_path(card_path, &dest_rel)?, &bytes)?;
 
     let clean_loader = if loader_dir.trim().is_empty() {
         "/_pico".to_string()
@@ -744,6 +680,7 @@ pub fn add_local_shell(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn add_community_shell(
+    bundle: &Path,
     cache_dir: &Path,
     card_path: &Path,
     target: DeviceTarget,
@@ -772,28 +709,22 @@ pub async fn add_community_shell(
         );
     }
 
+    // Verify the exact bundled payload before staging a runtime on the card.
+    let aura_lite = if matches!(catalog_id.as_str(), "aura_lite" | "sakura_infinite") {
+        Some(crate::ds_support::bundled_file(bundle, "LAUNCHER.nds")?)
+    } else {None};
     ensure_pico_loader_runtime(cache_dir, card_path, target).await?;
 
     let client = build_client()?;
     let (family, default_name, version_tag, staged_nds_bytes, notes) = match catalog_id.as_str() {
         "aura_lite" | "sakura_infinite" => {
-            let local_path = detect_local_aura_lite_build().ok_or_else(|| {
-                "Local aura-lite/LAUNCHER.nds was not found on disk — use 'Import Custom .nds' to select your built LAUNCHER.nds.".to_string()
-            })?;
-            let bytes = fs::read(&local_path)
-                .map_err(|e| format!("Failed reading Aura Lite build {local_path}: {e}"))?;
-            if let Some(repo_root) = Path::new(&local_path).parent()
-                && repo_root.join("_pico/themes").is_dir()
-            {
-                let _guard = VolumeWriteGuard::acquire(card_path)?;
-                copy_extracted_tree(repo_root, "_pico/themes", card_path, "_pico/themes")?;
-            }
+            let bytes = aura_lite.ok_or("Bundled Aura Lite unavailable.")?;
             (
                 ShellFamily::AuraLite,
                 "Aura Lite".to_string(),
                 custom_version.unwrap_or_else(|| "1.0.0".into()),
                 bytes,
-                "Built from aura-lite workspace".to_string(),
+                "Bundled with Aura Lens".to_string(),
             )
         }
         "pico_launcher" => {
@@ -817,14 +748,13 @@ pub async fn add_community_shell(
             {
                 let file = File::open(&zip_path)
                     .map_err(|e| format!("Failed opening {}: {e}", zip_path.display()))?;
-                let mut archive = ZipArchive::new(file)
+                let mut archive = open_zip(file)
                     .map_err(|e| format!("Failed reading ZIP: {e}"))?;
                 for i in 0..archive.len() {
                     let mut entry = archive.by_index(i).map_err(|e| format!("{e}"))?;
                     let norm = entry.name().replace('\\', "/");
                     if !entry.is_dir() && norm.to_ascii_lowercase().ends_with(".nds") {
-                        let mut b = Vec::new();
-                        entry.read_to_end(&mut b).map_err(|e| format!("{e}"))?;
+                        let b = read_member(&mut entry)?;
                         extracted_nds = Some(b);
                         break;
                     }
@@ -833,7 +763,7 @@ pub async fn add_community_shell(
             {
                 let _guard = VolumeWriteGuard::acquire(card_path)?;
                 extract_zip_filtered(&zip_path, card_path, |name| {
-                    if name.starts_with("_pico/themes/") && !card_path.join(name).exists() {
+                    if name.starts_with("_pico/themes/") && resolve_confined_card_path(card_path,name).is_ok_and(|p| !p.exists()) {
                         Some(name.to_string())
                     } else {
                         None
@@ -862,7 +792,7 @@ pub async fn add_community_shell(
             {
                 let file = File::open(&zip_path)
                     .map_err(|e| format!("Failed opening {}: {e}", zip_path.display()))?;
-                let mut archive = ZipArchive::new(file)
+                let mut archive = open_zip(file)
                     .map_err(|e| format!("Failed reading ZIP: {e}"))?;
                 for i in 0..archive.len() {
                     let mut entry = archive.by_index(i).map_err(|e| format!("{e}"))?;
@@ -870,8 +800,7 @@ pub async fn add_community_shell(
                     if !entry.is_dir()
                         && (lower == "boot.nds" || lower == "_picoboot.nds" || lower.ends_with("/boot.nds"))
                     {
-                        let mut b = Vec::new();
-                        entry.read_to_end(&mut b).map_err(|e| format!("{e}"))?;
+                        let b = read_member(&mut entry)?;
                         extracted_nds = Some(b);
                         break;
                     }
@@ -908,7 +837,7 @@ pub async fn add_community_shell(
             {
                 let file = File::open(&zip_path)
                     .map_err(|e| format!("Failed opening {}: {e}", zip_path.display()))?;
-                let mut archive = ZipArchive::new(file)
+                let mut archive = open_zip(file)
                     .map_err(|e| format!("Failed reading ZIP: {e}"))?;
                 for i in 0..archive.len() {
                     let mut entry = archive.by_index(i).map_err(|e| format!("{e}"))?;
@@ -916,8 +845,7 @@ pub async fn add_community_shell(
                     if !entry.is_dir()
                         && (lower.ends_with("ysmenu.nds") || lower.ends_with(".nds"))
                     {
-                        let mut b = Vec::new();
-                        entry.read_to_end(&mut b).map_err(|e| format!("{e}"))?;
+                        let b = read_member(&mut entry)?;
                         extracted_nds = Some(b);
                         break;
                     }
@@ -962,17 +890,17 @@ pub async fn add_community_shell(
             )
             .await?;
             let archive_path = cached_artifact_path(cache_dir, &art.id, &art.version_tag, &art.filename);
-            let tmp_dir = cache_dir.join("_extract_twilight");
-            extract_7z_to_temp(&archive_path, &tmp_dir)?;
-            let boot_nds = find_first_matching_file(&tmp_dir, &|n| n == "boot.nds")
+            let temp = crate::archive::stage(&archive_path)?;
+            let tmp_dir = temp.path();
+            let boot_nds = find_first_matching_file(tmp_dir, &|n| n == "boot.nds")
                 .ok_or_else(|| "Could not locate BOOT.NDS in TWiLight Menu++ archive".to_string())?;
             let nds_bytes = fs::read(&boot_nds)
                 .map_err(|e| format!("Failed reading TWiLight BOOT.NDS: {e}"))?;
             {
                 let _guard = VolumeWriteGuard::acquire(card_path)?;
-                copy_extracted_tree(&tmp_dir, "_nds/TWiLightMenu", card_path, "_nds/TWiLightMenu")?;
+                copy_extracted_tree(tmp_dir, "_nds/TWiLightMenu", card_path, "_nds/TWiLightMenu")?;
             }
-            let _ = fs::remove_dir_all(&tmp_dir);
+
             (
                 ShellFamily::TwilightMenu,
                 "TWiLight Menu++".to_string(),
@@ -1004,12 +932,12 @@ pub async fn add_community_shell(
             let nds_bytes = if asset.name.to_ascii_lowercase().ends_with(".nds") {
                 fs::read(&archive_path).map_err(|e| format!("{e}"))?
             } else {
-                let tmp_dir = cache_dir.join("_extract_gm9i");
-                extract_7z_to_temp(&archive_path, &tmp_dir)?;
-                let gm9 = find_first_matching_file(&tmp_dir, &|n| n.ends_with("godmode9i.nds") || n.ends_with(".nds"))
+                let temp = crate::archive::stage(&archive_path)?;
+                let tmp_dir = temp.path();
+                let gm9 = find_first_matching_file(tmp_dir, &|n| n.ends_with("godmode9i.nds") || n.ends_with(".nds"))
                     .ok_or_else(|| "Could not locate GodMode9i.nds in archive".to_string())?;
                 let b = fs::read(&gm9).map_err(|e| format!("{e}"))?;
-                let _ = fs::remove_dir_all(&tmp_dir);
+
                 b
             };
             (
@@ -1048,7 +976,7 @@ pub async fn add_community_shell(
     let mut cfg = load_or_default_config(card_path)?;
     let id = make_unique_shell_id(&cfg, &default_name, &version_tag)?;
     let dest_rel = format!("_switcher/shells/{id}/boot.nds");
-    atomic_write_bytes(&card_path.join(&dest_rel), &staged_nds_bytes)?;
+    atomic_write_bytes(&resolve_confined_card_path(card_path, &dest_rel)?, &staged_nds_bytes)?;
 
     let entry = ShellEntry {
         id: id.clone(),
@@ -1105,8 +1033,12 @@ pub fn remove_shell(
         cfg.last_booted_id = None;
     }
 
-    let managed_dir = card_path.join("_switcher/shells").join(&clean_id);
-    if managed_dir.is_dir() {
+    let managed_dir = resolve_confined_card_path(card_path,&format!("_switcher/shells/{clean_id}"))?;
+    if managed_dir.try_exists().map_err(|e|e.to_string())? {
+        let meta = fs::symlink_metadata(&managed_dir).map_err(|e|e.to_string())?;
+        if !meta.is_dir() || meta.is_symlink() {
+            return Err("Shell folder is not a real directory.".into());
+        }
         fs::remove_dir_all(&managed_dir)
             .map_err(|e| format!("Failed removing shell folder {}: {e}", managed_dir.display()))?;
     }
@@ -1128,6 +1060,37 @@ mod tests {
         buf[0x0A..0x0C].copy_from_slice(&api_version.to_le_bytes());
         buf[0x480..0x484].copy_from_slice(&PLE1_MAGIC.to_le_bytes());
         buf
+    }
+
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_shell_never_follows_a_symlinked_parent() {
+        use std::os::unix::fs::symlink;
+        let card = tempdir().unwrap();
+        let external = tempdir().unwrap();
+        fs::create_dir_all(external.path().join("sample")).unwrap();
+        let sentinel = external.path().join("sample/boot.nds");
+        fs::write(&sentinel,b"keep").unwrap();
+        fs::create_dir(card.path().join("_switcher")).unwrap();
+        symlink(external.path(),card.path().join("_switcher/shells")).unwrap();
+        assert!(remove_shell(card.path(),DeviceTarget::DspicoSd,"sample").unwrap_err().contains("Symlink"));
+        assert_eq!(fs::read(sentinel).unwrap(),b"keep");
+        assert!(!card.path().join("_switcher/config.json").exists());
+    }
+
+    #[test]
+    fn late_zip_link_is_rejected_before_first_file_is_written() {
+        let dir=tempdir().unwrap();
+        let card=tempdir().unwrap();
+        let zip_path=dir.path().join("test.zip");
+        let mut zip=zip::ZipWriter::new(File::create(&zip_path).unwrap());
+        zip.start_file("boot.nds",SimpleFileOptions::default()).unwrap();
+        zip.write_all(b"first").unwrap();
+        zip.add_symlink("link","boot.nds",SimpleFileOptions::default()).unwrap();
+        zip.finish().unwrap();
+        assert!(extract_zip_filtered(&zip_path,card.path(),|name|Some(name.to_string())).is_err());
+        assert_eq!(fs::read_dir(card.path()).unwrap().count(),0);
     }
 
     #[test]

@@ -14,10 +14,15 @@
   },
   "bundle": {
     "resources": {
-      "../../aura/ds-probe/AuraProbe.nds": "ds/AuraProbe.nds",
-      "../../aura/Aura.3dsx": "ds/Aura.3dsx",
-      "../../aura/Aura.cia": "ds/Aura.cia",
-      "../../aura/twl-bridge/AURA_TWL_BRIDGE.nds": "ds/AURA_TWL_BRIDGE.nds"
+      "../packs/ds/Aura.3dsx": "ds/Aura.3dsx",
+      "../packs/ds/Aura.cia": "ds/Aura.cia",
+      "../packs/ds/AURA_TWL_BRIDGE.nds": "ds/AURA_TWL_BRIDGE.nds",
+      "../packs/ds/AuraProbe.nds": "ds/AuraProbe.nds",
+      "../packs/ds/LAUNCHER.nds": "ds/LAUNCHER.nds",
+      "../packs/PROVENANCE.json": "PROVENANCE.json",
+      "../NOTICE": "NOTICE",
+      "../LICENSE": "LICENSE",
+      "../packs/notices/": "notices/"
     },
     "targets": [
       "app"
@@ -35,6 +40,10 @@
       "script": "npm run build -- --mode lens-dev --outDir dist-dev",
       "cwd": "../ui"
     },
-    "frontendDist": "../ui/dist-dev"
+    "frontendDist": "../ui/dist-dev",
+    "beforeDevCommand": {
+      "script": "npm run dev -- --mode lens-dev",
+      "cwd": "../ui"
+    }
   }
 }

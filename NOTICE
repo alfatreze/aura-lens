@@ -13,3 +13,26 @@ Third-Party Notices:
   including Luma3DS, boot9strap, GodMode9, LNH-team/pico-loader,
   LNH-team/pico-launcher, coderkei/akmenu-next, coderkei/dspico-hybrid-fw,
   and RetroGameFan YSMenu packages under their respective licenses.
+
+Bundle inventory and checksums are in PROVENANCE.json. Component license
+texts and additional attributions are in notices/.
+
+- Aura.3dsx, Aura.cia, AURA_TWL_BRIDGE.nds and AuraProbe.nds are Aura
+  project builds. Aura and aura-core are Apache-2.0. SDK and third-party
+  components include libctru, citro2d, citro3d, BlocksDS, libnds, libfat,
+  quirc, cacert.pem, libcurl, mbedTLS, zlib and libpng. See notices/Aura.txt.
+- LAUNCHER.nds is Aura Lite, derived from LNH-team/pico-launcher.
+  See notices/Aura-Lite.txt and the accompanying license texts.
+- The vendored tau-omega engine is distributed under MIT. Copyright
+  (c) 2026 Abel Santos. See notices/tau-omega.txt.
+- The adapted catalog/3ds.json title and product-code table is by No-Intro
+  via Libretro Database contributors. The adapted table remains available
+  under CC BY-SA 4.0, including its ShareAlike terms. See notices/3ds-catalog.md
+  for source links and edits. https://creativecommons.org/licenses/by-sa/4.0/
+- Lens obtains the external ROMList.h save-size data on user request from
+  DS-Homebrew/TWiLightMenu (derived from melonDS, GPL-3.0). It is left
+  unmodified on the user's card. No copy is linked into this app.
+  https://github.com/DS-Homebrew/TWiLightMenu/blob/f40a056d1af930adbda52850f41ef9fd3f16a059/universal/include/ROMList.h
+- boot9strap and GodMode9 are external GPL-3.0 projects.
+  https://github.com/SciresM/boot9strap/blob/master/LICENSE
+  https://github.com/d0k3/GodMode9/blob/master/license.txt

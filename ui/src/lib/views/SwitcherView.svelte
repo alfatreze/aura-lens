@@ -31,10 +31,11 @@
   interface Props {
     cardPath: string;
     target: DeviceTarget;
+    busy?: boolean;
     onChanged?: () => void;
   }
 
-  let { cardPath, target, onChanged }: Props = $props();
+  let { cardPath, target, onChanged, busy=$bindable(false) }: Props = $props();
 
   const HOTKEYS: Array<{ value: BootHotkey; label: string }> = [
     { value: 'none', label: 'No Hotkey' },
@@ -82,6 +83,7 @@
 
   let loading = $state(false);
   let busyLabel = $state<string | null>(null);
+  $effect(()=>{busy=loading||!!busyLabel;return ()=>{busy=false}});
   let errorMsg = $state<string | null>(null);
   let successMsg = $state<string | null>(null);
 
@@ -638,6 +640,7 @@
                   <Button
                     variant="ghost"
                     size="xs"
+                    ariaLabel={`Remove ${item.entry.name}`}
                     onclick={() => (confirmRemoveId = item.entry.id)}
                   >
                     <Icon name="trash" size={13} />

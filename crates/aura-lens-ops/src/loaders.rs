@@ -1,5 +1,5 @@
 use crate::atomic_fs::{self, CandidateState};
-use crate::executor::VolumeWriteGuard;
+use crate::executor::{VolumeWriteGuard, resolve_confined_card_path};
 use aura_lens_core::{
     LUMEN_LOADERS_DIR_REL, PICO_ACTIVE_DIR_REL, PICO_SWAP_JOURNAL_REL, PICO_TX_DIR_REL,
     PICO_TX_NEW_DIR_REL, PICO_TX_PREV_DIR_REL, PicoLoaderInventory, inspect_pico_loaders,
@@ -176,24 +176,23 @@ struct TxPaths {
 }
 
 impl TxPaths {
-    fn for_card(card_path: &Path) -> Self {
-        let pico_dir = card_path.join(PICO_ACTIVE_DIR_REL);
-        let prev_dir = card_path.join(PICO_TX_PREV_DIR_REL);
-        let new_dir = card_path.join(PICO_TX_NEW_DIR_REL);
-        Self {
-            lumen_dir: card_path.join("_lumen"),
-            tx_root: card_path.join(PICO_TX_DIR_REL),
-            journal_path: card_path.join(PICO_SWAP_JOURNAL_REL),
-            dst9: pico_dir.join("picoLoader9.bin"),
-            dst7: pico_dir.join("picoLoader7.bin"),
-            prev9: prev_dir.join("picoLoader9.bin"),
-            prev7: prev_dir.join("picoLoader7.bin"),
-            new9: new_dir.join("picoLoader9.bin"),
-            new7: new_dir.join("picoLoader7.bin"),
-            pico_dir,
-            prev_dir,
-            new_dir,
-        }
+    fn for_card(card_path: &Path) -> Result<Self,String> {
+        let path = |rel: &str| resolve_confined_card_path(card_path,rel);
+        let loader = |dir: &str, cpu: u8| path(&format!("{dir}/picoLoader{cpu}.bin"));
+        Ok(Self {
+            lumen_dir: path("_lumen")?,
+            tx_root: path(PICO_TX_DIR_REL)?,
+            journal_path: path(PICO_SWAP_JOURNAL_REL)?,
+            dst9: loader(PICO_ACTIVE_DIR_REL,9)?,
+            dst7: loader(PICO_ACTIVE_DIR_REL,7)?,
+            prev9: loader(PICO_TX_PREV_DIR_REL,9)?,
+            prev7: loader(PICO_TX_PREV_DIR_REL,7)?,
+            new9: loader(PICO_TX_NEW_DIR_REL,9)?,
+            new7: loader(PICO_TX_NEW_DIR_REL,7)?,
+            pico_dir: path(PICO_ACTIVE_DIR_REL)?,
+            prev_dir: path(PICO_TX_PREV_DIR_REL)?,
+            new_dir: path(PICO_TX_NEW_DIR_REL)?,
+        })
     }
 }
 
@@ -431,7 +430,12 @@ fn recover_loader_protocol_file(
 /// Never moves/deletes `_pico/` or touches unrelated files/subdirs (including `*.bak`/`*.part`)
 /// inside `_pico/`.
 pub fn recover_pico_swap_v2(card_path: &Path) -> Result<bool, String> {
-    let p = TxPaths::for_card(card_path);
+    let _guard = VolumeWriteGuard::acquire(card_path)?;
+    recover_pico_swap_locked(card_path)
+}
+
+fn recover_pico_swap_locked(card_path: &Path) -> Result<bool, String> {
+    let p = TxPaths::for_card(card_path)?;
     let journal_part = atomic_fs::part_path_for(&p.journal_path);
     let journal_bak = atomic_fs::bak_path_for(&p.journal_path);
 
@@ -579,7 +583,7 @@ pub(crate) fn install_pico_loader_binaries_tx_inner(
     let clean_pack_id = normalize_tx_pack_id(pack_id)?;
 
     // 1. Recover any pending transaction first; block cleanly if journal is unknown/corrupt.
-    recover_pico_swap_v2(card_path)?;
+    recover_pico_swap_locked(card_path)?;
 
     // 2. Validate incoming pair BEFORE touching /_pico or /_lumen/.pico_tx!
     parse_pico_loader_images(bytes_9, bytes_7).map_err(|e| {
@@ -591,7 +595,7 @@ pub(crate) fn install_pico_loader_binaries_tx_inner(
 
     let new_sha9 = sha256_hex(bytes_9);
     let new_sha7 = sha256_hex(bytes_7);
-    let p = TxPaths::for_card(card_path);
+    let p = TxPaths::for_card(card_path)?;
 
     let had_prev9 = probe_regular_file(&p.dst9)? == ProbeStatus::Regular;
     let had_prev7 = probe_regular_file(&p.dst7)? == ProbeStatus::Regular;
@@ -648,7 +652,7 @@ pub(crate) fn install_pico_loader_binaries_tx_inner(
         write_verified_loader_bin(&p.new7, bytes_7, &new_sha7)?;
         verify_active_pair_with_sha_and_image(&p.new9, &p.new7, &new_sha9, &new_sha7)
     })() {
-        let _ = recover_pico_swap_v2(card_path);
+        let _ = recover_pico_swap_locked(card_path);
         return Err(err);
     }
 
@@ -664,7 +668,7 @@ pub(crate) fn install_pico_loader_binaries_tx_inner(
         }
         Ok(())
     })() {
-        let _ = recover_pico_swap_v2(card_path);
+        let _ = recover_pico_swap_locked(card_path);
         return Err(err);
     }
 
@@ -676,14 +680,14 @@ pub(crate) fn install_pico_loader_binaries_tx_inner(
         write_verified_loader_bin(&p.dst7, bytes_7, &new_sha7)?;
         Ok(())
     })() {
-        let _ = recover_pico_swap_v2(card_path);
+        let _ = recover_pico_swap_locked(card_path);
         return Err(err);
     }
 
     // Phase 4: VERIFYING
     journal.phase = "VERIFYING".into();
     if let Err(err) = write_journal_v2(&p.journal_path, &journal) {
-        let _ = recover_pico_swap_v2(card_path);
+        let _ = recover_pico_swap_locked(card_path);
         return Err(err);
     }
 
@@ -732,9 +736,9 @@ pub fn switch_active_pico_loader(
     let clean_id = sanitize_loader_pack_id(pack_id).map_err(|e| e.message)?;
     let _guard = VolumeWriteGuard::acquire(card_path)?;
 
-    let pack_dir = card_path.join(LUMEN_LOADERS_DIR_REL).join(&clean_id);
-    let src_9 = pack_dir.join("picoLoader9.bin");
-    let src_7 = pack_dir.join("picoLoader7.bin");
+    let pack_dir = format!("{LUMEN_LOADERS_DIR_REL}/{clean_id}");
+    let src_9 = resolve_confined_card_path(card_path, &format!("{pack_dir}/picoLoader9.bin"))?;
+    let src_7 = resolve_confined_card_path(card_path, &format!("{pack_dir}/picoLoader7.bin"))?;
     if !src_9.is_file() || !src_7.is_file() {
         return Err(format!(
             "Loader pack '{clean_id}' is missing picoLoader9.bin or picoLoader7.bin under /{LUMEN_LOADERS_DIR_REL}/{clean_id}/"
@@ -818,6 +822,21 @@ mod tests {
             fs::read(root.join("_pico/cheats/game.dat")).unwrap(),
             b"keep-cheat"
         );
+    }
+
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_and_install_refuse_redirected_loader_roots() {
+        for folder in ["_lumen","_pico"] {
+            let card = tempfile::tempdir().unwrap();
+            let external = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(external.path(),card.path().join(folder)).unwrap();
+            let err = recover_pico_swap_v2(card.path()).unwrap_err();
+            assert!(err.contains("Symlink"),"{err}");
+            assert!(install_pico_loader_binaries_tx(card.path(),"demo",b"123",b"123").unwrap_err().contains("Symlink"));
+            assert_eq!(fs::read_dir(external.path()).unwrap().count(),0);
+        }
     }
 
     #[test]

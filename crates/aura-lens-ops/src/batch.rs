@@ -50,10 +50,7 @@ pub struct Plan {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Mount {
     pub(crate) target: DeviceTarget,
-    #[cfg(unix)]
-    identity: (u64, u64),
-    #[cfg(not(unix))]
-    identity: Option<std::time::SystemTime>,
+    identity:String,
 }
 pub(crate) fn mount(root: &Path) -> Result<Mount> {
     let meta = fs::symlink_metadata(root).map_err(|_| "Reconnect the card and review again.")?;
@@ -64,13 +61,7 @@ pub(crate) fn mount(root: &Path) -> Result<Mount> {
     if matches!(target, DeviceTarget::Unknown | DeviceTarget::DspicoUf2) {
         return Err("Choose a recognized console SD or flashcart.".into());
     }
-    #[cfg(unix)]
-    let identity = {
-        use std::os::unix::fs::MetadataExt;
-        (meta.dev(), meta.ino())
-    };
-    #[cfg(not(unix))]
-    let identity = meta.created().ok();
+    let identity=aura_lens_core::inspect::root_token(root).map_err(|e|e.message)?;
     Ok(Mount { target, identity })
 }
 
@@ -141,7 +132,70 @@ fn header_crc(data: &[u8]) -> u16 {
     crc
 }
 
-fn check_item(item: &mut Item, catalog: &Catalog, target: DeviceTarget, wifi: bool) -> Result<()> {
+pub(crate) fn validate_nds(header: &[u8], size: u64) -> Result<()> {
+    if header.len() < 0x160
+        || !matches!(header[0x12], 0 | 2 | 3)
+        || header_crc(&header[..0x15e]).to_le_bytes() != header[0x15e..0x160]
+    {
+        return Err("The DS header checksum does not match. Check the original file.".into());
+    }
+    for p in [0x20, 0x30] {
+        let offset = u32::from_le_bytes(header[p..p + 4].try_into().unwrap()) as u64;
+        let len = u32::from_le_bytes(header[p + 12..p + 16].try_into().unwrap()) as u64;
+        if offset < 0x160 || len == 0 || offset + len > size {
+            return Err("Incomplete DS game. Check the original file.".into());
+        }
+    }
+    Ok(())
+}
+
+// Keep the table bounds and content-size checks in sync with Aura's
+// InspectCiaFileMetadata. No content is copied before we check the title class.
+pub(crate) fn validate_cia(mut file: impl Read + io::Seek, bytes: u64) -> Result<u64> {
+    let bad = "Incomplete CIA. Check the original file.";
+    let mut hdr = [0; 32];
+    file.rewind()
+        .and_then(|_| file.read_exact(&mut hdr))
+        .map_err(|_| bad)?;
+    let length = |p| u32::from_le_bytes(hdr[p..p + 4].try_into().unwrap()) as u64;
+    let offset = [0, 8, 12]
+        .into_iter()
+        .map(|p| length(p).next_multiple_of(64))
+        .sum::<u64>();
+    let content = u64::from_le_bytes(hdr[24..32].try_into().unwrap());
+    let size = length(16);
+    if !hdr.starts_with(&[0x20, 0x20, 0, 0, 0, 0])
+        || length(8) == 0
+        || length(12) == 0
+        || !(0xb34..=1024 * 1024).contains(&size)
+        || content == 0
+        || offset + size.next_multiple_of(64) > bytes.saturating_sub(content)
+    {
+        return Err(bad.into());
+    }
+    let mut tmd = vec![0; size as usize];
+    file.seek(io::SeekFrom::Start(offset))
+        .and_then(|_| file.read_exact(&mut tmd))
+        .map_err(|_| bad)?;
+    let id = u64::from_be_bytes(tmd[0x18c..0x194].try_into().unwrap());
+    if id >> 32 != 0x00040000 || id as u32 == 0 {
+        return Err(
+            "Only base applications are supported. Updates, DLC and system titles are excluded."
+                .into(),
+        );
+    }
+    let count = u16::from_be_bytes(tmd[0x1de..0x1e0].try_into().unwrap()) as usize;
+    let records = tmd.get(0xb04..0xb04 + count * 0x30).ok_or(bad)?;
+    let total = records.chunks_exact(0x30).try_fold(0u64, |sum, record| {
+        sum.checked_add(u64::from_be_bytes(record[8..16].try_into().unwrap()))
+    });
+    if count == 0 || total != Some(content) {
+        return Err(bad.into());
+    }
+    Ok(id)
+}
+
+fn check_item(item: &mut Item, catalog: &Catalog, target: DeviceTarget) -> Result<()> {
     let path = Path::new(&item.source);
     let ext = extension_of(&item.name);
     let platform = match ext.as_str() {
@@ -155,9 +209,7 @@ fn check_item(item: &mut Item, catalog: &Catalog, target: DeviceTarget, wifi: bo
     if !(1..=push::PUSH_MAX_PAYLOAD_BYTES).contains(&item.bytes) {
         return Err("Empty file or too large for FAT32.".into());
     }
-    if wifi {
-        push::validate_push_filename(&item.name)?
-    }
+    push::validate_push_filename(&item.name)?;
     if item.name.contains('\\') || item.name.trim() != item.name {
         return Err("Rename this file before adding it.".into());
     }
@@ -184,41 +236,10 @@ fn check_item(item: &mut Item, catalog: &Catalog, target: DeviceTarget, wifi: bo
         return Err("The file contents and extension disagree.".into());
     }
     if item.cia {
-        if !header.starts_with(&[0x20, 0x20, 0, 0, 0, 0]) {
-            return Err("This is not a CIA package.".into());
-        }
-        let length = |p| u32::from_le_bytes(header[p..p + 4].try_into().unwrap()) as u64;
-        let offset = [0, 8, 12, 16]
-            .into_iter()
-            .map(|p| length(p).next_multiple_of(64))
-            .sum::<u64>();
-        let content = u64::from_le_bytes(header[24..32].try_into().unwrap());
-        if content == 0
-            || length(8) == 0
-            || length(12) == 0
-            || length(16) < 0x194
-            || offset.saturating_add(content) > item.bytes
-        {
-            return Err("Incomplete CIA. Check the original file.".into());
-        }
-        let id = push::extract_cia_title_id(path);
-        if id >> 32 != 0x00040000 || id as u32 == 0 {
-            return Err("Only base applications are supported. Updates, DLC and system titles are excluded.".into());
-        }
+        let id = validate_cia(File::open(path).map_err(|e| e.to_string())?, item.bytes)?;
         item.title_id = Some(format!("{id:016X}"));
     } else {
-        if header.len() < 0x160
-            || header_crc(&header[..0x15e]).to_le_bytes() != header[0x15e..0x160]
-        {
-            return Err("The DS header checksum does not match. Check the original file.".into());
-        }
-        for p in [0x20, 0x30] {
-            let offset = u32::from_le_bytes(header[p..p + 4].try_into().unwrap()) as u64;
-            let len = u32::from_le_bytes(header[p + 12..p + 16].try_into().unwrap()) as u64;
-            if offset < 0x160 || len == 0 || offset + len > item.bytes {
-                return Err("Incomplete DS game. Check the original file.".into());
-            }
-        }
+        validate_nds(&header, item.bytes)?;
     }
     let rel = library_dest(&DestRequest {
         hardware_id: if target == DeviceTarget::DspicoSd {
@@ -330,18 +351,10 @@ pub fn review(
     if selected_card.is_some() == receiver.is_some() {
         return Err("Choose one destination.".into());
     }
-    if let Some(ref addr) = receiver {
-        let endpoint = addr
-            .parse::<std::net::SocketAddrV4>()
-            .map_err(|_| "Use the IPv4 address and port shown on the 3DS.")?;
-        if endpoint.port() == 0
-            || endpoint.ip().is_unspecified()
-            || endpoint.ip().is_multicast()
-            || endpoint.ip().is_broadcast()
-        {
-            return Err("Check the 3DS address.".into());
-        }
-    }
+    let receiver = receiver
+        .as_deref()
+        .map(push::normalize_host_port)
+        .transpose()?;
     let root = selected_card.as_deref().map(Path::new);
     let mount = root.map(mount).transpose()?;
     let target = mount
@@ -355,11 +368,30 @@ pub fn review(
             .iter()
             .any(|p| extension_of(&p.to_string_lossy()) == "cia")
     {
-        aura_lens_core::browse_card(root)
-            .map_err(|e| e.message)?
-            .installed_paths
+        let mut ids = BTreeSet::new();
+        let card = aura_lens_core::inspect_card(root).map_err(|e| e.message)?;
+        for entry in card.id0_folders {
+            for id1 in entry.id1s {
+                let relative = format!("Nintendo 3DS/{}/{id1}/title/00040000", entry.id0);
+                let folder = executor::resolve_confined_card_path(root, &relative)?;
+                if !folder.try_exists().map_err(|e| e.to_string())? {
+                    continue;
+                }
+                for item in fs::read_dir(folder).map_err(|e| e.to_string())? {
+                    let app = item.map_err(|e| e.to_string())?;
+                    let key = app.file_name().to_string_lossy().to_ascii_lowercase();
+                    if key.len() == 8
+                        && key.bytes().all(|b| b.is_ascii_hexdigit())
+                        && aura_lens_core::browse::installed_app(&app.path())
+                    {
+                        ids.insert(key);
+                    }
+                }
+            }
+        }
+        ids
     } else {
-        BTreeMap::new()
+        BTreeSet::new()
     };
     let total = files.len();
     let mut items = Vec::new();
@@ -382,11 +414,11 @@ pub fn review(
             issue: None,
         };
         let mut check = || -> Result<()> {
-            check_item(&mut item, &catalog, target, receiver.is_some())?;
+            check_item(&mut item, &catalog, target)?;
             if let Some(root) = root {
                 reconcile(root, &item)?;
                 if let Some(id) = &item.title_id
-                    && installed.contains_key(&id[8..].to_ascii_lowercase())
+                    && installed.contains(&id[8..].to_ascii_lowercase())
                 {
                     return Err("A matching title is already on this card.".into());
                 }
@@ -549,10 +581,10 @@ impl Plan {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn make_nds(suffix: u8) -> Vec<u8> {
+    pub(crate) fn make_nds(suffix: u8) -> Vec<u8> {
         let mut data = vec![0; 65536];
         data[..4].copy_from_slice(b"Demo");
         data[12..16].copy_from_slice(b"ABCE");
@@ -566,13 +598,45 @@ mod tests {
         data[4000] = suffix;
         data
     }
-    fn make_cia(id: u64) -> Vec<u8> {
+    pub(crate) fn make_cia(id: u64) -> Vec<u8> {
         let mut data = vec![0; 0x3000];
-        for (off, n) in [(0, 0x2020u32), (8, 64), (12, 64), (16, 0x200), (24, 128)] {
+        for (off, n) in [(0, 0x2020u32), (8, 64), (12, 64), (16, 0xb34), (24, 128)] {
             data[off..off + 4].copy_from_slice(&n.to_le_bytes());
         }
+        let tmd = 0x20c0;
+        data[tmd + 0x1de..tmd + 0x1e0].copy_from_slice(&1u16.to_be_bytes());
+        data[tmd + 0xb0c..tmd + 0xb14].copy_from_slice(&128u64.to_be_bytes());
         data[0x224c..0x2254].copy_from_slice(&id.to_be_bytes());
         data
+    }
+    #[test]
+    fn rejects_damaged_content_tables_and_unsafe_names_on_both_transports() {
+        for (off, value) in [
+            (16, 0),
+            (0x20c0 + 0x1df, 0),
+            (0x20c0 + 0x1df, 2),
+            (0x20c0 + 0xb13, 1),
+        ] {
+            let mut cia = make_cia(0x000400000a0a0000);
+            cia[off] = value;
+            assert!(validate_cia(io::Cursor::new(&cia), cia.len() as u64).is_err());
+        }
+        let tmp = fixture();
+        let file = tmp.path().join("in/CON.nds");
+        fs::write(&file, make_nds(0)).unwrap();
+        for (local, remote) in [
+            (Some(tmp.path().display().to_string()), None),
+            (None, Some("192.168.1.1:5000".into())),
+        ] {
+            let plan = review(
+                vec![file.display().to_string()],
+                local,
+                remote,
+                |_, _, _| {},
+            )
+            .unwrap();
+            assert!(plan.items[0].issue.as_ref().unwrap().contains("reserved"));
+        }
     }
     fn card(d: &Path) -> Plan {
         review(
@@ -734,7 +798,15 @@ mod tests {
                 .transfer_via(
                     i,
                     "123456",
-                    |_| Ok((host.try_clone().unwrap(), host)),
+                    |_| {
+                        // Replace the source pathname after hashing. The sender must
+                        // retain the already-verified handle for the entire transfer.
+                        if i == 0 {
+                            fs::rename(d.join("in/a.nds"), d.join("in/previous")).unwrap();
+                            fs::write(d.join("in/a.nds"), make_nds(99)).unwrap();
+                        }
+                        Ok((host.try_clone().unwrap(), host))
+                    },
                     |_, _| {},
                 )
                 .unwrap()

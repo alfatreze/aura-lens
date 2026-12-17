@@ -19,9 +19,15 @@ const fixture = `
   if (task) handleSelectPlan(task);
   if (step) handleSelectStep(step);
   if (done) backupReport = done;
+  if (card.failedSetup) {
+    builtPlan = {plan_id:'review',phase:task.steps[step].phase,console_steps:[],operations:[]} as any;
+    execReport = {plan_id:'review',journal_path:'test-journal',records:[
+      {status:'verified'}, {status:'failed',dest_rel:'loader.nds',detail:'Readback failed'}
+    ]} as any;
+  }
   card.capture?.({
-    selectCard, beginSetup, exitGuide, dismissVolume, handleOpenBrowse,
-    state: () => ({activeTab, report, inventory, selectedPath, choosingSetup, showShelf, dismissed, inspectError, canUseSwitcher})
+    selectCard, refreshVolumes, beginSetup, exitGuide, dismissVolume, handleOpenBrowse,
+    state: () => ({targetOverride, activeTab, report, inventory, selectedPath, choosingSetup, showShelf, dismissed, inspectError, canUseSwitcher})
   });
 `;
 const airFixture = `
@@ -44,6 +50,17 @@ const output = await build({
   logLevel: 'error',
   configFile: false,
   plugins: [svelte({ preprocess: { script({content,filename}) {
+    if (filename.endsWith('/DsSupport.svelte')) return {code:content + `
+      const test = (globalThis as any).__dsStatus;
+      if (test) { status = test; route = test.route; open = true; }
+    `};
+    if (filename.endsWith('/Support.svelte')) return {code:content + `
+      const test=(globalThis as any).__supportFixture;
+      if(test){
+        notes=test.notes;
+        test.capture?.({review,read:()=>({json,error,step})});
+      }
+    `};
     if (filename.endsWith('/Shortcuts.svelte')) return {code:content + `
       results=local.map(source=>({source,guide:guide(source.target==='nintendo_3ds'
         ?{...standardConsole,luma:true,payloads:['GodMode9.firm'],rosalina:'L+Down+Select'}
@@ -70,14 +87,15 @@ const output = await build({
     load(id) {
       if (id === '\0' + entry) return [
         "export {guide,dsCombo,sources,standardConsole} from '/src/lib/shortcuts.ts'",
+        "export {default as DsSupport} from '/src/lib/views/DsSupport.svelte'",
         "export {default as Support} from '/src/lib/views/Support.svelte'",
         "export {decodeProbe,probeAdvice} from '/src/lib/support.ts'",
-        "export {combine} from '/src/lib/profileSync.ts'",
-        "export {gameInfo} from '/src/lib/gameDetails.ts'",
+        "export {combine,remember,linkFor,renameLink} from '/src/lib/profileSync.ts'",
+        "export {gameInfo,libretroName} from '/src/lib/gameDetails.ts'",
         "export {community,compatible} from '/src/lib/community.ts'",
         "export {editValue, currentValue} from '/src/lib/cardFiles.ts'",
         "export {default as LibraryArtwork} from '/src/lib/views/LibraryArtwork.svelte'",
-        "export {playStats, duration, portraitSets, playerTitles, separateSaves, readSet, writeSet} from '/src/lib/players.ts'",
+        "export {pictureSize,thumbnail,playStats, duration, portraitSets, playerTitles, separateSaves, readSet, writeSet} from '/src/lib/players.ts'",
         "export {inGroup, libraryItems} from '/src/lib/library.ts'",
         "export {default as GameTransfers} from '/src/lib/views/GameTransfers.svelte'",
         "export {summary,moveRow,makeQueue,eligibleCards} from '/src/lib/batch.ts'",
@@ -95,14 +113,16 @@ const output = await build({
 const file = resolve('node_modules/.workbench-' + process.pid + '.mjs');
 await writeFile(file, output.output[0].code);
 try {
-  const { Support,decodeProbe,probeAdvice,GameTransfers,makeQueue,moveRow,summary,eligibleCards,guide:shortcutsGuide, dsCombo, sources, standardConsole, combine, gameInfo, compatible, community, editValue, currentValue, playStats, duration, portraitSets, playerTitles, separateSaves, readSet, writeSet, inspectProfiles, App, LibraryArtwork, inGroup, libraryItems, AirSync, receiverAddress, codeDigits, transferIssue, inspectCard, browseCard, listVolumes, preferredVolume, device, backupTask, runBackupCard, proposePlansForCard } = await import(pathToFileURL(file));
+  const { DsSupport,Support,decodeProbe,probeAdvice,GameTransfers,makeQueue,moveRow,summary,eligibleCards,guide:shortcutsGuide, dsCombo, sources, standardConsole, combine, remember, linkFor, renameLink, pictureSize, thumbnail, gameInfo, libretroName, compatible, community, editValue, currentValue, playStats, duration, portraitSets, playerTitles, separateSaves, readSet, writeSet, inspectProfiles, App, LibraryArtwork, inGroup, libraryItems, AirSync, receiverAddress, codeDigits, transferIssue, inspectCard, browseCard, listVolumes, preferredVolume, device, backupTask, runBackupCard, proposePlansForCard } = await import(pathToFileURL(file));
   assert.equal(decodeProbe('D1-3FE-64').distinct,true);
+  assert.equal(decodeProbe('D1-3FE-64').cart,'loader');
+  assert.equal(decodeProbe('D1-2FE-71').cart,'boot');
   assert.equal(decodeProbe('d13ff63').source,'bridge');
   assert.equal(decodeProbe('D1-3FE-63'),null);
   assert.equal(decodeProbe('D1-3FE-64 /Users/Alice'),null);
   assert.match(probeAdvice(decodeProbe('D1-253-3B')),/No Slot-1 driver/);
   const volumes = await listVolumes();
-  async function screen(name, view = 'overview', override = null, action = null, step = 0, completed = false) {
+  async function screen(name, view = 'overview', override = null, action = null, step = 0, completed = false, failedSetup = false) {
     const path = volumes.find(v => v.name === name).path;
     const deferred = volumes.find(v => v.path === path).detected_target === 'unknown' && !override && action !== 'inspect';
     const report = deferred ? null : await inspectCard(path, override);
@@ -110,7 +130,7 @@ try {
     const done = completed ? await runBackupCard(path, '/mock', 'full') : null;
     if (report?.is_uf2_bootloader) view = 'overview';
     const inventory = report && ['overview', 'browse', 'files', 'profiles'].includes(view) && report.detected_target !== 'unknown' ? await browseCard(path) : null;
-    return render(App, { props: {card: {path, report, volumes, inventory}, view, override, task, step, done} }).body
+    return render(App, { props: {card: {path, report, volumes, inventory, failedSetup}, view, override, task, step, done} }).body
       .replace(/<!--.*?-->/gs,'').replace(/<aside.*?<\/aside>/gs,'').replace(/<dialog.*?<\/dialog>/gs,'');
   }
   {
@@ -164,13 +184,23 @@ try {
   let actions;
   const {body} = render(App, {props:{card:{path:null, report:null, volumes, capture: a => actions = a}, view:'overview', override:null}});
   const sidebar = body.match(/<aside.*?<\/aside>/s)[0];
+  assert.doesNotMatch(sidebar, /Pack manifests/);
   assert.match(sidebar, /Other drives.*External drive.*EXTERNAL/s);
   assert.doesNotMatch(sidebar.match(/<nav.*?<\/nav>/s)[0], /EXTERNAL/);
   const path = name => volumes.find(v => v.name === name).path;
   await actions.selectCard(external.path);
   assert.equal(actions.state().selectedPath, null);
-  await actions.selectCard(path('PICO'));
+  await actions.selectCard(path('PICO'), 'dspico_sd');
+  await actions.refreshVolumes();
+  assert.equal(actions.state().targetOverride, 'dspico_sd');
   assert.equal(actions.state().canUseSwitcher, true);
+  let replacement;
+  const previous = volumes.map(v=>v.name==='PICO'?{...v,root_token:'previous-device'}:v);
+  render(App,{props:{card:{path:path('PICO'),volumes:previous,report:actions.state().report,capture:a=>replacement=a},view:'overview',override:'dspico_sd'}}).body;
+  await replacement.refreshVolumes(false);
+  assert.equal(replacement.state().targetOverride, null);
+  assert.equal(replacement.state().selectedPath, null);
+  assert.equal(replacement.state().report, null);
   await actions.selectCard(path('N3DS'));
   assert.equal(actions.state().report.target, 'nintendo_3ds');
   assert.equal(actions.state().activeTab, 'overview');
@@ -187,11 +217,42 @@ try {
   assert.equal(actions.state().report.target, 'unknown');
   assert.equal(actions.state().showShelf, true);
   await actions.beginSetup('dspico_sd');
+  assert.equal(actions.state().choosingSetup, false);
+  await actions.selectCard(path('UNTITLED'));
+  await actions.beginSetup('dspico_sd');
   assert.equal(actions.state().choosingSetup, true);
   actions.exitGuide();
   assert.equal(actions.state().showShelf, true);
   assert.equal(actions.state().report, null);
   const overview = await screen('N3DS');
+  function dsPanel(overrides) {
+    globalThis.__dsStatus = {route:'ask',cfw:true,available:true,boot:true,bridge:true,runtime:true,aura:false,token:'test',...overrides};
+    try {
+      return render(DsSupport,{props:{path:path('N3DS'),onChanged:()=>{}}}).body;
+    } finally { delete globalThis.__dsStatus; }
+  }
+  const missingBundle = dsPanel({available:false});
+  assert.match(missingBundle, /verify the included DS software/);
+  assert.doesNotMatch(missingBundle, /Prepare SD &/);
+  assert.doesNotMatch(dsPanel({cfw:false}), /Prepare SD &/);
+  assert.match(dsPanel({}), /Prepare SD &/);
+  const stagedBundle = dsPanel({aura:true});
+  assert.match(stagedBundle, /000480044841554C/);
+  assert.doesNotMatch(stagedBundle, /Prepare SD &/);
+  let reportHarness;
+  globalThis.__supportFixture={notes:"I used 123 456 on /Volumes/Card",capture:v=>reportHarness=v};
+  const privacyHint=render(Support,{props:{close:()=>{},path:'/Volumes/Private',channel:false,screen:'profiles'}}).body;
+  delete globalThis.__supportFixture;
+  assert.match(privacyHint,/Remove any private details/);
+  await reportHarness.review();
+  const preview=reportHarness.read();
+  assert.equal(preview.error,'');
+  assert.equal(preview.step,'review');
+  const snapshot=JSON.parse(preview.json);
+  assert.equal(snapshot.schema,'aura.support.v1');
+  assert.equal(snapshot.card,null);
+  assert.equal(snapshot.channel,'preview');
+  assert.doesNotMatch(preview.json,/Private/);
   const supportPanel=render(Support,{props:{close:()=>{},path:'/Volumes/Private',channel:true,screen:'profiles'}}).body;
   assert.match(supportPanel,/Report a problem.*Test dual-card access.*Preview report/s);
   assert.doesNotMatch(supportPanel,/Volumes|Private|checked[^>]*> Selected card/);
@@ -250,6 +311,24 @@ try {
   assert.equal(readSet('card','another'),'pixel');
   writeSet('card','player','pixel');
   assert.equal(storage.size,0);
+  const guestA={uid:'kid1',name:'Alex',playtime:[{id:'AMCE',playMinutes:9,playCount:2}]};
+  const guestB={uid:'kid2',name:'Al',playtime:[{id:'fat:/roms/nds/Kart.nds',playMinutes:12,playCount:1}]};
+  const historyPair={scope:'console',players:[guestA,guestB],games:[],aliases:[{'games/kart.nds':'AMCE'},{'roms/nds/kart.nds':'AMCE'}]};
+  remember(historyPair,'lite',{identity:'keep',games:false});
+  const guestLink=linkFor('lite','kid2','Al');
+  assert.deepEqual(combine(guestB.playtime,guestLink.player.playtime,[],guestLink.aliases),[{id:'AMCE',playMinutes:21,playCount:3}]);
+  renameLink('lite','kid2','Al','遊び');
+  assert.equal(linkFor('lite','kid2','遊び').peer,JSON.stringify(['console','kid1']));
+  assert.equal(linkFor('console','kid1','Alex').player.name,'遊び');
+  assert.equal(combine([{id:'fat:/DS/Game.nds',playMinutes:1,playCount:1}],[{id:'sdmc:\\DS\\GAME.nds',playMinutes:1,playCount:1}]).length,1);
+  const png = Buffer.from('89504e470d0a1a0a0000000d494844520000753000007530','hex');
+  const huge = new Blob([png],{type:'image/png'});
+  assert.deepEqual(pictureSize(await huge.arrayBuffer(),huge.type),[30000,30000]);
+  await assert.rejects(thumbnail(huge),/40 megapixels/);
+  const jpg = new Blob([Buffer.from('ffd8ffe000040102ffc00008080009001001','hex')]);
+  assert.deepEqual(pictureSize(await jpg.arrayBuffer(),'image/jpeg'),[16,9]);
+  const webp = new Blob([Buffer.from('524946461600000057454250565038580a000000000000000f0000080000','hex')]);
+  assert.deepEqual(pictureSize(await webp.arrayBuffer(),'image/webp'),[16,9]);
   delete globalThis.localStorage;
   assert.equal(playerTitles(profiles.items[0],profiles).length,1);
   const guest = {...profiles.items[0],profile:{uid8:'guest001',isOwner:false},ctr_3ds_title_ids:[]};
@@ -291,7 +370,11 @@ try {
   assert.equal(staged.find(a=>a.slug==='demo').installers.length,1);
   assert.equal(staged.find(a=>a.slug==='demo').local,false);
   assert.ok(staged.find(a=>a.slug==='homebrew_launcher_dummy').boot);
+  const offlineInstalled=community([],{...softwareReport, installed_modern_titles:['Checkpoint']},empty,{files:[],installed:[],menu:false});
+  assert.ok(offlineInstalled.find(a=>a.slug==='checkpoint').home);
   assert.equal(compatible('new','unknown'),false);
+  assert.equal(compatible('dsi','ds'),false);
+  assert.equal(compatible('dsi','new3ds'),true);
   assert.equal(compatible('new','old3ds'),false);
   assert.equal(compatible('3ds','ds'),false);
   assert.equal(compatible('new','new3ds'),true);
@@ -317,15 +400,15 @@ try {
     const shelf = await screen(name);
     assert.match(shelf, /What would you like to do/);
     assert.match(shelf, /Do nothing/);
-    assert.match(shelf, /Set up a new card/);
-    assert.match(shelf, /DS flashcart or linker/);
+    if(name==='UNTITLED')assert.match(shelf,/Set up a new card.*DS flashcart or linker/s);
+    else assert.doesNotMatch(shelf,/Set up a new card|Set up a Nintendo 3DS/);
     assert.match(shelf, /<details(?![^>]*open)[^>]*>.*Advanced.*Identify card.*<\/details>/s);
     assert.doesNotMatch(shelf, />Summary<|Library|Card tools|Back up card|empty card/i);
     const inspected = await screen(name, 'overview', null, 'inspect');
     assert.match(inspected, /No supported setup found after inspection/);
     assert.doesNotMatch(inspected, /Card tools|Library/);
   }
-  assert.match(await screen('ARCHIVE', 'setup', 'dspico_sd'), /Choose a startup menu/);
+  assert.doesNotMatch(await screen('ARCHIVE','overview'),/Choose a startup menu/);
   const usb = await screen('RPI-RP2');
   assert.match(usb, /Review firmware/);
   assert.doesNotMatch(usb, /Back up card|Profiles|Lumen Switcher|Browse library/);
@@ -338,6 +421,9 @@ try {
   assert.match(guide, /UNTITLED · DS flashcart/);
   assert.match(guide, /Back Up Your SD Card/);
   assert.match(await screen('UNTITLED','overview','dspico_sd','setup',1,true), /Reviewed File Plan/);
+  const partial = await screen('UNTITLED','overview','dspico_sd','setup',1,true,true);
+  assert.match(partial,/Setup incomplete.*1 of 2 operations failed.*loader.nds.*Readback failed.*test-journal/s);
+  assert.doesNotMatch(partial,/Lens checked the files it wrote/);
   const backup = await screen('N3DS','overview',null,'backup');
   assert.match(backup, /Save a copy on your Mac/);
   assert.doesNotMatch(backup, /already backed up/);
@@ -354,13 +440,14 @@ try {
   assert.match(consoleView, /Manage covers/);
   assert.doesNotMatch(consoleView, /Sync library covers|Create a custom cover/);
   assert.match(render(LibraryArtwork, {props:{cardPath:path('N3DS')}}).body, /Sync library covers.*Create a custom cover/s);
+  assert.equal(libretroName('Test: 1 & 2?'), 'Test_ 1 _ 2_');
   const titles = libraryItems({ ...await browseCard(path('N3DS')),
     installed_paths: { '00112200': 'title/00112200', '00113300': 'title/00113300' },
     media: { 'title/00112200': { code: 'CTR-P-TEST', name: '', cover: 'data:image/png;base64,abc' } }
   });
   assert.equal(titles[0].caption, 'CTR-P-TEST');
   assert.equal(titles[0].name, 'Unknown title');
-  for (const [code,name] of [['CTR-P-ABBE','Bust-A-Move Universe'],['CTR-P-ABEP','New Super Mario Bros. 2'],['CTR-P-AC7E','Code of Princess']]) {
+  for (const [code,name] of [['KTR-P-CAFE','Xenoblade Chronicles 3D'],['CTR-P-ABBE','Bust-A-Move Universe'],['CTR-P-ABEP','New Super Mario Bros. 2'],['CTR-P-AC7E','Code of Princess']]) {
     const [game] = libraryItems({games:[], homebrew:[], installed_paths:{'00112200':'tile'}, media:{tile:{name:code,code}}});
     assert.equal(game.name,name);
     assert.equal(game.caption,code);
@@ -377,7 +464,8 @@ try {
   assert.equal(titles.find(t => t.name === 'Mario Kart DS').save, 'Games/MarioKartDS.sav');
   assert.equal(titles.some(t => t.name === 'GodMode9.firm'), false);
   assert.equal(receiverAddress(' 192.168.1.13 '), '192.168.1.13:5000');
-  assert.equal(receiverAddress('console.local:5123'), 'console.local:5123');
+  assert.equal(receiverAddress('169.254.1.1:5123'), '169.254.1.1:5123');
+  for(const bad of ['console.local:5123','127.0.0.1:5000','1.2.3.4:5000','192.168.9.9:80','172.32.0.1:5000']) assert.equal(receiverAddress(bad),null);
   for (const bad of ['', ':5000', '192.168.500.1', 'host:0', 'host:90000', 'http://example.test', 'host/path']) {
     assert.equal(receiverAddress(bad), null);
   }

@@ -1,6 +1,6 @@
 <script lang="ts">
   import {ftpSession} from '../shortcuts';
-  import {invoke} from '@tauri-apps/api/core';
+  import {invoke} from '../api';
   import {pickFolder,revealInFinder} from '../api';
   import {duration,readPhoto,readSet} from '../players';
   import {isDsFlashcartTarget,formatBytes,type VolumeInfo} from '../types';
@@ -12,6 +12,7 @@
     volumes?:VolumeInfo[];path?:string;consoleCard?:boolean;uid?:string;busy?:boolean;disabled?:boolean;onChanged?:()=>void;air?:boolean
   }=$props();
   let open=$state(false),wifi=$state(false),aura=$state(''),lite=$state(''),host=$state(''),error=$state('');
+  let allowPlaintext=$state(false);
   let step=$state<'connect'|'players'|'saves'|'review'|'done'>('connect');
   let pair=$state.raw<Pair|null>(null);
   let sel=$state<Selection>({aura:'?',lite:'?',identity:'keep',games:false});
@@ -20,12 +21,13 @@
   const labels={aura:'Aura',lite:'Aura Lite'};
   const volumesFor=(side:Side)=>volumes.filter(v=>side==='aura'?v.detected_target==='nintendo_3ds':isDsFlashcartTarget(v.detected_target));
   const selected=$derived(pair?.games.filter(g=>choices[g.code])??[]);
-  const records=$derived(pair?.players.length===2?combine(pair.players[0].playtime,pair.players[1].playtime):[]);
-  const connection=$derived({aura:wifi?host.trim():aura,lite,wifi});
+  const liteScope=$derived(volumes.find(v=>v.path===lite)?.scope_id||lite);
+  const records=$derived(pair?.players.length===2?combine(pair.players[0].playtime,pair.players[1].playtime,[],pair.aliases):[]);
+  const connection=$derived({aura:wifi?host.trim():aura,lite,wifi,allow_plaintext:wifi&&allowPlaintext});
   function start(){
     aura=path&&consoleCard?path:volumesFor('aura')[0]?.path||'';
     lite=path&&!consoleCard?path:volumesFor('lite')[0]?.path||'';
-    host=ftpSession.host;wifi=air||!aura;step='connect';error='';pair=null;choices={};open=true;
+    allowPlaintext=false;host=ftpSession.host;wifi=air||!aura;step='connect';error='';pair=null;choices={};open=true;
   }
   async function folder(side:Side){
     const p=await pickFolder('Choose the root of the '+labels[side]+' card');
@@ -36,6 +38,7 @@
   }
   async function advance(){
     if(busy)return;
+    if(!wifi && aura && aura===lite){error='Choose two different cards for Aura and Aura Lite.';return}
     if(step==='saves'){step='review';return}
     const apply=step==='review';
     const approval=apply?{token:pair!.token,choices:Object.fromEntries(Object.entries(choices).filter(([,v])=>v))}:null;
@@ -49,13 +52,13 @@
         const source=data[side].find(p=>p.uid===uid);
         if(source){
           sel[side]=source.uid;
-          const link=linkFor(consoleCard?data.scope:lite,uid,source.name);
-          if(link&&link.peer===JSON.stringify([consoleCard?lite:data.scope,link.player.uid])&&data[other].some(p=>p.uid===link.player.uid&&p.name===link.player.name))sel[other]=link.player.uid;
+          const link=linkFor(consoleCard?data.scope:liteScope,uid,source.name);
+          if(link&&link.peer===JSON.stringify([consoleCard?liteScope:data.scope,link.player.uid])&&data[other].some(p=>p.uid===link.player.uid&&p.name===link.player.name))sel[other]=link.player.uid;
         }
         step='players';
       }else if(apply){
         step='done';
-        try{remember(data,lite,sel)}catch{error='Card operations completed. Lens could not save the combined history or portrait on this Mac.'}
+        try{remember(data,liteScope,sel)}catch{error='Card operations completed. Lens could not save the combined history or portrait on this Mac.'}
         onChanged?.();
       }else{choices=Object.fromEntries(data.games.map(g=>[g.code,'']));step=sel.games?'saves':'review'}
     }catch(e){error=String(e);if(apply){step='connect';choices={};onChanged?.()}}
@@ -78,7 +81,7 @@
       <h2>Connect both cards</h2>
       <p>Keep both games closed. You’ll choose one player on each device before anything changes.</p>
       <div class="mode">
-        <button aria-pressed={!wifi} disabled={busy} onclick={()=>wifi=false}>Two card readers</button>
+        <button aria-pressed={!wifi} disabled={busy} onclick={()=>{wifi=false;allowPlaintext=false}}>Two card readers</button>
         <button aria-pressed={wifi} disabled={busy} onclick={()=>wifi=true}>3DS over Wi-Fi</button>
       </div>
       {#each sides as side}
@@ -86,12 +89,12 @@
         {@const list=volumesFor(side)}
         <div class="device"><img src={side==='aura'?'/devices/console.svg':'/devices/flashcart.svg'} alt=""/>
           {#if wifi&&side==='aura'}
-            <label>Aura · 3DS running FTPD<input disabled={busy} placeholder="192.168.1.20:5000" bind:value={host}/></label>
+            <label>Aura · 3DS running FTPD<input disabled={busy} placeholder="192.168.1.20:5000" oninput={()=>allowPlaintext=false} bind:value={host}/></label>
           {:else}
             <label>{labels[side]} · {side==='aura'?'Console SD':'Flashcart SD'}
               <select disabled={busy} value={current} onchange={e=>{if(side==='aura')aura=e.currentTarget.value;else lite=e.currentTarget.value}}>
                 <option value="">Select a card</option>
-                {#each list as v}<option value={v.path}>{v.name}</option>{/each}
+                {#each list as v}<option value={v.path}>{list.filter(other=>other.name===v.name).length>1?v.path:v.name}</option>{/each}
                 {#if current&&!list.some(v=>v.path===current)}<option value={current}>{current}</option>{/if}
               </select>
             </label>
@@ -99,13 +102,16 @@
           {/if}
         </div>
       {/each}
-      {#if wifi}<p class="notice warn">Use trusted Wi-Fi only. FTPD transfers are unencrypted, including player settings and any PIN combinations. Keep FTPD open until sync finishes.</p>{/if}
+      {#if wifi}
+        <p class="notice warn">FTPD sends player settings and PIN combinations without encryption. To keep them off the network, use two card readers.</p>
+        <label class="check"><input type="checkbox" disabled={busy} bind:checked={allowPlaintext}/> I trust this network and want to use FTPD for this sync.</label>
+      {/if}
     {:else if pair&&step==='players'}
       <h2>Match the same player</h2>
       <p>Lens combines playtime and launches on this Mac. Each device keeps its own history, PIN and active player.</p>
       {#each sides as side}
         {@const player=pair[side].find(p=>p.uid===sel[side])}
-        {@const scope=side==='aura'?pair.scope:lite}
+        {@const scope=side==='aura'?pair.scope:liteScope}
         <div class="device">
           {#if player}<PlayerFace id={player.avatar} set={readSet(scope,player.uid)} photo={readPhoto(scope,player.uid)} size={46}/>{/if}
           <label>{labels[side]}
@@ -141,7 +147,11 @@
     {:else if pair}
       <h2>{step==='done'?'Profiles linked':'Review sync'}</h2>
       <div class="summary">
-        {#each pair.players as p,i}<div><PlayerFace id={p.avatar} size={38}/><strong>{p.name}</strong><small>{i?'Aura Lite':'Aura'} · {duration(p.playtime.reduce((n,r)=>n+r.playMinutes,0))}</small></div>{/each}
+        {#each pair.players as p,i}
+          {@const index=sel.identity==='keep'?i:sel.identity==='aura'?0:1}
+          {@const portraitScope=index?liteScope:pair.scope}
+          {@const portraitUid=pair.players[index].uid}
+          <div><PlayerFace id={p.avatar} set={readSet(portraitScope,portraitUid)} photo={readPhoto(portraitScope,portraitUid)} size={38}/><strong>{p.name}</strong><small>{i?'Aura Lite':'Aura'} · {duration(p.playtime.reduce((n,r)=>n+r.playMinutes,0))}</small></div>{/each}
       </div>
       <strong>{duration(records.reduce((n,r)=>n+r.playMinutes,0))} combined · {records.length} titles</strong>
       <p>{!sel.aura?'Create a player on Aura.':!sel.lite?'Create a player on Aura Lite.':sel.identity==='keep'?'No changes to names or portraits.':'Use '+labels[sel.identity]+'’s name and portrait on both devices.'} Lens refreshes combined activity each time you sync. This replaces any previous pairing for these players.</p>
@@ -154,7 +164,7 @@
     <footer>
       {#if step!=='connect'&&step!=='done'}<Button disabled={busy} onclick={()=>{error='';step=step==='players'?'connect':step==='review'&&sel.games?'saves':'players'}}>Back</Button>{/if}
       {#if step==='done'}<Button variant="primary" onclick={()=>open=false}>Done</Button>
-      {:else}<Button variant="primary" loading={busy} disabled={busy||(step==='connect'?(!connection.aura||!lite):step==='players'?(sel.aura==='?'||sel.lite==='?'||!sel.aura&&!sel.lite):false)} onclick={advance}>{busy?'Working…':step==='connect'?'Read players':step==='players'&&sel.games?'Compare saves':step==='review'?'Sync profiles':'Review sync'}</Button>{/if}
+      {:else}<Button variant="primary" loading={busy} disabled={busy||(step==='connect'?(!connection.aura||!lite||wifi&&!allowPlaintext):step==='players'?(sel.aura==='?'||sel.lite==='?'||!sel.aura&&!sel.lite):false)} onclick={advance}>{busy?'Working…':step==='connect'?'Read players':step==='players'&&sel.games?'Compare saves':step==='review'?'Sync profiles':'Review sync'}</Button>{/if}
     </footer>
   </div>
   {/if}

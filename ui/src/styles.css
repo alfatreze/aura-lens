@@ -1,5 +1,10 @@
 :root {
   color-scheme: light dark;
+  --ink: #192321;
+  --paper: #fffefa;
+  --rail: #ebeee9;
+  --rule: #dfe5df;
+  --note: #53635f;
   font-family: Inter, ui-sans-serif, system-ui, -apple-system, sans-serif;
   font-synthesis: none;
 
@@ -523,5 +528,16 @@ details.disclosure:not([open])::details-content {
   .progress-active,
   .view-enter {
     animation: none;
+  }
+}
+
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ink: #f3f8f6;
+    --paper: #1b2926;
+    --rail: #14211e;
+    --rule: #384c45;
+    --note: #b2c7bf;
   }
 }

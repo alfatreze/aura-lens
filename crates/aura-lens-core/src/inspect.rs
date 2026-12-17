@@ -164,6 +164,7 @@ pub enum RecommendedTrack {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CardReport {
+    pub root_token: String,
     /// Positive evidence only. Unknown hardware alone says nothing about existing files.
     #[serde(default)]
     pub is_empty: bool,
@@ -225,31 +226,51 @@ fn is_hex_32(s: &str) -> bool {
     s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn dir_size_bytes(path: &Path) -> u64 {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return 0;
-    };
-    if meta.file_type().is_symlink() {
-        return 0;
+// A partial byte count may be shown as an estimate but must never decide the NAND role.
+fn bounded_size(path: &Path, depth: usize, remaining: &mut usize) -> (u64, bool) {
+    if depth > 24 || *remaining == 0 {
+        return (0, false);
     }
+    *remaining -= 1;
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return (0, false);
+    };
     if meta.is_file() {
-        return meta.len();
+        return (meta.len(), true);
     }
     if !meta.is_dir() {
-        return 0;
+        return (0, false);
     }
-    let mut total = 0u64;
     let Ok(entries) = fs::read_dir(path) else {
-        return 0;
+        return (0, false);
     };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
+    let mut total = 0u64;
+    let mut complete = true;
+    for entry in entries {
+        if *remaining == 0 {
+            return (total, false);
+        }
+        let Ok(entry) = entry else {
+            return (total, false);
+        };
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
         if name.starts_with("._") || name == ".DS_Store" {
+            *remaining -= 1;
             continue;
         }
-        total = total.saturating_add(dir_size_bytes(&entry.path()));
+        let (bytes, fully_scanned) = bounded_size(&entry.path(), depth + 1, remaining);
+        total = total.saturating_add(bytes);
+        complete &= fully_scanned;
     }
-    total
+    (total, complete)
+}
+
+const MAX_SIZE_ENTRIES: usize = 100_000;
+
+pub(crate) fn dir_size_bytes(path: &Path) -> u64 {
+    let mut remaining = MAX_SIZE_ENTRIES;
+    bounded_size(path, 0, &mut remaining).0
 }
 
 /// Scans `boot.firm` bytes for an ASCII `"Luma3DS v<version>"` string,
@@ -391,6 +412,8 @@ fn scan_id0_folders(root: &Path) -> (Vec<Id0Entry>, Option<Region>) {
         return (Vec::new(), None);
     };
 
+    let mut remaining = MAX_SIZE_ENTRIES;
+    let mut sizes_complete = true;
     let mut id0s = Vec::new();
     let mut detected_region: Option<Region> = None;
 
@@ -403,7 +426,8 @@ fn scan_id0_folders(root: &Path) -> (Vec<Id0Entry>, Option<Region>) {
         if !id0_path.is_dir() {
             continue;
         }
-        let size_bytes = dir_size_bytes(&id0_path);
+        let (size_bytes, complete) = bounded_size(&id0_path, 0, &mut remaining);
+        sizes_complete &= complete;
         let mut id1s = Vec::new();
         let mut menuhax_extdata_paths = Vec::new();
 
@@ -449,7 +473,7 @@ fn scan_id0_folders(root: &Path) -> (Vec<Id0Entry>, Option<Region>) {
 
     if id0s.len() == 1 {
         id0s[0].likely_role = NandRole::SingleNand;
-    } else if id0s.len() >= 2 {
+    } else if id0s.len() >= 2 && sizes_complete {
         // Heuristic: the smaller ID0 (especially if it holds HOME Menu extdata while the other is
         // much larger with installed games) is usually the legacy 9.2.0 SysNAND, and the larger
         // folder holds EmuNAND games.
@@ -542,7 +566,7 @@ fn scan_installed_modern_titles(root: &Path, id0_folders: &[Id0Entry]) -> Vec<St
             };
             for entry in entries.flatten() {
                 let low_id = entry.file_name().to_string_lossy().to_ascii_lowercase();
-                if !entry.path().is_dir() {
+                if !crate::browse::installed_app(&entry.path()) {
                     continue;
                 }
                 let title_name = known_title_name(&low_id);
@@ -911,11 +935,53 @@ fn read_uf2_board_info(path: &Path) -> Option<String> {
     }
 }
 
-/// Fast path for the drive list. Only check known paths, without enumerating
-/// directories or reading file contents. A full scan can also find legacy
-/// MenuHax payloads by their variable filenames.
+/// Keep the root identity opaque across JS IPC (inode numbers can exceed 2^53).
+pub fn root_token(root: &Path) -> Result<String, CoreError> {
+    let meta = fs::symlink_metadata(root).map_err(|e| CoreError::new(ErrorCode::Io,e.to_string()))?;
+    if !meta.is_dir() {
+        return Err(CoreError::new(ErrorCode::InvalidPathReference,"Choose a real card directory."));
+    }
+    #[cfg(unix)] {
+        use std::os::unix::fs::MetadataExt;
+        let key = format!("{:x}-{:x}",meta.dev(),meta.ino());
+        #[cfg(target_os = "macos")]
+        if root.parent()==Some(Path::new("/Volumes")) {
+            // FAT roots often reuse inode 2 and a reinserted reader may get the same BSD device.
+            let output=std::process::Command::new("/usr/sbin/diskutil")
+                .args(["info","-plist"]).arg(root).output().map_err(|e|CoreError::new(ErrorCode::Io,e.to_string()))?;
+            if !output.status.success() {return Err(CoreError::new(ErrorCode::Io,"Could not confirm the mounted volume."))}
+            let plist=String::from_utf8_lossy(&output.stdout);
+            if let Some(uuid)=plist.split_once("<key>VolumeUUID</key>")
+                .and_then(|(_,v)|v.trim_start().strip_prefix("<string>")).and_then(|s|s.split_once("</string>")).map(|x|x.0) {
+                let hashed=crate::sha256_hex(uuid.to_ascii_lowercase().as_bytes());
+                return Ok(format!("{key}.{}",&hashed[..16]));
+            }
+        }
+        Ok(key)
+    }
+    #[cfg(not(unix))] {
+        let created = meta.created().map_err(|e| CoreError::new(ErrorCode::Io,e.to_string()))?;
+        Ok(format!("{created:?}"))
+    }
+}
+
+pub fn empty_setup_root(root: &Path) -> bool {
+    fs::read_dir(root).is_ok_and(|mut entries| entries.all(|entry| {
+        entry.is_ok_and(|item| matches!(item.file_name().to_str(),
+            Some(".DS_Store" | ".Spotlight-V100" | ".fseventsd")) &&
+            item.file_type().is_ok_and(|kind| !kind.is_symlink()))
+    }))
+}
+
 pub fn detect_card_target(root: &Path) -> DeviceTarget {
-    TargetMarkers::read(root).target(root, false)
+    let markers = TargetMarkers::read(root);
+    let legacy = !markers.is_console() && fs::read_dir(root).is_ok_and(|mut entries| {
+        entries.any(|entry| entry.is_ok_and(|item| {
+            let (region,model) = parse_menuhax_ropbin(&item.file_name().to_string_lossy());
+            region.is_some() || model.is_some()
+        }))
+    });
+    markers.target(root, legacy)
 }
 
 struct TargetMarkers {
@@ -973,10 +1039,10 @@ impl TargetMarkers {
     }
 
     fn target(&self, root: &Path, has_menuhax_ropbin: bool) -> DeviceTarget {
-        if self.is_uf2_bootloader {
-            DeviceTarget::DspicoUf2
-        } else if self.is_console() || has_menuhax_ropbin {
+        if self.is_console() || has_menuhax_ropbin {
             DeviceTarget::Nintendo3ds
+        } else if self.is_uf2_bootloader {
+            DeviceTarget::DspicoUf2
         } else if root.join("_dstwo").is_dir() {
             DeviceTarget::SupercardDstwo
         } else if root.join("_dsone").is_dir()
@@ -1033,6 +1099,7 @@ pub fn inspect_card_for_target(
         ));
     }
 
+    let token = root_token(root)?;
     let markers = TargetMarkers::read(root);
     let TargetMarkers {
         has_n3ds_dir,
@@ -1125,6 +1192,7 @@ pub fn inspect_card_for_target(
     let cheat_db_rel_path = find_existing_cheat_db(root);
     let legacy_m3_dot0_saves = scan_legacy_m3_dot0_saves(root);
 
+    let is_uf2_bootloader = is_uf2_bootloader && !markers.is_console() && !has_menuhax_ropbin;
     let info_uf2_path = root.join("INFO_UF2.TXT");
     let uf2_board_info = if is_uf2_bootloader {
         read_uf2_board_info(&info_uf2_path)
@@ -1379,19 +1447,12 @@ pub fn inspect_card_for_target(
 
     // Finder and Spotlight metadata can appear immediately after formatting.
     // Any other entry (including hidden saves), or a failed read, rules out empty setup.
-    let is_empty = detected_target == DeviceTarget::Unknown
-        && fs::read_dir(root).is_ok_and(|mut entries| {
-            entries.all(|entry| {
-                entry.is_ok_and(|item| {
-                    matches!(
-                        item.file_name().to_str(),
-                        Some(".DS_Store" | ".Spotlight-V100" | ".fseventsd")
-                    )
-                })
-            })
-        });
-
+    let is_empty = detected_target == DeviceTarget::Unknown && empty_setup_root(root);
+    if token != root_token(root)? {
+        return Err(CoreError::new(ErrorCode::UnsupportedState,"Card changed during inspection. Refresh drives."));
+    }
     Ok(CardReport {
+        root_token: token,
         is_empty,
         card_path: root.display().to_string(),
         target,
@@ -1445,6 +1506,24 @@ pub fn inspect_card_for_target(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn size_scan_bounds_entries_and_depth_before_inferring_nand_roles() {
+        let temp = tempfile::tempdir().unwrap();
+        let small = temp.path().join("Nintendo 3DS").join("a".repeat(32));
+        let large = temp.path().join("Nintendo 3DS").join("b".repeat(32));
+        std::fs::create_dir_all(&small).unwrap();
+        std::fs::create_dir_all(&large).unwrap();
+        std::fs::write(small.join("a"), [1]).unwrap();
+        std::fs::write(large.join("b"), [2; 10]).unwrap();
+        assert_eq!(super::bounded_size(&large, 0, &mut 1), (0, false));
+        assert_eq!(super::bounded_size(&large, 0, &mut 2), (10, true));
+        std::fs::create_dir_all(small.join("deep/".repeat(25))).unwrap();
+        assert!(!super::bounded_size(&small, 0, &mut 100).1);
+        let (ids, _) = super::scan_id0_folders(temp.path());
+        assert_eq!(ids.len(), 2);
+        assert!(ids.iter().all(|id| id.likely_role == super::NandRole::Unknown));
+    }
+
     use super::*;
     use tempfile::tempdir;
 
@@ -1634,10 +1713,9 @@ mod tests {
         for tid in [
             "04391700", "0bcfff00", "0bafe000", "0beef500", "0d921e00", "0f800100",
         ] {
-            fs::create_dir_all(dir.path().join(format!(
-                "Nintendo 3DS/{main_id0}/{id1}/title/00040000/{tid}"
-            )))
-            .unwrap();
+            let content = dir.path().join(format!("Nintendo 3DS/{main_id0}/{id1}/title/00040000/{tid}/content"));
+            fs::create_dir_all(&content).unwrap();
+            fs::write(content.join("00000000.app"), b"title").unwrap();
         }
         fs::create_dir_all(dir.path().join("gm9/backups")).unwrap();
         fs::write(
@@ -1890,7 +1968,7 @@ mod tests {
                 .join("Nintendo 3DS")
                 .join(id0)
                 .join(id1)
-                .join("title/00040000/000a0a00"),
+                .join("title/00040000/000a0a00/content"),
         )
         .unwrap();
         fs::create_dir_all(
@@ -1898,9 +1976,11 @@ mod tests {
                 .join("Nintendo 3DS")
                 .join(id0)
                 .join(id1)
-                .join("title/00040000/04391700"),
+                .join("title/00040000/04391700/content"),
         )
         .unwrap();
+        fs::write(dir.path().join(format!("Nintendo 3DS/{id0}/{id1}/title/00040000/000a0a00/content/00000000.app")), b"title").unwrap();
+        fs::write(dir.path().join(format!("Nintendo 3DS/{id0}/{id1}/title/00040000/04391700/content/00000000.app")), b"title").unwrap();
 
         let report = inspect_card(dir.path()).unwrap();
         assert_eq!(report.luma_version.as_deref(), Some("13.3.3"));

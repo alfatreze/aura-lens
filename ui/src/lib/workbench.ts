@@ -22,7 +22,7 @@ const mediaNames: Record<MediaKind, string> = {
 };
 
 export function isStorageVolume(v: VolumeInfo) {
-  return v.detected_target !== 'dspico_uf2' && ['nvme', 'ssd', 'hard_drive', 'external_drive'].includes(v.media_kind);
+  return v.detected_target !== 'dspico_uf2' && ['unknown', 'nvme', 'ssd', 'hard_drive', 'external_drive'].includes(v.media_kind);
 }
 
 export function preferredVolume(volumes: VolumeInfo[]) {

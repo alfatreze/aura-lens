@@ -1,6 +1,6 @@
 <script lang="ts">
   import {ftpSession} from '../shortcuts';
-  import {invoke} from '@tauri-apps/api/core';
+  import {invoke} from '../api';
   import {onMount} from 'svelte';
   import Gallery from "../ui/Gallery.svelte";
   import {compatible,platformName,requirement,type Presence,community, categories, type Listing, type CommunityApp, type Release} from '../community';
@@ -37,6 +37,7 @@
   let selected=$state<CommunityApp|null>(null);
   let file=$state('');
   let review=$state<Release|null>(null);
+  let trusted=$state(false);
   let error=$state('');
   let success=$state('');
   let backup=$state('');
@@ -48,7 +49,8 @@
   let deviceError=$state('');
   let declared=$state('unknown');
   const consoleSD=$derived(wireless||report?.target==='nintendo_3ds');
-  const detected=$derived(report?.model??'unknown');
+  const modern=$derived(!!(report?.has_boot_firm||report?.has_luma_config));
+  const detected=$derived(modern?'unknown':report?.model??'unknown');
   const model=$derived(!consoleSD?'ds':detected==='unknown'?declared:detected);
   const target=$derived({cardPath:wireless?'ftpd:'+connection:report?.card_path||'',wifi:wireless?connection:null});
   const ready=$derived(!wireless||!!connection&&!!presence);
@@ -63,11 +65,11 @@
   }
   const apps=$derived(community(rows,report??{target:'nintendo_3ds',installed_modern_titles:[]},inventory,presence));
   const results=$derived(apps.filter(a=>(!installedOnly||a.local) && (!category||a.categories.includes(category)) &&
-    (!platform||(platform==='new3ds'?a.rules.includes('new'):platform==='3ds'?a.rules.some(r=>r==='3ds'||r==='old'):platform==='ds'?a.rules.includes('ds'):a.rules.some(r=>compatible(r,model)))) && [a.title,a.searchExtra,a.author,a.description,a.repo,...a.copies].join(' ').toLowerCase().includes(query.trim().toLowerCase())));
+    (!platform||(platform==='new3ds'?a.rules.includes('new'):platform==='3ds'?a.rules.some(r=>['3ds','old','new'].includes(r)):platform==='ds'||platform==='dsi'?a.rules.includes(platform):a.rules.some(r=>compatible(r,model)))) && [a.title,a.searchExtra,a.author,a.description,a.repo,...a.copies].join(' ').toLowerCase().includes(query.trim().toLowerCase())));
   const featured=$derived(!query.trim()&&!category&&!platform&&!installedOnly);
   const groups=$derived([
     {title:'Essentials',apps:featured?results.filter(a=>a.key>=0):[]},
-    {title:installedOnly?'On this card':featured?'Community catalog':'Results',apps:featured?results.filter(a=>a.key<0):results}
+    {title:installedOnly?(wireless?'On this 3DS':'On this card'):featured?'Community catalog':'Results',apps:featured?results.filter(a=>a.key<0):results}
   ].filter(g=>g.apps.length));
   async function load(force=false){
     fetching=true;banner='';
@@ -92,17 +94,17 @@
   }
   async function check(){
     if(!selected||!file||busy||!compatible(rule,model)||!ready)return;
-    busy=true;error=success=backup='';review=null;
+    busy=true;error=success=backup='';review=null;trusted=false;
     try{review=await invoke<Release>('review_homebrew',{...target,slug:selected.slug,file,model:model==='ds'?'unknown':model,expectedId:presence?.id??null})}
     catch(e){error=String(e)}
     finally{busy=false}
   }
   async function apply(){
-    if(!review||busy||review.same)return;
+    if(!review||busy||review.same||(!review.recovery&&!review.published_hash&&!trusted))return;
     busy=true;error='';
     try{
       backup=await invoke<string|null>('apply_homebrew',{cardPath:target.cardPath,token:review.token})||'';
-      success=file.endsWith('.cia')?'Installer copied and verified. Finish in FBI on the 3DS.':'Copied and verified on this card.';
+      success=review.recovery?'Recovery files backed up on this Mac. Check the release again before installing.':file.endsWith('.cia')?'Installer copied and verified. Finish in FBI on the 3DS.':wireless?'Copied and verified on the connected 3DS.':'Copied and verified on this card.';
       onChanged();void inspect();
     }catch(e){error=String(e);review=null}
     finally{busy=false}
@@ -142,12 +144,13 @@
         <option value="new3ds">New 3DS / New 3DS XL / New 2DS XL</option>
       </select>
     </div>
+    {#if modern && report && report.model!=='unknown'}<small>Older setup files suggest {report.model==='new3ds'?'New 3DS':'Original 3DS'}. Confirm the current console before installing model-specific apps.</small>{/if}
   {:else if consoleSD}<p>Target · {detected==='new3ds'?'New 3DS':'Original 3DS'}</p>{/if}
   {#if deviceError}<p class="notice warn" role="alert">{deviceError}</p>{/if}
   {#if detecting&&!wireless}<p role="status">Checking installed titles…</p>{/if}
   <div class="filters">
     <label><Icon name="search"/><input type="search" aria-label="Search homebrew" placeholder="Search apps or authors" bind:value={query} oninput={()=>limit=30}/></label>
-    {#if consoleSD}<select aria-label="Platform" bind:value={platform} onchange={()=>limit=30}><option value="">All platforms</option><option value="compatible">Compatible</option><option value="ds">DS</option><option value="3ds">3DS</option><option value="new3ds">New 3DS only</option></select>{/if}
+    {#if consoleSD}<select aria-label="Platform" bind:value={platform} onchange={()=>limit=30}><option value="">All platforms</option><option value="compatible">Compatible</option><option value="ds">DS</option><option value="dsi">DSi mode</option><option value="3ds">3DS</option><option value="new3ds">New 3DS only</option></select>{/if}
     <select aria-label="Category" bind:value={category} onchange={()=>limit=30}><option value="">All categories</option>{#each Object.entries(categories) as [id,title]}<option value={id}>{title}</option>{/each}</select>
     <button disabled={!ready} class="scope" aria-pressed={installedOnly} onclick={()=>{installedOnly=!installedOnly;limit=30}}>Installed ({apps.filter(a=>a.local).length})</button>
   </div>
@@ -161,8 +164,8 @@
           <button class="app" class:key={a.key>=0} onclick={()=>choose(a)} aria-haspopup="dialog">
             <span class="icon">{@render tile(a)}</span>
             <span class="copy"><strong>{a.title}</strong><small>{a.rules.map(platformName).join(' · ')}</small></span>
-            {#if a.local}<span class="badge">✓ {a.home?'Installed · HOME Menu':a.boot?'Menu file present':'On card · '+(a.copies[0]?.toLowerCase().endsWith('.nds')?'DS':'3DSX')}</span>
-            {:else if a.installers.length}<span class="badge pending">Installer on card</span>{/if}
+            {#if a.local}<span class="badge">✓ {a.home?'Installed · HOME Menu':a.boot?'Menu file present':(wireless?'On 3DS · ':'On card · ')+(a.copies[0]?.toLowerCase().endsWith('.nds')?'DS':'3DSX')}</span>
+            {:else if a.installers.length}<span class="badge pending">{wireless?'Installer on 3DS':'Installer on card'}</span>{/if}
             <span class="description">{a.description||categories[a.categories[0]]||'View details'}</span>
           </button>
         {/each}
@@ -192,9 +195,9 @@
           <p>The CIA below adds the shortcut. It opens the menu through Luma3DS and does not update boot.3dsx.</p>
         </div>
       {/if}
-      {#if a.home}<p><b>HOME Menu</b> · Detected on the card. Check the installed version on your 3DS.</p>{/if}
+      {#if a.home}<p><b>HOME Menu</b> · Detected on {wireless?'the connected 3DS':'the card'}. Check the installed version on your 3DS.</p>{/if}
       {#each a.installers as path}<p>Installer file · {path} · This alone does not confirm installation.</p>{/each}
-      {#each a.copies as path}<p>On card · {path}</p>{/each}
+      {#each a.copies as path}<p>{wireless?'On 3DS':'On card'} · {path}</p>{/each}
       {#if a.page}
         <header><div><strong>{a.version?'Release '+a.version:'Community release'} · {a.systems.join(' / ')}</strong><p>{a.repo||a.author}</p></div>
           <Button variant="ghost" disabled={busy} onclick={()=>invoke('community_page',{slug:a.slug}).catch(e=>error=String(e))}>Project details <Icon name="external-link"/></Button>
@@ -214,17 +217,29 @@
         {:else if !ready}<p>Connect to FTPD in Air Sync to install or check for updates.</p>
         {:else if review}
           <div class="result">
+            {#if review.recovery}
+              <strong>Interrupted transfer</strong>
+              <p>{review.path}</p>
+              {#if !success}<p class="notice warn" role="alert">Lens will save the current file and temporary copies on this Mac. If the original is missing, Lens will restore the previous backup when available. It will then remove the temporary copies from the 3DS.</p>{/if}
+            {:else}
             <strong>{review.version} · {formatBytes(review.size)}</strong>
+            {#if !review.published_hash}<p class="notice warn" role="alert">No published checksum. Lens can verify the copy but cannot compare this download with a published hash. Check the project and release before continuing.</p>{/if}
+            {#if wireless && !success}<small>FTPD cannot confirm free space. Make sure the card can hold another {formatBytes(review.size)} before copying.</small>{/if}
             <p>{review.path}</p>
             {#if !success}<p>{review.same?'This file already matches the release.':review.replacing?'The files differ. Lens will back up the existing file on this Mac before replacing it. The current version may be newer.':'This adds a new file to the card.'}</p>{/if}
             <details><summary>{review.published_hash?'GitHub checksum matched':'No published checksum · Local SHA-256'}</summary>{review.sha}</details>
+            {/if}
           </div>
           {#if success}
           <p class="notice success" role="status">{success}</p>
+          {#if review.recovery}<Button disabled={busy} onclick={check}>Review release</Button>{/if}
           {#if backup}<Button onclick={()=>revealInFinder(backup).catch(e=>error=String(e))}>Show backup in Finder</Button>{/if}
 
         {:else if !review.same}
-          <Button variant="primary" loading={busy} onclick={apply}>{busy?'Copying…':review.replacing?'Back up & replace file':file.endsWith('.cia')?'Copy installer to card':wireless?'Install over Wi-Fi':'Install on card'}</Button>
+          {#if !review.recovery && !review.published_hash}
+            <label><input type="checkbox" bind:checked={trusted} disabled={busy}/> I checked the project and trust this release</label>
+          {/if}
+          <Button variant="primary" disabled={!review.recovery&&!review.published_hash&&!trusted} loading={busy} onclick={apply}>{busy?'Working…':review.recovery?'Back up & recover':review.replacing?'Back up & replace file':file.endsWith('.cia')?'Copy installer to card':wireless?'Install over Wi-Fi':'Install on card'}</Button>
         {/if}
         {:else}
           <Button variant="primary" disabled={detecting} loading={busy} onclick={check}>{busy?'Checking release…':a.local?'Check release & review update':'Download to Mac & review'}</Button>

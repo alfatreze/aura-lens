@@ -56,11 +56,16 @@ fn classify(path: &str) -> Result<&'static str> {
         return Err("Invalid save path.".into());
     }
     match parts.as_slice() {
-        ["Nintendo 3DS", a, b, "title", "00040000", low, "data", "00000001.sav"]
-            if hex(a, 32) && hex(b, 32) && hex(low, 8) =>
-        {
-            Ok("encrypted")
-        }
+        [
+            "Nintendo 3DS",
+            a,
+            b,
+            "title",
+            "00040000",
+            low,
+            "data",
+            "00000001.sav",
+        ] if hex(a, 32) && hex(b, 32) && hex(low, 8) => Ok("encrypted"),
         ["_aura", "p", uid, "3ds", id]
             if is_strict_uid8_token(uid) && (hex(id, 8) || hex(id, 16)) =>
         {
@@ -197,7 +202,7 @@ impl Reader {
                     add(&mut saves, e.name, e.size)?;
                 }
             }
-            for root in ["rom", "roms", "Games"] {
+            for root in ["rom", "roms", "Games", "nds"] {
                 self.loose(root, 0, &mut saves)?;
             }
             for title in self.dirs("3ds/Checkpoint/saves")? {
@@ -354,6 +359,9 @@ impl Reader {
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_err(|e| e.to_string())?
             .as_millis();
+        static EXPORT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = EXPORT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stamp = format!("{stamp}-{}-{seq}", std::process::id());
         let target = dest.join(format!("Aura saves {stamp}"));
         let stage = dest.join(format!(".aura-{stamp}.partial"));
         fs::create_dir(&stage).map_err(|e| e.to_string())?;
@@ -383,8 +391,13 @@ impl Reader {
                 hashes.insert(path, digest);
             }
             let manifest=serde_json::to_vec_pretty(&serde_json::json!({"paths":paths,"sha256":hashes,"encrypted3ds":"Nintendo 3DS files require the original console. Use Checkpoint for portable saves."})).map_err(|e|e.to_string())?;
-            fs::write(stage.join("Aura Lens checksums.json"), manifest)
+            let mut checksum = File::create_new(stage.join("Aura Lens checksums.json"))
                 .map_err(|e| e.to_string())?;
+            checksum
+                .write_all(&manifest)
+                .and_then(|_| checksum.sync_all())
+                .map_err(|e| e.to_string())?;
+            drop(checksum);
             if target.try_exists().map_err(|e| e.to_string())? {
                 return Err("Destination already exists.".into());
             }
@@ -508,9 +521,11 @@ mod tests {
                 fs::read(root.join(path)).unwrap()
             );
         }
-        assert!(Path::new(&receipt.folder)
-            .join("Aura Lens checksums.json")
-            .is_file());
+        assert!(
+            Path::new(&receipt.folder)
+                .join("Aura Lens checksums.json")
+                .is_file()
+        );
         assert!(copy(Some(root), None, &paths, root).is_err());
         // A manifest alone must never pass as a complete profile backup.
         fs::remove_file(root.join(format!("{slot}/world/save.dat"))).unwrap();
@@ -523,17 +538,18 @@ mod tests {
             "3ds/Checkpoint/saves/ABC Game/Slot one/main",
             "_aura/saves/owner001/ABCD_12345678/slot0/save.sav",
             "roms/nds/saves/Game.sav",
+            "nds/Another.sav",
             "_aura/p/guest001/nds/test.sav2",
         ] {
             put(root.path(), path, b"data");
         }
         let mut mock = reader(Some(root.path()), None).unwrap();
         let saves = mock.search(true).unwrap();
-        assert_eq!(saves.len(), 4);
+        assert_eq!(saves.len(), 5);
         let dest = tempdir().unwrap();
         let paths: Vec<_> = saves.into_iter().map(|s| s.path).collect();
         let receipt = mock.export(&paths, dest.path()).unwrap();
-        assert_eq!(receipt.bytes, 16);
+        assert_eq!(receipt.bytes, 20);
     }
     #[test]
     fn rejects_traversal_links_and_incomplete_backups() {
@@ -553,13 +569,15 @@ mod tests {
             let dest = tempdir().unwrap();
             std::os::unix::fs::symlink(dest.path(), card.path().join("Games")).unwrap();
             put(dest.path(), "test.sav", b"data");
-            assert!(copy(
-                Some(card.path()),
-                None,
-                &["Games/test.sav".into()],
-                dest.path()
-            )
-            .is_err());
+            assert!(
+                copy(
+                    Some(card.path()),
+                    None,
+                    &["Games/test.sav".into()],
+                    dest.path()
+                )
+                .is_err()
+            );
         }
     }
     #[test]

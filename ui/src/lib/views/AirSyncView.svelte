@@ -14,8 +14,8 @@
 
   type Step = 'choose' | 'console' | 'review' | 'sending' | 'failed' | 'complete';
   let store=$state(false),shortcuts=$state(false);
-  let {volumes=[],onGames,onChanged, copying = $bindable(false), guided = $bindable(false), history = $bindable([]), progress = $bindable(null) }: {
-    volumes?:VolumeInfo[]; onGames?:()=>void; onChanged?:()=>void; copying?:boolean;
+  let {volumes=[],onRefresh,onGames,onChanged, copying = $bindable(false), guided = $bindable(false), history = $bindable([]), progress = $bindable(null) }: {
+    volumes?:VolumeInfo[]; onRefresh?:()=>void|Promise<void>; onGames?:()=>void; onChanged?:()=>void; copying?:boolean;
     guided?: boolean;
     history?: PushReport[];
     progress?: ProgressEvent | null;
@@ -163,7 +163,7 @@
 {#if shortcuts}
   <div class="workbench view-enter">
     <button class="back" onclick={()=>shortcuts=false}><Icon name="arrow-left"/> Air Sync</button>
-    <Shortcuts {volumes} air/>
+    <Shortcuts {volumes} {onRefresh} air/>
   </div>
 {:else if store}
   <div class="workbench view-enter">
@@ -457,12 +457,12 @@
     .item {padding:15px 0;margin-bottom:16px}
     .flow p {margin-bottom:10px}
   }
-  @media(max-width:980px) {
+  @container(max-width:980px) {
     .shelf span {font-size:14px;max-width:200px}
     .shelf small {font-size:11px}
     .stage {gap:6%}
   }
-  @media(max-width:720px) {
+  @container(max-width:720px) {
     .shelf,.stage {grid-template-columns:1fr;gap:18px}
     .left {padding:0}
     .console {width:95px;float:left;margin:0 18px 10px 0}
@@ -471,5 +471,12 @@
     .flow header small {display:none}
     .flow header strong {text-align:right}
     .history summary {flex-wrap:wrap}
+  }
+  @media(prefers-color-scheme:dark) {
+    .shelf button {background:#18392e;color:var(--ink);--action:#a2e8c1}
+    .shelf button+button {background:#302c4b;--action:#c5bdff}
+    .shelf button:nth-child(3){background:#432d20;--action:#ffc298}
+    .shelf b {color:#121e1b}
+    .shelf small {color:var(--note)}
   }
 </style>

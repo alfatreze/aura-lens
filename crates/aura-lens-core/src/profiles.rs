@@ -1164,6 +1164,7 @@ fn is_ignored_fs_entry(name: &str) -> bool {
 }
 
 fn is_staging_dir_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
     name.ends_with(".part") || name.ends_with(".bak") || name.ends_with(".incoming")
 }
 
@@ -1886,7 +1887,7 @@ fn count_files_matching(
     sav_only: bool,
     ignored_apple_double: &mut usize,
 ) -> usize {
-    if depth > max_depth || !dir.is_dir() {
+    if depth > max_depth || !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
         return 0;
     }
     let Ok(entries) = fs::read_dir(dir) else {
@@ -1989,7 +1990,7 @@ fn count_root_savs(card_path: &Path, ignored_apple_double: &mut usize) -> usize 
 }
 
 fn count_clean_files_and_bytes(dir: &Path, depth: usize, max_depth: usize) -> (usize, u64) {
-    if depth > max_depth || !dir.is_dir() {
+    if depth > max_depth || !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
         return (0, 0);
     }
     let Ok(entries) = fs::read_dir(dir) else {
@@ -2105,13 +2106,18 @@ pub fn inspect_profiles(card_path: &Path) -> Result<ProfilesInventory, CoreError
         ));
     }
 
+    let confined = |rel: &str| {
+        crate::verify::resolve_confined_card_path(card_path, rel)
+            .map_err(|e| CoreError::new(ErrorCode::InvalidPathReference, e))
+    };
+    confined(PROFILE_QUARANTINE_REL)?;
     let mut ignored_apple_double_count = 0usize;
     let mut warnings = Vec::new();
 
     // Count AppleDouble clutter in _aura/profiles and ROM directories.
-    count_apple_double_in_dir(&card_path.join("_aura/profiles"), 0, &mut ignored_apple_double_count);
+    count_apple_double_in_dir(&confined("_aura/profiles")?, 0, &mut ignored_apple_double_count);
 
-    let manifest_path = card_path.join(PROFILES_MANIFEST_REL);
+    let manifest_path = confined(PROFILES_MANIFEST_REL)?;
     let (manifest_exists, manifest) = if manifest_path.is_file() {
         let raw = fs::read_to_string(&manifest_path).map_err(|e| {
             CoreError::new(
@@ -2123,7 +2129,7 @@ pub fn inspect_profiles(card_path: &Path) -> Result<ProfilesInventory, CoreError
         warnings.extend(parse_warnings);
         (true, parsed)
     } else {
-        let bak_path = card_path.join(format!("{PROFILES_MANIFEST_REL}.bak"));
+        let bak_path = confined(&format!("{PROFILES_MANIFEST_REL}.bak"))?;
         if bak_path.is_file() {
             warnings.push(
                 "profiles.json was missing while profiles.json.bak exists; next write will recover it."
@@ -2149,7 +2155,7 @@ pub fn inspect_profiles(card_path: &Path) -> Result<ProfilesInventory, CoreError
 
     let mut items = Vec::with_capacity(manifest.profiles.len());
     for profile in &manifest.profiles {
-        let p_dir = card_path.join(PROFILES_ROOT_REL).join(&profile.uid8);
+        let p_dir = confined(&format!("{PROFILES_ROOT_REL}/{}", profile.uid8))?;
 
         if p_dir.is_dir() {
             if let Ok(entries) = fs::read_dir(&p_dir) {
@@ -2173,7 +2179,7 @@ pub fn inspect_profiles(card_path: &Path) -> Result<ProfilesInventory, CoreError
             if !scanned_owner_roms {
                 scanned_owner_roms = true;
                 owner_rom_sav_count += count_root_savs(card_path, &mut ignored_apple_double_count);
-                for rom_dir_name in ["roms", "Games"] {
+                for rom_dir_name in ["roms", "rom", "Games", "nds"] {
                     owner_rom_sav_count += count_files_matching(
                         &card_path.join(rom_dir_name),
                         0,
@@ -2186,7 +2192,7 @@ pub fn inspect_profiles(card_path: &Path) -> Result<ProfilesInventory, CoreError
             nds_save_count += owner_rom_sav_count;
         }
 
-        let three_ds_dir = p_dir.join("3ds");
+        let three_ds_dir = confined(&format!("{PROFILES_ROOT_REL}/{}/3ds", profile.uid8))?;
         let ctr_save_count =
             count_3ds_save_files_in_profile(&three_ds_dir, &mut ignored_apple_double_count);
         let ctr_3ds_title_ids = scan_profile_3ds_titles(&three_ds_dir);
@@ -2205,8 +2211,8 @@ pub fn inspect_profiles(card_path: &Path) -> Result<ProfilesInventory, CoreError
     }
 
     // Parse active 3DS live save owners (/_aura/profiles/active_save_owner.json)
-    let active_owner_path = card_path.join(ACTIVE_SAVE_OWNER_REL);
-    let active_owner_bak = card_path.join(format!("{ACTIVE_SAVE_OWNER_REL}.bak"));
+    let active_owner_path = confined(ACTIVE_SAVE_OWNER_REL)?;
+    let active_owner_bak = confined(&format!("{ACTIVE_SAVE_OWNER_REL}.bak"))?;
     let active_3ds_owners = if active_owner_path.is_file() {
         match fs::read_to_string(&active_owner_path) {
             Ok(raw) => match parse_active_save_owner_manifest(&raw) {
@@ -2244,7 +2250,7 @@ pub fn inspect_profiles(card_path: &Path) -> Result<ProfilesInventory, CoreError
     };
 
     // Parse pending 3DS swap journal (/_aura/profiles/.swap_journal.json)
-    let swap_journal_path = card_path.join(PROFILE_SWAP_JOURNAL_REL);
+    let swap_journal_path = confined(PROFILE_SWAP_JOURNAL_REL)?;
     let pending_swap_journal = if swap_journal_path.is_file() {
         match fs::read_to_string(&swap_journal_path) {
             Ok(raw) => match parse_pending_swap_journal(&raw) {
@@ -2281,7 +2287,7 @@ pub fn inspect_profiles(card_path: &Path) -> Result<ProfilesInventory, CoreError
     let quarantined_saves = scan_quarantined_saves(card_path);
 
     // Parse pending offline quarantine reconciliation intents (/_aura/profiles/.pending_quarantine_reconcile.json)
-    let reconcile_path = card_path.join(PENDING_QUARANTINE_RECONCILE_REL);
+    let reconcile_path = confined(PENDING_QUARANTINE_RECONCILE_REL)?;
     let pending_quarantine_reconcile = if reconcile_path.is_file() {
         match fs::read_to_string(&reconcile_path) {
             Ok(raw) => match parse_pending_quarantine_reconcile(&raw) {

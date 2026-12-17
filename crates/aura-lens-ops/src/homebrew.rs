@@ -2,10 +2,10 @@
 //! the repository release, with no UniStore scripts, arbitrary destinations or URLs from IPC.
 use crate::{
     atomic_fs,
+    batch::{self, Mount},
     console_saves::linked::{Device, backup_dir},
     executor::{VolumeWriteGuard, resolve_confined_card_path},
     github,
-    push::extract_cia_title_id,
 };
 use aura_lens_core::{ConsoleModel, DeviceTarget, inspect_card, sha256_hex};
 use serde::Serialize;
@@ -51,6 +51,7 @@ fn safe(name: &str) -> bool {
 }
 fn valid_file(name: &str) -> bool {
     safe(name)
+        && crate::push::validate_push_filename(name).is_ok()
         && matches!(name.rsplit('.').next(), Some("3dsx" | "cia" | "nds"))
         && !matches!(
             name.to_lowercase().as_str(),
@@ -66,7 +67,17 @@ fn valid_file(name: &str) -> bool {
 // can narrow a release. A faster mode or a recommended model is not a requirement.
 fn requirement(slug: &str, description: &str, file: &str) -> String {
     if file.ends_with(".nds") {
-        return "ds".into();
+        let text = description
+            .to_ascii_lowercase()
+            .replace([' ', '-', '_'], "");
+        let dsi = file
+            .to_ascii_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tag| tag == "dsi")
+            || ["dsionly", "requiresdsi", "dsimoderequired"]
+                .iter()
+                .any(|tag| text.contains(tag));
+        return if dsi { "dsi" } else { "ds" }.into();
     }
     let compact = |s: &str| {
         s.to_ascii_lowercase()
@@ -124,10 +135,18 @@ fn requirement(slug: &str, description: &str, file: &str) -> String {
     }
     "3ds".into()
 }
+// A console model inferred from legacy files is authoritative only on
+// legacy cards. Modern setups can retain old filenames after a migration.
+fn check_model(detected: ConsoleModel, modern: bool, selected: ConsoleModel) -> Result<(), String> {
+    if !modern && detected != ConsoleModel::Unknown && selected != detected {
+        return Err("The selected model conflicts with the SD card.".into());
+    }
+    Ok(())
+}
 fn compatible(rule: &str, console: bool, model: ConsoleModel) -> bool {
     match rule {
         "ds" => true,
-        "3ds" => console,
+        "3ds" | "dsi" => console,
         "new" => console && model == ConsoleModel::New3ds,
         "old" => console && model == ConsoleModel::Old3ds,
         _ => false,
@@ -158,9 +177,18 @@ fn parse(bytes: &[u8]) -> Result<Vec<App>, String> {
             {
                 return None;
             }
-            let systems = list("systems")
+            let tags = list("systems");
+            let dsi_only = tags.iter().any(|s| s.eq_ignore_ascii_case("DSi"))
+                && !tags.iter().any(|s| s.eq_ignore_ascii_case("DS"));
+            let systems = tags
                 .into_iter()
-                .map(|s| s.to_uppercase())
+                .map(|s| {
+                    if s.eq_ignore_ascii_case("DSi") {
+                        "DS".into()
+                    } else {
+                        s.to_uppercase()
+                    }
+                })
                 .filter(|s| s == "3DS" || s == "DS")
                 .collect::<Vec<_>>();
             if systems.is_empty() {
@@ -189,7 +217,16 @@ fn parse(bytes: &[u8]) -> Result<Vec<App>, String> {
             );
             let requirements = files
                 .iter()
-                .map(|f| (f.clone(), requirement(&slug, &desc, f)))
+                .map(|f| {
+                    (
+                        f.clone(),
+                        if dsi_only && f.ends_with(".nds") {
+                            "dsi".into()
+                        } else {
+                            requirement(&slug, &desc, f)
+                        },
+                    )
+                })
                 .collect();
             let hardware = requirement(&slug, &desc, "");
             let ids = row["unique_ids"]
@@ -326,6 +363,9 @@ pub struct Review {
     pub version: String,
     pub sha: String,
     pub published_hash: bool,
+    pub recovery: bool,
+    #[serde(skip)]
+    mount: Option<Mount>,
     pub size: u64,
     pub same: bool,
     pub replacing: bool,
@@ -412,22 +452,33 @@ pub async fn prepare(
         return Err("No matching release file.".into());
     }
     let mut remote = None;
+    let mount = if wifi.is_none() {
+        Some(batch::mount(root)?)
+    } else {
+        None
+    };
     let (t, path, wireless) = if let Some(address) = wifi {
         let mut d = Device::connect(&address)?;
         let id = d.console_id()?;
         if expected_id.as_deref() != Some(&sha256_hex(id.as_bytes())) {
             return Err("Different 3DS detected. Reconnect in Air Sync.".into());
         }
-        let dest = pick_path(candidates(file, slug, true)?, |p| d.exists(p))?;
+        let dest = pick_path(candidates(file, slug, true)?, |p| {
+            Ok(d.exists(p)?
+                || d.exists(&format!("{p}.lens-bak"))?
+                || d.exists(&format!("{p}.lens-part"))?)
+        })?;
         remote = Some(d);
         (DeviceTarget::Nintendo3ds, dest, Some((address, id)))
     } else {
         let t = target(root)?;
         if t == DeviceTarget::Nintendo3ds {
-            let detected = inspect_card(root).map_err(|e| e.message)?.model;
-            if detected != ConsoleModel::Unknown && model != detected {
-                return Err("The selected model conflicts with the SD card.".into());
-            }
+            let report = inspect_card(root).map_err(|e| e.message)?;
+            check_model(
+                report.model,
+                report.has_boot_firm || report.has_luma_config,
+                model,
+            )?;
         }
         (
             t,
@@ -442,6 +493,30 @@ pub async fn prepare(
     {
         return Err("This download is not compatible with the selected model. Check the console generation.".into());
     }
+    if let Some(device) = remote.as_mut()
+        && let Some(state) = device.recovery_token(&path)?
+    {
+        let token = sha256_hex(format!("{wireless:?}|{path}|{state}").as_bytes());
+        return Ok(Review {
+            token,
+            path,
+            version: "Interrupted transfer".into(),
+            sha: state,
+            published_hash: false,
+            recovery: true,
+            mount,
+            size: 0,
+            same: false,
+            replacing: false,
+            repo: app.repo,
+            root: root.into(),
+            source: PathBuf::new(),
+            original: None,
+            target: t,
+            wireless,
+        });
+    }
+    drop(remote);
     let client = github::build_client()?;
     let release = github::fetch_latest_release(&client, &app.repo).await?;
     let asset = release
@@ -450,7 +525,11 @@ pub async fn prepare(
         .find(|a| a.name == file)
         .ok_or("The latest release has changed. Check the project page.")?;
     let version = release.tag_name;
-    let prefix = format!("https://github.com/{}/releases/download/", app.repo).to_lowercase();
+    let prefix = format!(
+        "https://github.com/{}/releases/download/{version}/",
+        app.repo
+    )
+    .to_lowercase();
     if !(1..=LIMIT).contains(&asset.size)
         || !safe(&version)
         || !asset
@@ -461,6 +540,12 @@ pub async fn prepare(
         return Err("This release requires manual installation. Check the project page.".into());
     }
     let digest = github::asset_sha256_hex(asset);
+    if asset.digest.is_some() && digest.is_none() {
+        return Err(
+            "The published release checksum is invalid or unsupported. Check the project page."
+                .into(),
+        );
+    }
     let id = format!(
         "community-{}",
         sha256_hex(asset.browser_download_url.as_bytes())
@@ -480,21 +565,27 @@ pub async fn prepare(
     let bytes =
         github::verify_cached_artifact_file(&source, Some(asset.size), Some(&artifact.sha256))?;
     let valid = if file.ends_with(".cia") {
-        let tid = extract_cia_title_id(&source);
+        let tid = batch::validate_cia(std::io::Cursor::new(&bytes), bytes.len() as u64)?;
         tid >> 32 == 0x40000 && (app.ids.is_empty() || app.ids.contains(&((tid >> 8) & 0xffffff)))
     } else if file.ends_with(".3dsx") {
         bytes.starts_with(b"3DSX")
     } else {
-        bytes.len() >= 512
-            && [32, 48].iter().all(|&i| {
-                let offset = u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
-                offset >= 512 && offset < bytes.len()
-            })
+        batch::validate_nds(&bytes, bytes.len() as u64)?;
+        if bytes[0x12] == 3 && t != DeviceTarget::Nintendo3ds {
+            return Err("This DS app requires DSi mode. Choose a 3DS console SD card.".into());
+        }
+        true
     };
     if !valid {
         return Err("The downloaded file doesn’t match this app or format.".into());
     }
-    let original = if let Some(mut d) = remote {
+    let original = if let Some((address, id)) = &wireless {
+        // The release download can outlive an idle FTPD session. Reconnect
+        // and check the same console before reading the destination.
+        let mut d = Device::connect(address)?;
+        if d.console_id()? != *id {
+            return Err("Different console. Reconnect to FTPD.".into());
+        }
         d.get(&path, LIMIT)?
     } else {
         existing(&resolve_confined_card_path(root, &path)?)?
@@ -509,8 +600,16 @@ pub async fn prepare(
         }
     }
     let sha = artifact.sha256;
-    let token = sha256_hex(format!("{root:?}|{path}|{sha}|{original:?}|{wireless:?}").as_bytes());
+    if let Some(ref expected) = mount
+        && batch::mount(root)? != *expected
+    {
+        return Err("The card changed during review. Select it again.".into());
+    }
+    let token =
+        sha256_hex(format!("{root:?}|{path}|{sha}|{original:?}|{wireless:?}|{mount:?}").as_bytes());
     Ok(Review {
+        mount,
+        recovery: false,
         same: original.as_ref() == Some(&sha),
         replacing: original.is_some(),
         published_hash: digest.is_some(),
@@ -528,6 +627,9 @@ pub async fn prepare(
     })
 }
 impl Review {
+    pub fn wireless_address(&self) -> Option<&str> {
+        self.wireless.as_ref().map(|(address, _)| address.as_str())
+    }
     pub fn apply(self, root: &Path, token: &str, journal: &Path) -> Result<Option<String>, String> {
         if token != self.token || root != self.root || self.same {
             return Err("Review the release again.".into());
@@ -536,6 +638,13 @@ impl Review {
             let mut device = Device::connect(address)?;
             if device.console_id()? != *id {
                 return Err("Different console. Reconnect to FTPD.".into());
+            }
+            if self.recovery {
+                let dir = backup_dir(journal)?;
+                device
+                    .recover_reviewed(&self.path, &self.sha, &dir)
+                    .map_err(|e| format!("{e} Recovery folder: {}", dir.display()))?;
+                return Ok(Some(dir.display().to_string()));
             }
             let bytes = github::verify_cached_artifact_file(
                 &self.source,
@@ -556,11 +665,16 @@ impl Review {
                 .map(|_| dir.join(self.path).display().to_string()));
         }
         let _guard = VolumeWriteGuard::acquire(root)?;
-        if target(root)? != self.target {
+        if self.mount != Some(batch::mount(root)?) || target(root)? != self.target {
             return Err("The selected card changed.".into());
         }
         let bytes =
             github::verify_cached_artifact_file(&self.source, Some(self.size), Some(&self.sha))?;
+        crate::executor::check_space(
+            self.size,
+            crate::executor::available_space_for_path(root)
+                .ok_or("Cannot read free space on the card.")?,
+        )?;
         let dest = resolve_confined_card_path(root, &self.path)?;
         for suffix in [".bak", ".part"] {
             if resolve_confined_card_path(root, &format!("{}{suffix}", self.path))?
@@ -597,7 +711,7 @@ impl Review {
 }
 
 mod shortcuts;
-pub use shortcuts::{shortcut_scan, ShortcutScan};
+pub use shortcuts::{ShortcutScan, shortcut_scan};
 
 #[derive(Serialize)]
 pub struct Presence {
@@ -649,12 +763,21 @@ fn read_presence(device: &mut Device, console: bool) -> Result<Presence, String>
                     .take(2048)
                 {
                     let code = u64::from_str_radix(&t.name, 16).unwrap_or_default();
-                    if code > 0
-                        && device
-                            .list(&format!("{title}/{}/content", t.name))?
+                    let title_dir = format!("{title}/{}", t.name);
+                    let present = match device {
+                        Device::Local(root) => aura_lens_core::browse::installed_app(
+                            &resolve_confined_card_path(root, &title_dir)?,
+                        ),
+                        Device::Wifi(_) => device
+                            .list(&format!("{title_dir}/content"))?
                             .iter()
-                            .any(|e| !e.dir && e.size > 0 && e.name.ends_with(".app"))
-                    {
+                            .any(|e| {
+                                !e.dir
+                                    && e.size > 0
+                                    && e.name.to_ascii_lowercase().ends_with(".app")
+                            }),
+                    };
+                    if code > 0 && present {
                         out.installed.push(code);
                     }
                 }
@@ -753,6 +876,8 @@ mod tests {
         fs::write(&source, after).unwrap();
         let plan = || Review {
             root: root.into(),
+            mount: Some(batch::mount(root).unwrap()),
+            recovery: false,
             target: DeviceTarget::Nintendo3ds,
             wireless: None,
             token: "ok".into(),
@@ -778,7 +903,28 @@ mod tests {
         fs::write(&source, after).unwrap();
         let backup = plan().apply(root, "ok", journal.path()).unwrap().unwrap();
         assert_eq!(fs::read(backup).unwrap(), before);
-        assert_eq!(fs::read(dest).unwrap(), after);
+        assert_eq!(fs::read(&dest).unwrap(), after);
+        let mut pending = plan();
+        pending.original = None;
+        pending.replacing = false;
+        // A newly mounted card of the same target type must not inherit a review.
+        let saved = journal.path().join("old-mount");
+        fs::rename(root, &saved).unwrap();
+        fs::create_dir_all(root.join(
+            "Nintendo 3DS/0123456789abcdef0123456789abcdef/0123456789abcdef0123456789abcdef/title",
+        ))
+        .unwrap();
+        fs::create_dir_all(root.join("luma")).unwrap();
+        fs::write(root.join("luma/config.ini"), b"[boot]").unwrap();
+        fs::write(root.join("boot.firm"), b"Luma3DS v13.5").unwrap();
+        assert_eq!(target(root).unwrap(), DeviceTarget::Nintendo3ds);
+        assert!(
+            pending
+                .apply(root, "ok", journal.path())
+                .unwrap_err()
+                .contains("changed")
+        );
+        assert!(!dest.exists());
     }
 }
 
@@ -800,6 +946,13 @@ mod compatibility_tests {
         assert!(!compatible("old", true, ConsoleModel::New3ds));
         assert!(!compatible("3ds", false, ConsoleModel::New3ds));
         assert!(compatible("ds", false, ConsoleModel::Unknown));
+        let list = parse(br#"[{"slug":"demo","title":"Test","systems":["DSi"],"github":"Demo/One","downloads":{"Demo.nds":{}}}]"#).unwrap();
+        assert_eq!(list[0].requirements["Demo.nds"], "dsi");
+        assert!(!compatible("dsi", false, ConsoleModel::Unknown));
+        assert!(compatible("dsi", true, ConsoleModel::New3ds));
+        assert!(check_model(ConsoleModel::Old3ds, true, ConsoleModel::New3ds).is_ok());
+        assert!(check_model(ConsoleModel::Old3ds, false, ConsoleModel::New3ds).is_err());
+        assert_eq!(requirement("demo", "Requires DSi mode", "demo.nds"), "dsi");
     }
     #[test]
     fn distinguishes_installed_content_from_save_folders_and_installers() {

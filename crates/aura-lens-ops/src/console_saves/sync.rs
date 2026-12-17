@@ -18,6 +18,8 @@ pub struct Connection {
     pub aura: String,
     pub lite: String,
     pub wifi: bool,
+    #[serde(default)]
+    pub allow_plaintext: bool,
 }
 #[derive(Deserialize, Serialize, Clone)]
 pub struct Selection {
@@ -47,6 +49,7 @@ pub struct Pair {
     scope: String,
     token: String,
     games: Vec<Game>,
+    aliases: [BTreeMap<String, String>; 2],
     skipped: usize,
     players: Vec<Player>,
     backup: Option<String>,
@@ -69,6 +72,7 @@ struct Side {
 struct Change {
     dest: usize,
     path: String,
+    retire_checksum: Option<String>,
     old: Option<String>,
     data: Vec<u8>,
 }
@@ -205,7 +209,7 @@ impl Side {
                 .m
                 .profiles
                 .iter()
-                .any(|q| q.display_name.eq_ignore_ascii_case(&src.display_name))
+                .any(|q| q.display_name.to_lowercase() == src.display_name.to_lowercase())
             {
                 return Err(
                     "That player name already exists. Link the existing profile instead.".into(),
@@ -215,7 +219,13 @@ impl Side {
                 self.m.profiles.iter().map(|q| q.uid8.clone()).collect();
             for dir in [PROFILES_ROOT_REL, PROFILE_QUARANTINE_REL, "_aura/saves"] {
                 for e in self.d.list(dir)? {
-                    reserved.insert(e.name.to_lowercase().chars().take(8).collect());
+                    let uid = e
+                        .name
+                        .split_once('_')
+                        .map_or(e.name.as_str(), |(prefix, _)| prefix);
+                    if is_strict_uid8_token(uid) {
+                        reserved.insert(uid.to_ascii_lowercase());
+                    }
                 }
             }
             if let Some(b) = self.d.get(ACTIVE_SAVE_OWNER_REL, 4194304)? {
@@ -234,12 +244,9 @@ impl Side {
         dst.display_name = src.display_name.clone();
         dst.avatar_id = src.avatar_id;
         dst.accent_color = src.accent_color.clone();
-        if self
-            .m
-            .profiles
-            .iter()
-            .any(|q| q.uid8 != dst.uid8 && q.display_name.eq_ignore_ascii_case(&dst.display_name))
-        {
+        if self.m.profiles.iter().any(|q| {
+            q.uid8 != dst.uid8 && q.display_name.to_lowercase() == dst.display_name.to_lowercase()
+        }) {
             return Err("Another player already uses that name on the receiving device.".into());
         }
         if !uid.is_empty() && self.raw.is_some() && self.profile(uid)? == dst {
@@ -282,12 +289,14 @@ impl Side {
         changes.push(Change {
             dest: i,
             path,
+            retire_checksum: None,
             old: fingerprint(&old),
             data: json(&mirror)?,
         });
         changes.push(Change {
             dest: i,
             path: PROFILES_MANIFEST_REL.into(),
+            retire_checksum: None,
             old: fingerprint(&self.raw),
             data: bytes,
         });
@@ -361,7 +370,58 @@ fn save(d: &mut Device, p: &UserProfile, code: &str, rom: &str) -> Result<SaveFi
     let path =
         resolve_effective_ds_sav_rel_path(p.is_owner, &p.uid8, code, rom).map_err(|e| e.message)?;
     let canon = canonicalize_rom_path(rom).map_err(|e| e.message)?;
+    // Check once per directory over FTPD. Never shadow another launcher's save.
+    let (parent, name) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
+    let listing = d.list(parent)?;
+    if listing.iter().any(|entry| {
+        let lower = entry.name.to_ascii_lowercase();
+        lower
+            .strip_prefix(&name.to_ascii_lowercase())
+            .is_some_and(|suffix| {
+                matches!(
+                    suffix,
+                    ".bak"
+                        | ".part"
+                        | ".new"
+                        | ".part.sha256"
+                        | ".bak.sha256"
+                        | ".lens-part"
+                        | ".lens-bak"
+                        | ".sha256.lens-bak"
+                        | ".meta.lens-part"
+                        | ".meta.lens-bak"
+                )
+            })
+    }) {
+        return Err(format!(
+            "An unfinished save operation for {code} needs recovery. Compare without saves."
+        ));
+    }
     let bytes = d.get(&path, SAVE)?;
+    if bytes.is_none() {
+        if p.is_owner {
+            let other = if parent.is_empty() {
+                format!("saves/{name}")
+            } else {
+                format!("{parent}/saves/{name}")
+            };
+            if d.exists(&other)? {
+                return Err(format!(
+                    "Found {other}. Import this save before syncing {code}, or compare without saves."
+                ));
+            }
+        } else {
+            for legacy in
+                enumerate_legacy_crc8_ds_sav_rel_paths(&p.uid8, code, rom).map_err(|e| e.message)?
+            {
+                if d.exists(&legacy)? {
+                    return Err(format!(
+                        "An older save exists for {code}. Migrate it in Aura first, or compare without saves."
+                    ));
+                }
+            }
+        }
+    }
     let meta = d.get(&format!("{path}.meta"), SMALL)?;
     let sha = d.get(&format!("{path}.sha256"), SMALL)?;
     if !p.is_owner
@@ -376,8 +436,12 @@ fn save(d: &mut Device, p: &UserProfile, code: &str, rom: &str) -> Result<SaveFi
     if let Some(sidecar) = &sha {
         let m: serde_json::Value =
             serde_json::from_slice(sidecar).map_err(|_| "Invalid save checksum.")?;
-        let data = bytes.as_ref().ok_or("Missing save for checksum.")?;
-        if m["sha256"] != sha256_hex(data) || m["sizeBytes"] != data.len() {
+        // Old Lens versions attached a permanent hash to mutable game data.
+        // Validate the record, but allow a game to have updated the live bytes.
+        bytes.as_ref().ok_or("Missing save for checksum.")?;
+        if !m["sha256"].as_str().is_some_and(is_strict_hex64)
+            || m["sizeBytes"].as_u64().unwrap_or(0) == 0
+        {
             return Err(format!(
                 "Check the save checksum for {code} before syncing."
             ));
@@ -397,6 +461,7 @@ fn add_save(dest: usize, file: &SaveFile, bytes: &[u8], changes: &mut Vec<Change
         changes.push(Change {
             dest,
             path: format!("{}.meta", file.path),
+            retire_checksum: None,
             old: None,
             data: format!("{}\n", file.rom).into_bytes(),
         })
@@ -404,17 +469,10 @@ fn add_save(dest: usize, file: &SaveFile, bytes: &[u8], changes: &mut Vec<Change
     changes.push(Change {
         dest,
         path: file.path.clone(),
+        retire_checksum: file.sha.clone(),
         old: fingerprint(&file.bytes),
         data: bytes.to_vec(),
     });
-    if file.sha.is_some() {
-        changes.push(Change {
-            dest,
-            path: format!("{}.sha256", file.path),
-            old: file.sha.clone(),
-            data: json(&serde_json::json!({"sizeBytes":bytes.len(),"sha256":sha256_hex(bytes)}))?,
-        });
-    }
     Ok(())
 }
 fn local(path: &str) -> Result<Device> {
@@ -426,18 +484,70 @@ fn local(path: &str) -> Result<Device> {
         fs::canonicalize(p).map_err(|e| e.to_string())?,
     ))
 }
+// Read only headers for games actually present in a player's activity history.
+// A metadata-only sync must not enumerate or fetch private save data.
+fn history_aliases(d: &mut Device, player: &Player) -> BTreeMap<String, String> {
+    let mut aliases = BTreeMap::new();
+    for row in player
+        .playtime
+        .iter()
+        .filter(|row| row.id.to_ascii_lowercase().ends_with(".nds"))
+        .take(2048)
+    {
+        let Ok(canon) = canonicalize_rom_path(&row.id) else {
+            continue;
+        };
+        let path = canon.trim_start_matches('/');
+        let Ok(header) = d.header(path) else { continue };
+        let Ok(code) = std::str::from_utf8(&header[12..16]) else {
+            continue;
+        };
+        if code
+            .bytes()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+            && !matches!(code, "PASS" | "HOME" | "XXXX" | "0000")
+        {
+            aliases.insert(path.to_lowercase(), code.to_string());
+        }
+    }
+    aliases
+}
+
 pub fn run(
     c: Connection,
     selection: Option<Selection>,
     approval: Option<Approval>,
     journal: &Path,
 ) -> Result<Pair> {
+    if c.wifi && !c.allow_plaintext {
+        return Err("Confirm that FTPD sends unencrypted player settings and PINs, or use two card readers.".into());
+    }
+    let roots = [
+        Some(Path::new(&c.lite)),
+        (!c.wifi).then_some(Path::new(&c.aura)),
+    ];
+    let ids = roots
+        .into_iter()
+        .flatten()
+        .map(|root| aura_lens_core::inspect::root_token(root).map_err(|e| e.message))
+        .collect::<Result<Vec<_>>>()?;
+    if ids.len() == 2 && ids[0] == ids[1] {
+        return Err("Choose two different cards for Aura and Aura Lite.".into());
+    }
+    if approval.is_none() {
+        for root in roots.into_iter().flatten() {
+            crate::volumes::review_root(root)?;
+        }
+    }
     let _lite_guard = VolumeWriteGuard::acquire(Path::new(&c.lite))?;
     let _aura_guard = if c.wifi {
         None
     } else {
         Some(VolumeWriteGuard::acquire(Path::new(&c.aura))?)
     };
+    for root in roots.into_iter().flatten() {
+        crate::volumes::check_reviewed_root(root)?;
+    }
     let mut lite = local(&c.lite)?;
     if lite.exists("Nintendo 3DS")?
         || !(lite.exists(PROFILES_MANIFEST_REL)?
@@ -462,6 +572,7 @@ pub fn run(
         scope,
         token: String::new(),
         games: vec![],
+        aliases: Default::default(),
         skipped: 0,
         players: vec![],
         backup: None,
@@ -496,7 +607,11 @@ pub fn run(
         .as_ref()
         .map(|r| r.choices.clone())
         .unwrap_or_default();
-    if s.games {
+    if !s.games {
+        for (i, side) in sides.iter_mut().enumerate() {
+            pair.aliases[i] = history_aliases(&mut side.d, &pair.players[i]);
+        }
+    } else {
         let lite = roms(&mut sides[1].d)?;
         let aura = if lite.is_empty() {
             Roms::new()
@@ -520,6 +635,8 @@ pub fn run(
                 pair.skipped += 1;
                 continue;
             }
+            pair.aliases[0].insert(left[0].to_lowercase(), code.to_string());
+            pair.aliases[1].insert(right[0].to_lowercase(), code.to_string());
             let x = save(&mut sides[0].d, &a, code, &left[0])?;
             let y = save(&mut sides[1].d, &b, code, &right[0])?;
             if !paths.insert((0, x.path.to_lowercase()))
@@ -579,7 +696,7 @@ pub fn run(
             })
         }
     }
-    pair.token = sha256_hex(&json(&(&c, &s, &pair, &hashes))?);
+    pair.token = sha256_hex(&json(&(&c, &s, &pair, &hashes, &ids))?);
     if let Some(approval) = approval {
         if approval.token != pair.token || !choices.is_empty() {
             return Err("Players, history or saves changed. Compare again.".into());
@@ -588,12 +705,17 @@ pub fn run(
             let dir = backup_dir(journal)?;
             for ch in &changes {
                 let target = if ch.dest == 0 { "Aura" } else { "Aura Lite" };
-                if let Err(e) = sides[ch.dest].d.replace(
-                    &ch.path,
-                    ch.old.as_deref(),
-                    &ch.data,
-                    &dir.join(target),
-                ) {
+                for root in roots.into_iter().flatten() {
+                    crate::volumes::check_reviewed_root(root)?;
+                }
+                let device = &mut sides[ch.dest].d;
+                if let Err(e) = device
+                    .replace(&ch.path, ch.old.as_deref(), &ch.data, &dir.join(target))
+                    .and_then(|_| match &ch.retire_checksum {
+                        Some(hash) => device.retire_checksum(&ch.path, hash),
+                        None => Ok(()),
+                    })
+                {
                     return Err(format!(
                         "Sync stopped on {target}. {e} Some files may have copied. Compare again. Previous files are backed up in {}.",
                         dir.display()
@@ -638,10 +760,12 @@ mod tests {
                 );
             }
         }
+        put(&b, "_picoboot.nds", b"loader");
         Connection {
             aura: a.display().to_string(),
             lite: b.display().to_string(),
             wifi: false,
+            allow_plaintext: false,
         }
     }
     fn select() -> Selection {
@@ -657,6 +781,97 @@ mod tests {
             token: pair.token,
             choices: BTreeMap::from([("AMCE".into(), "aura".into())]),
         }
+    }
+    #[test]
+    fn wifi_requires_confirmation_before_opening_a_connection() {
+        let t = tempfile::tempdir().unwrap();
+        let mut c = connection(t.path());
+        c.wifi = true;
+        assert!(
+            run(c, None, None, t.path())
+                .err()
+                .unwrap()
+                .contains("unencrypted")
+        );
+    }
+    #[test]
+    fn mutable_saves_tolerate_stale_checksums_but_preserve_recovery_evidence() {
+        let t = tempfile::tempdir().unwrap();
+        let c = connection(t.path());
+        let root = Path::new(&c.lite);
+        let sidecar = "roms/nds/First.sav.sha256";
+        let stale = serde_json::json!({"sizeBytes":4,"sha256":sha256_hex(b"prev")}).to_string();
+        put(root, sidecar, stale.as_bytes());
+        let preview = run(c.clone(), Some(select()), None, t.path()).unwrap();
+        run(c.clone(), Some(select()), Some(approval(preview)), t.path()).unwrap();
+        assert!(!root.join(sidecar).exists());
+        put(root, "roms/nds/First.sav", b"game");
+        run(c.clone(), Some(select()), None, t.path()).unwrap();
+        put(root, "roms/nds/First.sav.part.sha256", stale.as_bytes());
+        assert!(run(c.clone(), Some(select()), None, t.path()).is_err());
+        assert_eq!(fs::read(root.join("roms/nds/First.sav")).unwrap(), b"game");
+    }
+    #[test]
+    fn legacy_locations_are_never_shadowed_by_sync() {
+        let t = tempfile::tempdir().unwrap();
+        let mut d = Device::Local(t.path().into());
+        let mut p = default_owner_profile();
+        let rom = "roms/nds/First.nds";
+        put(t.path(), "roms/nds/saves/First.sav", b"old");
+        assert!(
+            save(&mut d, &p, "AMCE", rom)
+                .err()
+                .unwrap()
+                .contains("saves/")
+        );
+        p.is_owner = false;
+        p.uid8 = "kid".into();
+        let legacy = enumerate_legacy_crc8_ds_sav_rel_paths(&p.uid8, "AMCE", rom).unwrap();
+        put(t.path(), &legacy[0], b"prior");
+        assert!(
+            save(&mut d, &p, "AMCE", rom)
+                .err()
+                .unwrap()
+                .contains("older")
+        );
+    }
+    #[test]
+    fn metadata_only_sync_links_rom_paths_without_touching_saves() {
+        let t = tempfile::tempdir().unwrap();
+        let c = connection(t.path());
+        put(Path::new(&c.lite), "_aura/p/owner001/playtime.json",br#"{"schemaVersion":1,"uid8":"owner001","entries":[{"id":"fat:/roms/nds/First.nds","playMinutes":3,"playCount":1}]}"#);
+        put(Path::new(&c.lite), "roms/nds/First.sav.part", b"incomplete");
+        let p = run(
+            c,
+            Some(Selection {
+                games: false,
+                ..select()
+            }),
+            None,
+            t.path(),
+        )
+        .unwrap();
+        assert_eq!(p.aliases[1]["roms/nds/first.nds"], "AMCE");
+        assert!(p.games.is_empty());
+    }
+    #[test]
+    fn rejects_new_card_at_same_mount_even_with_identical_data() {
+        let t = tempfile::tempdir().unwrap();
+        let c = connection(t.path());
+        let plan = run(c.clone(), Some(select()), None, t.path()).unwrap();
+        fs::rename(&c.lite, t.path().join("first")).unwrap();
+        let other = connection(t.path());
+        // The stale selection must fail even at preview. Re-inspection authorizes
+        // a fresh preview without making the old approval valid again.
+        assert!(run(other.clone(), None, None, t.path()).is_err());
+        let replacement = aura_lens_core::inspect::inspect_card(Path::new(&other.lite)).unwrap();
+        crate::volumes::bind_report(&replacement).unwrap();
+        let _fresh = run(other, None, None, t.path()).unwrap();
+        assert!(run(c.clone(), Some(select()), Some(approval(plan)), t.path()).is_err());
+        assert_eq!(
+            fs::read(Path::new(&c.lite).join("roms/nds/First.sav")).unwrap(),
+            b"lite"
+        );
     }
     #[test]
     fn explicit_choices_only_and_no_activity_rewrite() {

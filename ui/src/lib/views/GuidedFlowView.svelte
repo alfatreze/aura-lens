@@ -740,7 +740,7 @@
   <!-- Compact Horizontal Stepper Header -->
   <header class="flow-header card">
     <div class="stepper-meta">
-      <div class="stepper-pills" role="list" aria-label="Plan steps">
+      <div class="stepper-pills" role="group" aria-label="Plan steps">
         {#each plan.steps as st, idx}
           <button
             type="button"
@@ -975,7 +975,7 @@
         {/if}
 
         {#if backupError}
-          <div class="notice danger notice-row">
+          <div role="alert" class="notice danger notice-row">
             <span class="notice-icon"><Icon name="warning" size={15} /></span>
             <span>{backupError}</span>
           </div>
@@ -1222,7 +1222,7 @@
             </div>
           {/if}
           {#if fetchError}
-            <div class="notice danger notice-row" style="margin-top: 8px;">
+            <div role="alert" class="notice danger notice-row" style="margin-top: 8px;">
               <span class="notice-icon"><Icon name="warning" size={15} /></span>
               <span>{fetchError}</span>
             </div>
@@ -1327,30 +1327,32 @@
         {@const deletedCount = execReport.records.filter((r) => r.status === 'deleted').length}
         {@const skippedCount = execReport.records.filter((r) => r.status === 'skipped').length}
         {@const failedCount = execReport.records.filter((r) => r.status === 'failed').length}
-        <div class="backup-done-card">
-          <div class="backup-done-top">
-            <div class="backup-done-title">
-              <span class="done-icon"><Icon name="check" size={15} /></span>
-              <strong class="tnum">
-                {verifiedCount} Verified{deletedCount > 0 ? ` · ${deletedCount} Quarantined` : ''}{skippedCount > 0 ? ` · ${skippedCount} Skipped` : ''}{failedCount > 0 ? ` · ${failedCount} Failed` : ''}
-                ({execReport.records.length} total)
-              </strong>
+        {#if failedCount}
+          <section class="notice danger" role="alert">
+            <h3><Icon name="warning" size={18} /> Setup incomplete</h3>
+            <p>{failedCount} of {execReport.records.length} operations failed. Check the files below and review the new plan before retrying.</p>
+            <ul>
+              {#each execReport.records.filter(r => r.status === 'failed') as record}
+                <li><strong>{record.dest_rel || record.label}</strong> {record.detail}</li>
+              {/each}
+            </ul>
+            <p class="mono backup-done-path">Journal: {execReport.journal_path}</p>
+            <Button disabled={busy || ejected} loading={planning}
+              onclick={() => onBuildPlan(activePhase, migrateReplaceOldKernel)}>Rebuild plan</Button>
+          </section>
+        {:else}
+          <div class="backup-done-card">
+            <div class="backup-done-top">
+              <div class="backup-done-title">
+                <span class="done-icon"><Icon name="check" size={15} /></span>
+                <strong class="tnum">{verifiedCount} verified · {deletedCount} quarantined · {skippedCount} skipped</strong>
+              </div>
+              <Badge tone="accent">SHA-256 verified</Badge>
             </div>
-            <Badge tone={failedCount > 0 ? 'warn' : 'accent'}>
-              {failedCount > 0 ? 'Partial Failure' : 'SHA-256 Verified'}
-            </Badge>
+            <p class="backup-done-msg">Lens checked the files it wrote. Select <strong>Continue</strong> for hardware instructions.</p>
+            <div class="mono muted backup-done-path">Journal: {execReport.journal_path}</div>
           </div>
-          <p class="backup-done-msg">
-            {#if failedCount > 0}
-              {failedCount} operation{failedCount === 1 ? '' : 's'} failed; inspect the execution journal before proceeding.
-            {:else}
-              All applied file writes were verified with SHA-256 read-back ({verifiedCount} verified, {deletedCount} quarantined, {skippedCount} already absent/skipped). Click <strong>Continue</strong> below for hardware instructions.
-            {/if}
-          </p>
-          <div class="mono muted backup-done-path">
-            Journal: {execReport.journal_path}
-          </div>
-        </div>
+        {/if}
       {:else}
         <div class="phase-card active">
           <div class="substep-head">
@@ -1404,7 +1406,7 @@
           {/if}
 
           {#if execError}
-            <div class="notice danger notice-row" style="margin-top: 10px;">
+            <div role="alert" class="notice danger notice-row" style="margin-top: 10px;">
               <span class="notice-icon"><Icon name="warning" size={15} /></span>
               <span>{execError}</span>
             </div>
@@ -1633,7 +1635,7 @@
     border: 1px solid var(--border-subtle);
   }
 
-  @media (max-width: 640px) {
+  @container (max-width: 640px) {
     .step-hero {
       grid-template-columns: 1fr;
     }

@@ -1,5 +1,7 @@
+mod identity;
 mod media;
 use aura_lens_core::{DeviceTarget, inspect::detect_card_target};
+pub use identity::*;
 pub use media::MediaKind;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -10,6 +12,9 @@ use sysinfo::Disks;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VolumeInfo {
+    pub root_token: String,
+    pub scope_id: String,
+    pub setup_eligible: bool,
     pub name: String,
     pub path: String,
     pub total_bytes: u64,
@@ -23,14 +28,40 @@ pub struct VolumeInfo {
 
 fn detect_volume_target(root: &Path, volume_name: &str, kind: MediaKind) -> DeviceTarget {
     if kind.fixed_drive() {
-        return if volume_name.eq_ignore_ascii_case("RPI-RP2") && root.join("INFO_UF2.TXT").is_file()
+        return if kind != MediaKind::Unknown
+            && volume_name.eq_ignore_ascii_case("RPI-RP2")
+            && root.join("INFO_UF2.TXT").is_file()
         {
             DeviceTarget::DspicoUf2
         } else {
             DeviceTarget::Unknown
         };
     }
-    detect_card_target(root)
+    let target = detect_card_target(root);
+    if target == DeviceTarget::DspicoUf2 && !volume_name.eq_ignore_ascii_case("RPI-RP2") {
+        DeviceTarget::Unknown
+    } else {
+        target
+    }
+}
+
+fn display_identity(path: &Path, kind: MediaKind) -> (String, String, bool) {
+    if kind.fixed_drive() && path.file_name().is_none_or(|v| v != "RPI-RP2") {
+        return (
+            String::new(),
+            aura_lens_core::sha256_hex(path.as_os_str().as_encoded_bytes())[..16].to_owned(),
+            false,
+        );
+    }
+    let token = aura_lens_core::inspect::root_token(path).unwrap_or_default();
+    let scope = token
+        .split_once('.')
+        .map(|(_, scope)| scope.to_string())
+        .unwrap_or_else(|| aura_lens_core::sha256_hex(token.as_bytes())[..16].to_string());
+    let eligible = !token.is_empty()
+        && kind == MediaKind::Sd
+        && aura_lens_core::inspect::empty_setup_root(path);
+    (token, scope, eligible)
 }
 
 fn should_skip_mount(mount: &Path) -> bool {
@@ -40,7 +71,11 @@ fn should_skip_mount(mount: &Path) -> bool {
     }
     if cfg!(target_os = "macos") {
         let name = mount.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if name == "Macintosh HD" || name.starts_with('.') {
+        if mount.parent() != Some(Path::new("/Volumes"))
+            || name.starts_with('.')
+            || !fs::symlink_metadata(mount).is_ok_and(|m| m.is_dir())
+            || fs::canonicalize(mount).ok().as_deref() != Some(mount)
+        {
             return true;
         }
     }
@@ -84,7 +119,11 @@ pub fn list_volumes() -> Vec<VolumeInfo> {
         };
         let media_kind = media.get(mount).copied().unwrap_or_default();
         let detected_target = detect_volume_target(mount, &display_name, media_kind);
+        let (root_token, scope_id, setup_eligible) = display_identity(mount, media_kind);
         out.push(VolumeInfo {
+            root_token,
+            scope_id,
+            setup_eligible,
             name: display_name,
             path: mount.display().to_string(),
             total_bytes: disk.total_space(),
@@ -114,7 +153,11 @@ pub fn list_volumes() -> Vec<VolumeInfo> {
                 .to_string();
             let media_kind = media.get(&p).copied().unwrap_or_default();
             let detected_target = detect_volume_target(&p, &name, media_kind);
+            let (root_token, scope_id, setup_eligible) = display_identity(&p, media_kind);
             out.push(VolumeInfo {
+                root_token,
+                scope_id,
+                setup_eligible,
                 name,
                 path: p.display().to_string(),
                 total_bytes: 0,
@@ -127,6 +170,20 @@ pub fn list_volumes() -> Vec<VolumeInfo> {
         }
     }
 
+    let names = out
+        .iter()
+        .map(|v| v.name.to_lowercase())
+        .collect::<Vec<_>>();
+    for v in &mut out {
+        if names
+            .iter()
+            .filter(|n| **n == v.name.to_lowercase())
+            .count()
+            > 1
+        {
+            v.name = format!("{} · {}", v.name, &v.scope_id[..6]);
+        }
+    }
     out.sort_by(|a, b| {
         let a_known = a.detected_target != DeviceTarget::Unknown;
         let b_known = b.detected_target != DeviceTarget::Unknown;
@@ -141,16 +198,34 @@ pub fn list_volumes() -> Vec<VolumeInfo> {
 
 /// Safely ejects a removable volume on macOS via `diskutil eject`.
 pub fn eject_volume(path: &str) -> Result<String, String> {
+    let token = aura_lens_core::inspect::root_token(Path::new(path)).map_err(|e| e.message)?;
+    eject_selected(path, &token)
+}
+
+pub fn eject_selected(path: &str, expected_token: &str) -> Result<String, String> {
     let target = Path::new(path);
     if !target.exists() {
         return Err(format!("Volume path does not exist: {path}"));
     }
     #[cfg(target_os = "macos")]
     {
-        if !target.starts_with("/Volumes/") {
-            return Err("Refusing to eject a path outside /Volumes/.".into());
+        if should_skip_mount(target)
+            || !list_volumes().iter().any(|v| {
+                v.path == path
+                    && (!v.media_kind.fixed_drive() || v.detected_target == DeviceTarget::DspicoUf2)
+            })
+        {
+            return Err(
+                "Only a directly mounted card or verified firmware volume can be ejected.".into(),
+            );
         }
-        let output = Command::new("diskutil")
+        let _guard = crate::executor::VolumeWriteGuard::lock_for_eject(target)?;
+        if expected_token.is_empty()
+            || aura_lens_core::inspect::root_token(target).map_err(|e| e.message)? != expected_token
+        {
+            return Err("The card changed before eject. Refresh drives.".into());
+        }
+        let output = Command::new("/usr/sbin/diskutil")
             .args(["eject", path])
             .output()
             .map_err(|e| format!("Failed to invoke diskutil: {e}"))?;
@@ -216,6 +291,10 @@ mod tests {
         assert_eq!(
             detect_volume_target(root, "OTHER", MediaKind::Sd),
             DeviceTarget::Nintendo3ds
+        );
+        assert_eq!(
+            detect_volume_target(root, "BACKUP", MediaKind::Unknown),
+            DeviceTarget::Unknown
         );
         for kind in [
             MediaKind::Nvme,

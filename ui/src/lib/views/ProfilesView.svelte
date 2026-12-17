@@ -1,8 +1,8 @@
 <script lang="ts">
   import ProfileSync from './ProfileSync.svelte';
-  import {combine,linkFor,unlink} from '../profileSync';
+  import {combine,linkFor,unlink,renameLink} from '../profileSync';
   import type {VolumeInfo} from '../types';
-  import {invoke} from '@tauri-apps/api/core';
+  import {invoke} from '../api';
   import type {Save} from '../consoleSaves';
   import { onDestroy } from 'svelte';
   import type { Snippet } from 'svelte';
@@ -22,7 +22,6 @@
     deleteProfile,
     getActiveVolumeJob,
     inspectProfiles,
-    resolveQuarantinedSave,
     transferProfileDsSave,
     updateProfile,
   } from '../api';
@@ -161,11 +160,6 @@
     finally{await releaseBusyOrTrackUnresolved()}
   }
 
-
-  // Quarantined 3DS HOME Menu save assignment map (dirName -> uid8)
-  let quarantineAssignMap = $state<Record<string, string>>({});
-  let resolvingDirName = $state<string | null>(null);
-
   let lastCardPath = '';
   $effect(() => {
     const path = cardPath;
@@ -251,18 +245,6 @@
     return (current + ch).toUpperCase();
   }
 
-  function syncQuarantineAssignDefaults(inv: ProfilesInventory) {
-    const defaultUid =
-      inv.manifest.activeUid || inv.items[0]?.profile.uid8 || 'owner001';
-    const next: Record<string, string> = {};
-    for (const q of inv.quarantinedSaves) {
-      const existing = quarantineAssignMap[q.dirName];
-      const valid = existing && inv.items.some((i) => i.profile.uid8 === existing);
-      next[q.dirName] = valid ? existing : defaultUid;
-    }
-    quarantineAssignMap = next;
-  }
-
   function profileLabelForUid(uid: string): string {
     const found = inventory?.items.find((i) => i.profile.uid8 === uid);
     return found ? `${found.profile.displayName} (${found.profile.uid8})` : uid;
@@ -274,7 +256,6 @@
     try {
       const inv = await inspectProfiles(cardPath);
       inventory = inv;
-      syncQuarantineAssignDefaults(inv);
       if (inv.items.length >= 2) {
         if (!inv.items.some((i) => i.profile.uid8 === txFromUid8)) {
           txFromUid8 = inv.items[0].profile.uid8;
@@ -330,21 +311,25 @@
       let uid = payload.uid8;
       if (!uid) {
         inventory = await createProfile(cardPath,name,payload.avatarId,payload.pinCombo,payload.themeId,payload.backdropFxId);
-        uid = inventory.items.find(i => !i.profile.isOwner && !previous.some(old => old.profile.uid8 === i.profile.uid8) &&
-          i.profile.displayName === name)?.profile.uid8 ?? '';
+        const added = inventory.items.filter(i => !i.profile.isOwner && !previous.some(old => old.profile.uid8 === i.profile.uid8));
+        uid = added.length === 1 ? added[0].profile.uid8 : '';
         onChanged?.();
       } else if (JSON.stringify(current) !== JSON.stringify(payload)) {
         inventory = await updateProfile(cardPath,payload);
         onChanged?.();
       }
-      syncQuarantineAssignDefaults(inventory);
       draft = null;
       selectedUid = uid;
       if (!uid) { errorMsg = 'Player created. Reopen the profile to choose a picture.'; return; }
       try {
+        const storedName = inventory.items.find(i => i.profile.uid8 === uid)?.profile.displayName ?? name;
+        if (current && current.displayName !== storedName) {
+          renameLink(scope, uid, current.displayName, storedName);
+          linkedRevision++;
+        }
         if (photo !== readPhoto(scope,uid)) writePhoto(scope,uid,photo);
         if (pickedSet !== readSet(scope,uid)) writeSet(scope,uid,pickedSet);
-        successMsg = 'Saved ' + name + '’s profile.';
+        successMsg = 'Saved ' + storedName + '’s profile.';
       } catch {
         errorMsg = 'Could not store the picture on this Mac. Check available storage and choose the picture again.';
       }
@@ -380,7 +365,7 @@
       inventory = await deleteProfile(cardPath, uid);
       confirmDeleteUid = null;
       selectedUid = '';
-      try { writePhoto(scope,uid,''); writeSet(scope,uid,'pixel'); }
+      try { unlink(scope,uid); writePhoto(scope,uid,''); writeSet(scope,uid,'pixel'); }
       catch { errorMsg = 'Could not remove the local portrait.'; }
       successMsg = `Deleted profile ${uid} and quarantined its profile folder.`;
       onChanged?.();
@@ -444,38 +429,6 @@
     }
   }
 
-  async function handleAssignQuarantinedSave(dirName: string) {
-    if (!inventory) return;
-    if (unresolvedJob) {
-      errorMsg = `Waiting for active SD operation (${unresolvedJob.operation}) to finish before recording quarantine assignment.`;
-      return;
-    }
-    const assignedUid =
-      quarantineAssignMap[dirName] ||
-      inventory.manifest.activeUid ||
-      inventory.items[0]?.profile.uid8;
-    if (!assignedUid) {
-      errorMsg = 'Select a target profile to assign ownership.';
-      return;
-    }
-    busy = true;
-    resolvingDirName = dirName;
-    errorMsg = null;
-    successMsg = null;
-    try {
-      const updated = await resolveQuarantinedSave(cardPath, dirName, assignedUid);
-      inventory = updated;
-      syncQuarantineAssignDefaults(updated);
-      successMsg = `Recorded offline assignment intent for ${dirName} → ${profileLabelForUid(assignedUid)} in .pending_quarantine_reconcile.json. Launch Aura on your 3DS to finalize live ownership.`;
-      onChanged?.();
-    } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
-    } finally {
-      resolvingDirName = null;
-      await releaseBusyOrTrackUnresolved();
-    }
-  }
-
   const profileCount = $derived(inventory?.items.length ?? 0);
   const canCreateMore = $derived(profileCount < 8);
   const deleteTargetItem = $derived(
@@ -510,20 +463,13 @@
     {#each inventory.warnings as warning}<div class="notice warn">{warning}</div>{/each}
     {#if inventory.quarantinedSaves.length}
       <section>
-        <h3>Recovered saves</h3><p>Choose the player for each save. Launch Aura on the 3DS to finish the assignment.</p>
+        <h3>Recovered saves</h3><p>Safely eject this card and open Aura on the 3DS. Choose the owner when Aura shows the recovered saves. Lens keeps these copies intact.</p>
         {#each inventory.quarantinedSaves as q}
-          {@const queued = inventory.pendingQuarantineReconcile?.find(r => r.quarantineDir === q.dirName || r.quarantineDir === q.relPath)}
+          {@const queued = inventory.pendingQuarantineReconcile?.find(r => r.quarantineDir.replace(/^\/+/, '') === q.dirName || r.quarantineDir.replace(/^\/+/, '') === q.relPath)}
           <div class="row save">
             <div class="grow"><strong>{items.find(i => i.id === q.titleIdHex.toUpperCase())?.name ?? q.titleIdHex}</strong>
               <small>{q.timestamp} · {formatBytes(q.totalBytes)}</small><small>{q.relPath}</small></div>
-            {#if queued}Waiting for {profileLabelForUid(queued.assignedUid)}
-            {:else}
-              <select aria-label="Assign recovered save to" bind:value={quarantineAssignMap[q.dirName]} disabled={blocked}>
-                {#each inventory.items as item}<option value={item.profile.uid8}>{item.profile.displayName}</option>{/each}
-              </select>
-              <Button disabled={blocked || !quarantineAssignMap[q.dirName]} loading={resolvingDirName === q.dirName}
-                onclick={() => handleAssignQuarantinedSave(q.dirName)}>Assign</Button>
-            {/if}
+            {#if queued}<small>Previous request for {profileLabelForUid(queued.assignedUid)} · Check on the 3DS</small>{/if}
           </div>
         {/each}
       </section>
@@ -646,7 +592,7 @@
     <div class="editor">
       <div class="row identity">
         <PlayerFace id={draft.avatarId} set={pickedSet} {photo} size={86}/>
-        <label class="grow">Player name<input maxlength="24" placeholder="Enter a name" bind:value={draft.displayName}/></label>
+        <label class="grow">Player name<input maxlength="24" placeholder="Enter a name" bind:value={draft.displayName}/>{#if new TextEncoder().encode(draft.displayName.trim()).length > 24}<small>The card stores the first 24 bytes of this name. Shorten it to keep the full spelling.</small>{/if}</label>
         <input hidden type="file" accept="image/png,image/jpeg,image/webp" bind:this={photoInput} onchange={event => upload(event.currentTarget)}/>
         <Button disabled={decoding || busy} onclick={() => photoInput?.click()}>{photo ? 'Change photo…' : 'Upload photo…'}</Button>
       </div>

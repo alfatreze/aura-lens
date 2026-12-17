@@ -88,7 +88,7 @@
     <circle cx="216" cy="296" r="36" stroke={mint} fill="none" stroke-width="3"/>
     <circle cx="216" cy="296" r="16" fill={mint}/>
   {:else}
-    <text x="216" y={power?266:281} class="hint">{power||row.stage.includes('Starting')||row.stage.includes('Launching')?'HOLD':'PRESS'}</text>
+    <text x="216" y={power?266:281} class="hint">{power||row.hold?'HOLD':'PRESS'}</text>
     <text x="216" y={power?303:315} style:font-size={Math.min(26,270/label.length)+'px'} style:fill={mint}>{label}</text>
     {#if power}<text x="216" y="338" class="hint" style:fill={gold}>TAP POWER</text>{/if}
   {/if}
@@ -105,7 +105,7 @@
       <path d="M-5-17L0-23 5-17" stroke={lit(direction)?'#113c39':'#8790ab'} fill="none" stroke-width="2"/>
       {#if lit(direction)}<rect x="-13" y="-32" width="26" height="24" rx="6" fill="none" stroke={mint} stroke-width="3"/>{/if}
     </g>
-    {#if lit('CPad'+direction)||lit('CStick'+direction)}
+    {#if (!lite && lit('CPad'+direction)) || (modern && lit('CStick'+direction))}
       <path transform={'translate('+(lit('CPad'+direction)?'69 257':'332 228')+') rotate('+i*90+')'} d="M-11 2L0-11 11 2M0-11V12" stroke={mint} stroke-width="7" fill="none"/>
     {/if}
   {/each}

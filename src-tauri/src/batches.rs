@@ -8,13 +8,15 @@ pub struct Pending(Mutex<Option<Arc<batch::Plan>>>);
 
 #[tauri::command]
 pub async fn review_games(
+    jobs: State<'_, ActiveVolumeJobs>,
     app: AppHandle,
     pending: State<'_, Pending>,
     paths: Vec<String>,
     selected_card: Option<String>,
     receiver: Option<String>,
 ) -> Result<batch::Plan, String> {
-    let plan = tauri::async_runtime::spawn_blocking(move || {
+    let key = selected_card.clone().unwrap_or_else(|| "air:".into());
+    let plan = run_tracked_blocking_job(&jobs, &key, "read_review_games", None, move || {
         if let Some(ref path) = selected_card
             && !list_volumes().iter().any(|v| {
                 v.path == *path
@@ -33,8 +35,7 @@ pub async fn review_games(
             let _ = app.emit("aura-lens://game-review", (name, n, total));
         })
     })
-    .await
-    .map_err(|e| e.to_string())??;
+    .await?;
     *pending.0.lock().map_err(|_| "Review unavailable")? = Some(Arc::new(plan.clone()));
     Ok(plan)
 }
@@ -48,17 +49,23 @@ pub async fn transfer_game(
     index: usize,
     code: String,
 ) -> Result<Option<PushReport>, String> {
+    let started = std::time::Instant::now();
     let plan = pending
         .0
         .lock()
         .map_err(|_| "Review unavailable")?
         .clone()
         .filter(|p| p.id == id)
-        .ok_or("Review these files again.")?;
+        .ok_or("Review these files again.".to_string());
+    let plan = match plan {
+        Ok(plan) => plan,
+        Err(e) => return super::support::finish("transfer_game", started, Err(e)),
+    };
     let key = plan
         .selected_card
         .clone()
-        .unwrap_or_else(|| "aura-air-sync".into());
+        .or_else(|| plan.receiver.as_deref().map(super::air_key))
+        .ok_or("Select a receiver.")?;
     run_tracked_blocking_job(&jobs, &key, "transfer_game", None, move || {
         let mut last = std::time::Instant::now();
         plan.transfer(index, &code, |done, total| {

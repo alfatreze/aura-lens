@@ -1,5 +1,65 @@
 use crate::error::{CoreError, ErrorCode};
 use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+
+/// Resolves `rel_path` inside `card_root`, rejecting any traversal, symlink component,
+/// or canonicalized path that escapes `card_root`.
+pub fn resolve_confined_card_path(card_root: &Path, rel_path: &str) -> Result<PathBuf, String> {
+    use std::{fs,path::Component};
+    if card_root.is_symlink() {
+        return Err("Symlink rejected at card root.".into());
+    }
+    if rel_path != rel_path.trim() {
+        return Err(format!(
+            "Relative path cannot have leading or trailing whitespace: '{rel_path}'"
+        ));
+    }
+    validate_rel_path(rel_path).map_err(|e| e.message)?;
+    let canon_card = fs::canonicalize(card_root)
+        .map_err(|e| format!("Failed resolving card root {}: {e}", card_root.display()))?;
+
+    let mut cur = canon_card.clone();
+    for comp in Path::new(rel_path).components() {
+        let Component::Normal(part) = comp else {
+            return Err(format!("Unsupported path component in '{rel_path}'"));
+        };
+        cur = cur.join(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "Symlink rejected in card path '{}': {}",
+                        rel_path,
+                        cur.display()
+                    ));
+                }
+                let canon_cur = fs::canonicalize(&cur).map_err(|e| {
+                    format!("Failed resolving card component {}: {e}", cur.display())
+                })?;
+                if !canon_cur.starts_with(&canon_card) {
+                    return Err(format!(
+                        "Resolved card path escapes card root '{}': {}",
+                        rel_path,
+                        canon_cur.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => {
+                return Err(format!(
+                    "Failed inspecting card path component {}: {e}",
+                    cur.display()
+                ));
+            }
+        }
+    }
+
+    Ok(canon_card.join(rel_path))
+}
+
+pub(crate) fn card_child(root: &Path, rel: &str) -> Result<PathBuf,CoreError> {
+    resolve_confined_card_path(root,rel).map_err(|e| CoreError::new(ErrorCode::InvalidPathReference,e))
+}
 
 /// Computes lowercase SHA-256 hex digest of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {

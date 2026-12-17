@@ -34,9 +34,9 @@ aura-lens/
 | `aura-lens plan <card_path> --phase <phase1\|phase2\|phase3\|update-luma> [--boots-to-home-menu] [--firmware <ver>] [--cleanup] [--json]` | Prints a deterministic dry-run migration plan |
 | `aura-lens setup-switcher <card_path> <dspico\|m3ds>` | Idempotently installs Lumen, target Pico-Loader, M3 shims (for `m3ds`), Aura Lite + themes, AKMenu-Next, and Pico-Launcher |
 | `aura-lens flash-uf2 <uf2_volume>` | Fetches/verifies `DSpico_Hybrid_B9S-1.3_GCD.uf2`, validates `UF2\n` header, and flashes `RPI-RP2` |
-| `aura-lens push <3ds_ip[:5000]> <file_path> [--keep-cia]` | Streams a framed `AURA` v1 packet (20-byte header + CRC-32) over Wi-Fi directly to Aura on 3DS |
+| `aura-lens push <3ds_ip[:5000]> <file_path> --code <6-digits>` | Air Sync uses Push v2 with a 96-byte header, SHA-256 payload hash and authenticated acceptance and receipt. Check the console if the final receipt is missing. |
 
-Shared cache & journal paths on macOS match the desktop app (`~/Library/Caches/dev.tau.dsdoctor/downloads` and `~/Library/Application Support/dev.tau.dsdoctor/journals`).
+Shared cache & journal paths on macOS match the desktop app (`~/Library/Caches/dev.tau.auralens/downloads` and `~/Library/Application Support/dev.tau.auralens/journals`).
 
 ---
 
@@ -66,3 +66,15 @@ npm --prefix ui run build
 ## Licensing
 
 Licensed under the **Apache License, Version 2.0** ([`LICENSE`](../LICENSE), [`NOTICE`](../NOTICE)).
+
+
+## macOS builds and ARM resources
+
+Lens uses one inventory in `packs/PROVENANCE.json` for both channels. The app reads verified bytes exclusively from its installed `Resources/ds` directory. Missing or changed files stop staging. Changing a DS launch preference alone only writes the preference. The CLI expects a sibling `ds` resource directory for Aura Lite operations.
+
+- `scripts/arm-resources.py` checks the tracked resources, notices and production and DEV configuration. `--compare` additionally checks the local console builds.
+- After reviewing and building Aura, its bridge, probe and Aura Lite, use `scripts/arm-resources.py --refresh --compare` to replace the tracked binaries and digests. Review the resulting diff. The source roots default to sibling `aura`, `aura-lite` and `aura-core` checkouts. Override these with `AURA_DIR`, `AURA_LITE_DIR` and `AURA_CORE_DIR` if needed. Provide absolute paths for custom Makefile inputs such as `AURA_CORE_DIR`, `LUMEN_DIR` and `ECO_TOOLS`.
+- `scripts/build-dev-macos.sh` uses the reviewed snapshots, installs the locked Node dependency set and builds the DEV app with Cargo's locked dependency graph. Add `--rebuild-arm` to rebuild from configured console sources first. Any new ARM build must match the inventory before packaging. The DEV app is ad-hoc signed for local testing.
+- `scripts/test-dev-installer.sh` exercises the installer's dry-run checks using a disposable app. To verify a real destination without installing, run `scripts/install-dev-macos.command --dry-run /Applications`. Quit the existing DEV process before updating. The installer retains up to three verified backups under `target`.
+- Release packaging is a manual workflow for a protected ref on a trusted macOS signing runner. Preinstall the locked project toolchains and Tauri CLI, configure the `macos-release` environment with `APPLE_SIGNING_IDENTITY` and `NOTARY_PROFILE`, and provision the corresponding Developer ID certificate and notary profile in the runner keychain. The workflow rejects dirty source stamps. It verifies the bundle, signs with hardened runtime, submits to Apple, staples, checks Gatekeeper and stores the signed ZIP as a workflow artifact. Running a DEV build never submits anything.
+- Third-party notices ship in `Resources/NOTICE` and `Resources/notices`. Automatic downloads of flashcart packages marked `review-required` are suspended pending provenance review. The separate GPL-3.0 save-size table is fetched on request and verified against its pinned hash. The menu executable is unnecessary.
