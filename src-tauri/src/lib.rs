@@ -313,6 +313,13 @@ async fn community_page(app: AppHandle, slug: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn shortcut_scan(app: AppHandle, card_path: String, target: DeviceTarget, wifi: Option<String>) -> Result<homebrew::ShortcutScan, String> {
+    let cache = app_cache_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || homebrew::shortcut_scan(&cache, Path::new(&card_path), target, wifi))
+        .await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn homebrew_presence(card_path:String,wifi:Option<String>)->Result<homebrew::Presence,String>{
     tauri::async_runtime::spawn_blocking(move||homebrew::presence(Path::new(&card_path),wifi)).await.map_err(|e|e.to_string())?
 }
@@ -1171,7 +1178,7 @@ pub fn run() {
             get_builtin_packs,
             list_volumes,
             inspect_card,
-            sync_players, homebrew_presence, community_apps, community_page, review_homebrew, apply_homebrew,
+            sync_players, shortcut_scan, homebrew_presence, community_apps, community_page, review_homebrew, apply_homebrew,
             check_3ds_software_status,
             check_upstream_releases,
             stage_local_uf2,

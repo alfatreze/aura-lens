@@ -1,4 +1,5 @@
 <script lang="ts">
+  import {ftpSession} from '../shortcuts';
   import {invoke} from '@tauri-apps/api/core';
   import {pickFolder,revealInFinder} from '../api';
   import {duration,readPhoto,readSet} from '../players';
@@ -24,7 +25,7 @@
   function start(){
     aura=path&&consoleCard?path:volumesFor('aura')[0]?.path||'';
     lite=path&&!consoleCard?path:volumesFor('lite')[0]?.path||'';
-    wifi=air||!aura;step='connect';error='';pair=null;choices={};open=true;
+    host=ftpSession.host;wifi=air||!aura;step='connect';error='';pair=null;choices={};open=true;
   }
   async function folder(side:Side){
     const p=await pickFolder('Choose the root of the '+labels[side]+' card');
@@ -41,7 +42,7 @@
     busy=true;error='';
     try{
       const data=await invoke<Pair>('sync_players',{connection,selection:step==='connect'?null:sel,approval});
-      pair=data;
+      pair=data;if(wifi)ftpSession.host=connection.aura;
       if(step==='connect'){
         sel={aura:'?',lite:'?',identity:'keep',games:false};
         const side=consoleCard?'aura':'lite',other=consoleCard?'lite':'aura';

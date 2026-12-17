@@ -33,6 +33,14 @@ The main shelf labels titles by name. Codes remain searchable and visible in det
 
 Game details use the catalog serial or a DS header code. Public lookups use game identifiers and catalog titles. The Mac cache holds successful responses for 30 days. Sources include Wikipedia with a link and CC BY-SA attribution, 3DSDBAPI for matching eShop data, Nintendo Life, Libretro and Universal-DB. Coverage varies by game, region and edition. Lookups never include player names, local filenames or save contents.
 
+## Shortcuts
+
+Open Shortcuts on a card or from Air Sync. The default view combines recognized mounted cards. Use Add 3DS to include one FTPD address on a trusted network. FTPD exposes the console SD, so keep the flashcart in a separate reader. A successful FTPD address is remembered for this session. Reading shortcuts never installs an app, changes a setting or sends a save.
+
+Search by tool, action or button combination. “On card” indicates a setting or startup file, including the Rosalina combination, Luma payloads, nds-bootstrap menu and enabled Lumen assignments. Quick Return requires Aura Lite and a compatible active Pico loader. Other entries are reference controls that can vary by version. The scanner uses known title IDs, cached Universal-DB matches and executable filenames. Installer files and unsupported tools do not generate default controls. Some custom installations may not be identified.
+
+The controls are drawn from the Aura, Aura Lite and Lumen input handlers, the [Luma3DS wiki](https://github.com/LumaTeam/Luma3DS/wiki), [GodMode9](https://github.com/d0k3/GodMode9), [DS-Homebrew](https://wiki.ds-homebrew.com/nds-bootstrap/controls), [3ds-hbmenu](https://github.com/devkitPro/3ds-hbmenu) and individual app guides.
+
 ## Software
 
 Software opens with compact choices for Aura where supported, Homebrew and System setup (Startup menus on a flashcart). System setup keeps Luma3DS and GodMode9 updates separate from the individual applications. The full console setup guide still installs the standard suite together. USB bootloaders only display firmware options.

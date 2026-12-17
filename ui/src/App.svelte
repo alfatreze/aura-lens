@@ -29,6 +29,7 @@
   import Icon from './lib/ui/Icon.svelte';
   import Modal from './lib/ui/Modal.svelte';
   import Spinner from './lib/ui/Spinner.svelte';
+  import Shortcuts from './lib/views/Shortcuts.svelte';
   import CardOverview from './lib/views/CardOverview.svelte';
   import BrowseCardView from './lib/views/BrowseCardView.svelte';
   import GuidedFlowView from './lib/views/GuidedFlowView.svelte';
@@ -64,7 +65,7 @@
   let report = $state<CardReport | null>(null);
   let inspectError = $state<string | null>(null);
 
-  const tabs = {overview:'Overview', browse:'Library', profiles:'Profiles', switcher:'Startup', software:'Software', files:'Files & settings'};
+  const tabs = {overview:'Overview', browse:'Library', profiles:'Profiles', switcher:'Startup', software:'Software', shortcuts:'Shortcuts', files:'Files & settings'};
   type CardPage = keyof typeof tabs;
   const pages = Object.keys(tabs) as CardPage[];
   let activeTab = $state<CardPage | 'push3ds'>('overview');
@@ -150,7 +151,7 @@
       activeTab = 'overview';
     } else if (activeTab === 'profiles' && !canUseProfiles) {
       activeTab = 'overview';
-    } else if ((activeTab === 'browse' || activeTab === 'files') && !canUseBrowse) {
+    } else if ((activeTab === 'browse' || activeTab === 'shortcuts' || activeTab === 'files') && !canUseBrowse) {
       activeTab = 'overview';
     }
   });
@@ -758,6 +759,10 @@
         target={report.target}
         onChanged={() => selectedPath && selectCard(selectedPath, targetOverride)}
       />
+    {:else if !selectedPlan && activeTab === 'shortcuts' && canUseBrowse}
+      {#key selectedPath}
+        <Shortcuts {volumes} {report} {inventory}/>
+      {/key}
     {:else if !selectedPlan && activeTab === 'overview' && canUseBrowse}
       {#key selectedPath}
         <CardOverview {report} {inventory} {scope} error={browseError} onOpen={handleOpenBrowse}

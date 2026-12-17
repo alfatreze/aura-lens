@@ -596,6 +596,9 @@ impl Review {
     }
 }
 
+mod shortcuts;
+pub use shortcuts::{shortcut_scan, ShortcutScan};
+
 #[derive(Serialize)]
 pub struct Presence {
     id: String,
@@ -610,6 +613,10 @@ pub fn presence(path: &Path, wifi: Option<String>) -> Result<Presence, String> {
     } else {
         Device::Local(path.into())
     };
+    read_presence(&mut device, console)
+}
+
+fn read_presence(device: &mut Device, console: bool) -> Result<Presence, String> {
     let mut out = Presence {
         id: String::new(),
         installed: vec![],

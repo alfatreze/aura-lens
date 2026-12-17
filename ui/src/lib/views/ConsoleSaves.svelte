@@ -1,4 +1,5 @@
 <script lang="ts">
+  import {ftpSession} from '../shortcuts';
   import { scanSaves, identifySave, type Save } from '../consoleSaves';
   import { formatBytes, type ProfilesInventory } from '../types';
   import { titleId } from '../players';
@@ -36,7 +37,7 @@
     loading=true;error='';saves=null;search='';selected=[];
     try {
       const result=await scanSaves(path?{cardPath:path}:{address:host});
-      if (id===generation) {saves=result;connected=host;}
+      if (id===generation) {saves=result;connected=host;if(!path)ftpSession.host=host;}
     } catch(e) {if(id===generation)error=String(e);}
     finally {if(id===generation)loading=false;}
   }
@@ -53,7 +54,7 @@
     <strong>{cardPath ? '3DS saves' : 'Copy saves from a 3DS'}</strong>
     <p>{cardPath ? loading?'Checking console storage…':error?'Scan unavailable':(saves?.length??0)+' encrypted files on this card, including titles without a profile' : 'Read console saves and backups over Wi-Fi with FTPD.'}</p>
   </div>
-  <Button disabled={busy || disabled} onclick={() => open=true}>{cardPath ? 'Browse saves' : 'Connect…'}</Button>
+  <Button disabled={busy || disabled} onclick={() => {if(!cardPath&&!address)address=ftpSession.host;open=true}}>{cardPath ? 'Browse saves' : 'Connect…'}</Button>
 </div>
 
 <Modal {open} locked={busy} title={cardPath?'3DS saves on this card':'Copy saves over Wi-Fi'} onclose={close}>

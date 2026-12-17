@@ -4,6 +4,7 @@
   import { labels, codeDigits, receiverAddress, transferIssue } from '../transfer';
   import { formatBytes, type Discovered3ds, type ProgressEvent, type PushReport, type TransferPreview } from '../types';
   import Icon from '../ui/Icon.svelte';
+  import Shortcuts from './Shortcuts.svelte';
   import ProfileSync from './ProfileSync.svelte';
   import CommunityView from './CommunityView.svelte';
   import SoftwareArt from '../ui/SoftwareArt.svelte';
@@ -12,7 +13,7 @@
   import Spinner from '../ui/Spinner.svelte';
 
   type Step = 'choose' | 'console' | 'review' | 'sending' | 'failed' | 'complete';
-  let store=$state(false);
+  let store=$state(false),shortcuts=$state(false);
   let {volumes=[],onChanged, copying = $bindable(false), guided = $bindable(false), history = $bindable([]), progress = $bindable(null) }: {
     volumes?:VolumeInfo[]; onChanged?:()=>void; copying?:boolean;
     guided?: boolean;
@@ -159,7 +160,12 @@
   {/if}
 {/snippet}
 
-{#if store}
+{#if shortcuts}
+  <div class="workbench view-enter">
+    <button class="back" onclick={()=>shortcuts=false}><Icon name="arrow-left"/> Air Sync</button>
+    <Shortcuts {volumes} air/>
+  </div>
+{:else if store}
   <div class="workbench view-enter">
     <button class="back" disabled={copying} onclick={()=>store=false}><Icon name="arrow-left"/> Air Sync</button>
     <CommunityView wireless inventory={null} bind:busy={copying} onChanged={()=>{}}/>
@@ -167,7 +173,9 @@
 {:else if step === 'choose'}
   <div class="workbench view-enter">
     <header>
-      <h1 tabindex="-1" bind:this={heading}>Air Sync</h1>
+      <div class="quick"><h1 tabindex="-1" bind:this={heading}>Air Sync</h1>
+        <button disabled={checking||copying} onclick={()=>shortcuts=true}><Icon name="gamepad" size={19}/> Shortcuts</button>
+      </div>
       <p>Sync players, manage homebrew or send files to your 3DS.</p>
     </header>
     <section aria-label="What would you like to send?" class="shelf" aria-busy={checking}>
@@ -362,6 +370,7 @@
   strong {letter-spacing:-.02em}
   summary {cursor:pointer;padding:9px 0}
   details {overflow-wrap:anywhere}
+  .quick{display:flex;align-items:center;justify-content:space-between;gap:16px}.quick button{display:flex;align-items:center;gap:7px;color:var(--accent);font-weight:650}
   .workbench {color:var(--ink);max-width:980px;margin-inline:auto}
   .workbench header p {color:var(--accent);margin-top:8px;font-weight:600}
   .shelf {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:clamp(14px,2vw,24px);margin:clamp(22px,4vh,42px) 0}

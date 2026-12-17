@@ -1,4 +1,5 @@
 <script lang="ts">
+  import {ftpSession} from '../shortcuts';
   import {invoke} from '@tauri-apps/api/core';
   import {onMount} from 'svelte';
   import Gallery from "../ui/Gallery.svelte";
@@ -41,7 +42,7 @@
   let backup=$state('');
   let failed=$state<Record<string,boolean>>({});
   let presence=$state.raw<Presence|null>(null);
-  let address=$state('');
+  let address=$state(ftpSession.host);
   let connection=$state('');
   let detecting=$state(false);
   let deviceError=$state('');
@@ -56,7 +57,7 @@
     if(detecting||!isTauriRuntime())return;
     if(wireless){connection=address.trim();presence=null}
     detecting=true;deviceError='';
-    try{presence=await invoke<Presence>('homebrew_presence',target)}
+    try{presence=await invoke<Presence>('homebrew_presence',target);if(wireless)ftpSession.host=connection}
     catch(e){deviceError='Could not verify installed apps. '+String(e);presence=null}
     finally{detecting=false}
   }
@@ -125,7 +126,7 @@
       <strong>3DS over Wi-Fi</strong>
       {#if ready}
         <p>Connected to {connection} · Keep FTPD open until the transfer finishes.</p>
-        <Button size="sm" onclick={()=>{connection='';address='';presence=null;declared='unknown';installedOnly=false}}>Disconnect</Button>
+        <Button size="sm" onclick={()=>{connection='';address='';ftpSession.host='';presence=null;declared='unknown';installedOnly=false}}>Disconnect</Button>
       {:else}
         <p>Open FTPD on your 3DS and enter the address it shows. Use trusted Wi-Fi only. FTPD transfers are unencrypted.</p>
         <div class="filters"><label><input disabled={detecting} bind:value={address} aria-label="FTPD address" placeholder="192.168.1.20:5000"/></label>

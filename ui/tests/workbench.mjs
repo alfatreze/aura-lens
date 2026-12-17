@@ -44,6 +44,7 @@ const output = await build({
   logLevel: 'error',
   configFile: false,
   plugins: [svelte({ preprocess: { script({content,filename}) {
+    if (filename.endsWith('/Shortcuts.svelte')) return {code:content + "results=local.map(source=>({source,guide:{rows:[{tool:'Test',keys:'R+X',action:'Check shortcut'}],unknown:[],warnings:[]}}))"};
     if (filename.endsWith('/AirSyncView.svelte')) return {code:content + airFixture};
     if (filename.endsWith('/ProfilesView.svelte')) return {code:content + "inventory = (globalThis as any).__players; if ((globalThis as any).__edit) { openEditor(inventory!.items[0].profile); browsingSet = (globalThis as any).__setIndex ?? 0; }"};
     if (filename.endsWith('/SoftwareView.svelte')) return {code:content + "page=(globalThis as any).__page||'main';"};
@@ -53,6 +54,7 @@ const output = await build({
     resolveId(id) { if (id === entry) return '\0' + entry; },
     load(id) {
       if (id === '\0' + entry) return [
+        "export {guide,dsCombo,sources,matches} from '/src/lib/shortcuts.ts'",
         "export {combine} from '/src/lib/profileSync.ts'",
         "export {gameInfo} from '/src/lib/gameDetails.ts'",
         "export {community,compatible} from '/src/lib/community.ts'",
@@ -74,7 +76,7 @@ const output = await build({
 const file = resolve('node_modules/.workbench-' + process.pid + '.mjs');
 await writeFile(file, output.output[0].code);
 try {
-  const { combine, gameInfo, compatible, community, editValue, currentValue, playStats, duration, portraitSets, playerTitles, separateSaves, readSet, writeSet, inspectProfiles, App, LibraryArtwork, inGroup, libraryItems, AirSync, receiverAddress, codeDigits, transferIssue, inspectCard, browseCard, listVolumes, preferredVolume, device, backupTask, runBackupCard, proposePlansForCard } = await import(pathToFileURL(file));
+  const { guide:shortcutsGuide, dsCombo, sources, matches, combine, gameInfo, compatible, community, editValue, currentValue, playStats, duration, portraitSets, playerTitles, separateSaves, readSet, writeSet, inspectProfiles, App, LibraryArtwork, inGroup, libraryItems, AirSync, receiverAddress, codeDigits, transferIssue, inspectCard, browseCard, listVolumes, preferredVolume, device, backupTask, runBackupCard, proposePlansForCard } = await import(pathToFileURL(file));
   const volumes = await listVolumes();
   async function screen(name, view = 'overview', override = null, action = null, step = 0, completed = false) {
     const path = volumes.find(v => v.name === name).path;
@@ -86,6 +88,34 @@ try {
     const inventory = report && ['overview', 'browse', 'files', 'profiles'].includes(view) && report.detected_target !== 'unknown' ? await browseCard(path) : null;
     return render(App, { props: {card: {path, report, volumes, inventory}, view, override, task, step, done} }).body
       .replace(/<!--.*?-->/gs,'').replace(/<aside.*?<\/aside>/gs,'').replace(/<dialog.*?<\/dialog>/gs,'');
+  }
+  {
+  const scan={apps:['Aura','UnknownTool','FBI','fbi'],luma:true,rosalina:'R + Up + X',payloads:['GodMode9.firm'],bootstrap:false,lite:false,enhanced:false,quick:[],warnings:[]};
+  const sheet=shortcutsGuide(scan);
+  assert.deepEqual(sheet.unknown,['UnknownTool']);
+  assert.equal(sheet.rows.filter(r=>r.tool==='FBI'&&r.keys==='Start').length,1);
+  assert.equal(sheet.rows.find(r=>r.action==='Open Rosalina').keys,'R+Up+X');
+  assert.equal(sheet.rows.filter(r=>matches(r,'R + Up + X')).length,1);
+  assert.ok(sheet.rows.some(r=>r.action==='Start GodMode9'&&r.keys==='Start'));
+  assert.ok(!sheet.rows.some(r=>r.tool==='Lumen'||r.tool==='Aura Lite'));
+  assert.equal(dsCombo(2944),'L+R+Down+Y');
+  assert.equal(dsCombo(0x1000),'');
+  const lite={...scan,luma:false,apps:[],payloads:[],quick:[['Test',2944,true]],enhanced:true};
+  const boot={switcher_installed:true,config:{menu_hotkey:'SELECT'},warnings:[],shells:[
+    {file_exists:true,entry:{enabled:true,family:'aura_lite',name:'Aura Lite',hotkey:'A'}},
+    {file_exists:false,entry:{enabled:true,name:'Missing',hotkey:'B'}},
+    {file_exists:true,entry:{enabled:false,name:'Disabled',hotkey:'R'}}]};
+  const cart=shortcutsGuide(lite,boot);
+  assert.ok(cart.rows.some(r=>r.action==='Start Aura Lite'&&r.keys==='A'));
+  assert.ok(cart.rows.some(r=>r.action==='Open the menu picker'&&r.keys==='Select'));
+  assert.ok(cart.rows.some(r=>r.action==='Quick return · Test'&&r.keys==='L+R+Down+Y'));
+  assert.ok(!cart.rows.some(r=>/Disabled|Missing|Rosalina/.test(r.action)));
+  assert.equal(shortcutsGuide({...lite,enhanced:false},boot).rows.some(r=>r.action.startsWith('Quick return')),false);
+  assert.equal(shortcutsGuide({...scan,rosalina:'bad'},undefined).rows.some(r=>r.action==='Open Rosalina'),false);
+  assert.ok(sources(volumes).some(v=>v.name==='PICO')&&sources(volumes).some(v=>v.name==='N3DS'));
+  assert.ok(!sources(volumes).some(v=>v.name==='EXTERNAL'));
+  assert.match(await screen('N3DS','shortcuts'),/Search shortcuts/);
+  assert.match(await screen('PICO','shortcuts'),/All devices.*Check shortcut/s);
   }
   const external = volumes.find(v => v.name === 'EXTERNAL');
   assert.equal(preferredVolume([external]), undefined);
@@ -312,6 +342,7 @@ try {
     try { return render(AirSync, {props}).body.replace(/<!--.*?-->/gs,''); }
     finally { delete globalThis.__air; }
   }
+  assert.match(transfer({}),/Shortcuts/);
   for (const pack of [false, true]) {
     let flow;
     transfer({capture: actions => flow = actions});
