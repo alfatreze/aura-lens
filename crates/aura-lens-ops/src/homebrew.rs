@@ -1,5 +1,7 @@
 //! Community metadata is display-only. Downloads are resolved independently against
 //! the repository release, with no UniStore scripts, arbitrary destinations or URLs from IPC.
+mod compatibility;
+
 use crate::{
     atomic_fs,
     batch::{self, Mount},
@@ -453,6 +455,7 @@ pub struct Review {
     pub version: String,
     pub sha: String,
     pub published_hash: bool,
+    compatibility: Option<compatibility::Evidence>,
     pub recovery: bool,
     pub available_bytes: Option<u64>,
     #[serde(skip)]
@@ -619,6 +622,7 @@ pub async fn prepare(
             version: "Interrupted transfer".into(),
             sha: state,
             published_hash: false,
+            compatibility: None,
             recovery: true,
             available_bytes: None,
             mount,
@@ -635,6 +639,7 @@ pub async fn prepare(
         });
     }
     drop(remote);
+    let policy = compatibility::policy()?;
     let client = github::build_client()?;
     let release = github::fetch_latest_release(&client, &app.repo).await?;
     let asset = release
@@ -682,6 +687,11 @@ pub async fn prepare(
     let source = github::cached_artifact_path(cache, &id, &version, file);
     let bytes =
         github::verify_cached_artifact_file(&source, Some(asset.size), Some(&artifact.sha256))?;
+    let mut observed = app
+        .requirements
+        .get(file)
+        .ok_or("Unknown release file.")?
+        .as_str();
     let valid = if file.ends_with(".cia") {
         let tid = batch::validate_cia(std::io::Cursor::new(&bytes), bytes.len() as u64)?;
         tid >> 32 == 0x40000 && (app.ids.is_empty() || app.ids.contains(&((tid >> 8) & 0xffffff)))
@@ -689,14 +699,18 @@ pub async fn prepare(
         valid_3dsx(&bytes)
     } else {
         batch::validate_nds(&bytes, bytes.len() as u64)?;
-        if bytes[0x12] == 3 && t != DeviceTarget::Nintendo3ds {
-            return Err("This DS app requires DSi mode. Choose a 3DS console SD card.".into());
+        if bytes[0x12] == 3 {
+            observed = "dsi";
         }
         true
     };
     if !valid {
         return Err("The downloaded file doesn’t match this app or format.".into());
     }
+    let evidence = policy
+        .evaluate(&app.repo, &version, file, &artifact.sha256, observed)?
+        .confirm(t == DeviceTarget::Nintendo3ds, model)?;
+    let required_model = evidence.required_model();
     let mut available_bytes = None;
     let original = if let Some((address, id)) = &wireless {
         // The release download can outlive an idle receiver session. Reconnect
@@ -729,8 +743,13 @@ pub async fn prepare(
     {
         return Err("The card changed during review. Select it again.".into());
     }
-    let token =
-        sha256_hex(format!("{root:?}|{path}|{sha}|{original:?}|{wireless:?}|{mount:?}").as_bytes());
+    let token = sha256_hex(
+        format!(
+            "{root:?}|{path}|{sha}|{original:?}|{wireless:?}|{mount:?}|{}|{version}|{file}|{evidence:?}",
+            app.repo
+        )
+        .as_bytes(),
+    );
     Ok(Review {
         mount,
         recovery: false,
@@ -738,6 +757,7 @@ pub async fn prepare(
         same: original.as_ref() == Some(&sha),
         replacing: original.is_some(),
         published_hash: digest.is_some(),
+        compatibility: Some(evidence),
         root: root.into(),
         target: t,
         wireless,
@@ -753,6 +773,11 @@ pub async fn prepare(
     })
 }
 impl Review {
+    pub fn wireless_scope(&self) -> Option<String> {
+        self.wireless
+            .as_ref()
+            .map(|(_, id)| crate::installation::console_scope(id))
+    }
     pub fn wireless_address(&self) -> Option<&str> {
         self.wireless.as_ref().map(|(address, _)| address.as_str())
     }
@@ -765,6 +790,29 @@ impl Review {
     ) -> Result<Option<String>, String> {
         if token != self.token || root != self.root || self.same {
             return Err("Review the release again.".into());
+        }
+        // The native review owns the evidence. A caller can only send a token.
+        // Recovery uses its own journal and never installs a release payload.
+        if !self.recovery {
+            let name = self
+                .source
+                .file_name()
+                .and_then(|f| f.to_str())
+                .ok_or("Missing release filename.")?;
+            let proof = self
+                .compatibility
+                .as_ref()
+                .ok_or("Review compatibility again.")?;
+            proof.recheck(
+                &self.repo,
+                &self.version,
+                name,
+                &self.sha,
+                self.target == DeviceTarget::Nintendo3ds,
+            )?;
+            if proof.required_model() != self.required_model {
+                return Err("Review the target model again.".into());
+            }
         }
         if let Some((address, id)) = &self.wireless {
             let mut device = receiver(address, link_key)?;
@@ -1100,6 +1148,14 @@ mod tests {
             version: "v1".into(),
             repo: "Test/Demo".into(),
             published_hash: true,
+            compatibility: Some(
+                compatibility::policy()
+                    .unwrap()
+                    .evaluate("Test/Demo", "v1", "demo.3dsx", &sha256_hex(after), "3ds")
+                    .unwrap()
+                    .confirm(true, ConsoleModel::Unknown)
+                    .unwrap(),
+            ),
             size: 7,
             sha: sha256_hex(after),
             original: Some(sha256_hex(before)),
@@ -1116,6 +1172,14 @@ mod tests {
         assert!(plan().apply(root, "ok", journal.path(), None).is_err());
         assert_eq!(fs::read(&dest).unwrap(), before);
         fs::write(&source, after).unwrap();
+        let mut missing_proof = plan();
+        missing_proof.compatibility = None;
+        assert!(
+            missing_proof
+                .apply(root, "ok", journal.path(), None)
+                .is_err()
+        );
+        assert_eq!(fs::read(&dest).unwrap(), before);
         let backup = plan()
             .apply(root, "ok", journal.path(), None)
             .unwrap()

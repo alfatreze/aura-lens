@@ -1,8 +1,12 @@
 #![forbid(unsafe_code)]
 
+mod art_cache;
 mod batches;
 mod ds;
+mod game_compatibility;
+mod installations;
 mod release;
+mod save_history;
 mod support;
 mod versions;
 
@@ -34,6 +38,7 @@ use aura_lens_ops::health::{
     export_save_snapshot as ops_export_save_snapshot,
     inspect_card_health as ops_inspect_card_health, sweep_apple_double as ops_sweep_apple_double,
 };
+use aura_lens_ops::installation::{self, Event as InstallEvent, Kind, Phase, Route};
 use aura_lens_ops::loaders::switch_active_pico_loader as ops_switch_active_pico_loader;
 use aura_lens_ops::memories::{
     ScreenshotGalleryReport, ScreenshotPullReport,
@@ -454,12 +459,16 @@ async fn community_page(app: AppHandle, slug: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn verify_air(
+    app: AppHandle,
     jobs: tauri::State<'_, ActiveVolumeJobs>,
     address: String,
     key: String,
 ) -> Result<(aura_lens_core::ConsoleModel, u64, Option<u16>), String> {
     run_tracked_blocking_job(&jobs, &air_key(&address), "air_sync", None, move || {
-        console_saves::verify_air(&address, key)
+        let key = zeroize::Zeroizing::new(key);
+        let (reply, observation) = console_saves::verify_air(&address, &key)?;
+        installations::bind(&app, &address, &key, observation);
+        Ok(reply)
     })
     .await
 }
@@ -569,7 +578,36 @@ async fn apply_homebrew(
         .ok_or("Check the release again.")?;
     let key = review.wireless_address().map(air_key).unwrap_or(card_path);
     run_tracked_blocking_job(&jobs, &key, "apply_homebrew", None, move || {
-        review.apply(&root, &token, &journal, link_key.as_deref())
+        let wireless = review.wireless_scope();
+        let (name, version, hash) = (
+            review.repo.clone(),
+            review.version.clone(),
+            review.sha.clone(),
+        );
+        let installed = !review.recovery;
+        let cia = review.path.to_ascii_lowercase().ends_with(".cia");
+        let backup = review.apply(&root, &token, &journal, link_key.as_deref())?;
+        if installed {
+            let route = if wireless.is_some() {
+                Route::Air
+            } else {
+                Route::Card
+            };
+            let scope = wireless.unwrap_or_else(|| installation::local_scope(&root));
+            installations::log(
+                &app,
+                InstallEvent::new(
+                    scope,
+                    Kind::Homebrew,
+                    route,
+                    if cia { Phase::Delivered } else { Phase::Copied },
+                    &name,
+                    &version,
+                    &hash,
+                ),
+            );
+        }
+        Ok(backup)
     })
     .await
 }
@@ -699,7 +737,7 @@ async fn run_execute_plan(
     let journal = app_journal_dir(&app)?;
     let card_for_work = card_path.clone();
     run_tracked_blocking_job(&jobs, &card_path, "execute_plan", None, move || {
-        execute_plan(
+        let report = execute_plan(
             Path::new(&card_for_work),
             &plan,
             &artifacts,
@@ -712,7 +750,9 @@ async fn run_execute_plan(
             |ev: ProgressEvent| {
                 let _ = app.emit("aura-lens://progress", ev);
             },
-        )
+        )?;
+        installations::setup(&app, Path::new(&card_for_work), &plan, &artifacts);
+        Ok(report)
     })
     .await
 }
@@ -739,7 +779,7 @@ async fn open_attribution(url: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn eshop_cover(app: AppHandle, code: String) -> Result<String, String> {
-    aura_lens_ops::details::eshop_cover(&app_cache_dir(&app)?, &code).await
+    aura_lens_ops::details::eshop_cover(&art_cache::resolve(&app)?, &code).await
 }
 
 #[tauri::command]
@@ -749,11 +789,11 @@ async fn game_details(
     code: String,
     tid: String,
 ) -> Result<serde_json::Value, String> {
-    aura_lens_ops::details::details(&app_cache_dir(&app)?, &system, &code, &tid).await
+    aura_lens_ops::details::details(&art_cache::resolve(&app)?, &system, &code, &tid).await
 }
 #[tauri::command]
 async fn game_picture(app: AppHandle, url: String) -> Result<String, String> {
-    aura_lens_ops::details::picture(&app_cache_dir(&app)?, &url).await
+    aura_lens_ops::details::picture(&art_cache::resolve(&app)?, &url).await
 }
 #[tauri::command]
 async fn display_cover(
@@ -761,8 +801,7 @@ async fn display_cover(
     system: String,
     code: String,
 ) -> Result<Option<String>, String> {
-    let cache = app_cache_dir(&app)?;
-    aura_lens_ops::display_art::display_cover(&cache, &system, &code).await
+    aura_lens_ops::display_art::display_cover(&art_cache::resolve(&app)?, &system, &code).await
 }
 
 #[tauri::command]
@@ -857,13 +896,15 @@ async fn install_switcher_bootloader(
         "install_switcher_bootloader",
         None,
         async move {
-            switcher::install_switcher_bootloader(
+            let status = switcher::install_switcher_bootloader(
                 &cache,
                 Path::new(&card_for_work),
                 target,
                 ensure_pico_loader,
             )
-            .await
+            .await?;
+            installations::launcher(&app, Path::new(&card_for_work), &status, true);
+            Ok(status)
         },
     )
     .await
@@ -884,7 +925,7 @@ async fn add_community_shell(
     let cache = app_cache_dir(&app)?;
     let card_for_work = card_path.clone();
     run_tracked_async_job(&jobs, &card_path, "add_community_shell", None, async move {
-        switcher::add_community_shell(
+        let status = switcher::add_community_shell(
             &ds_bundle(&app)?,
             &cache,
             Path::new(&card_for_work),
@@ -894,7 +935,9 @@ async fn add_community_shell(
             hotkey,
             set_default,
         )
-        .await
+        .await?;
+        installations::launcher(&app, Path::new(&card_for_work), &status, false);
+        Ok(status)
     })
     .await
 }
@@ -902,6 +945,7 @@ async fn add_community_shell(
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn add_local_shell(
+    app: AppHandle,
     jobs: tauri::State<'_, ActiveVolumeJobs>,
     card_path: String,
     target: DeviceTarget,
@@ -915,7 +959,7 @@ async fn add_local_shell(
 ) -> Result<SwitcherStatus, String> {
     let card_for_work = card_path.clone();
     run_tracked_blocking_job(&jobs, &card_path, "add_local_shell", Some(30), move || {
-        switcher::add_local_shell(
+        let status = switcher::add_local_shell(
             Path::new(&card_for_work),
             target,
             Path::new(&local_nds_path),
@@ -925,7 +969,9 @@ async fn add_local_shell(
             loader_dir,
             hotkey,
             set_default,
-        )
+        )?;
+        installations::launcher(&app, Path::new(&card_for_work), &status, false);
+        Ok(status)
     })
     .await
 }
@@ -1005,7 +1051,12 @@ async fn send_aura_update(
     let bundle = ds_bundle(&app)?;
     let key = zeroize::Zeroizing::new(pairing_code);
     run_tracked_blocking_job(&jobs, &air_key(&host_port), "air_sync", None, move || {
-        push::send_aura_update(&host_port, &key, &bundle)
+        let scope = installations::air(&host_port, &key);
+        let result = push::send_aura_update(&host_port, &key, &bundle);
+        if result.is_ok() || result.as_ref().is_err_and(|e| e.contains("UnknownCommit")) {
+            installations::aura(&app, &bundle, scope, Route::Air, result.is_err());
+        }
+        result
     })
     .await
 }
@@ -1020,7 +1071,7 @@ async fn push_file_to_3ds(
 ) -> Result<PushReport, String> {
     let pairing_code = zeroize::Zeroizing::new(pairing_code);
     run_tracked_blocking_job(&jobs, &air_key(&host_port), "air_sync", None, move || {
-        push::push_file_to_3ds(
+        let report = push::push_file_observed(
             &host_port,
             &pairing_code,
             Path::new(&file_path),
@@ -1041,7 +1092,32 @@ async fn push_file_to_3ds(
                     },
                 );
             },
-        )
+            |kind, name, hash| {
+                if matches!(kind, push::PushKind::Cia | push::PushKind::NdsRom) {
+                    installations::file(
+                        &app,
+                        installations::air(&host_port, &pairing_code),
+                        Route::Air,
+                        kind == push::PushKind::Cia,
+                        name,
+                        hash,
+                        true,
+                    );
+                }
+            },
+        )?;
+        if matches!(report.kind, push::PushKind::Cia | push::PushKind::NdsRom) {
+            installations::file(
+                &app,
+                installations::air(&host_port, &pairing_code),
+                Route::Air,
+                report.kind == push::PushKind::Cia,
+                &report.filename,
+                &report.sha256_hex,
+                false,
+            );
+        }
+        Ok(report)
     })
     .await
 }
@@ -1127,9 +1203,13 @@ async fn stage_aura_3ds_to_sd(
         move || {
             let root = Path::new(&card_for_work);
             let bundle = ds_bundle(&app)?;
-            push::stage_aura_3ds_to_sd(root, &bundle, || {
+            let report = push::stage_aura_3ds_to_sd(root, &bundle, || {
                 versions::check_before_copy(root, &bundle, &token, &reviewed)
-            })
+            })?;
+            let scope = installation::local_scope(root);
+            installations::aura(&app, &bundle, scope, Route::Card, false);
+            installations::observe(&app, installation::local(root));
+            Ok(report)
         },
     )
     .await
@@ -1549,6 +1629,12 @@ pub fn run() {
         .manage(batches::Pending::default())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
+            art_cache::art_cache_manage,
+            art_cache::art_cache_status,
+            game_compatibility::game_compatibility,
+            save_history::ds_save_history,
+            installations::installation_history,
+            installations::clear_installation_history,
             open_attribution,
             get_builtin_pack,
             get_builtin_packs,

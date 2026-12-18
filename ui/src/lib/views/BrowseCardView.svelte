@@ -411,7 +411,7 @@
         {#if item.note && item.note !== item.name}<p class="muted">{item.note}</p>{/if}
       </div>
     </div>
-    {#key item.path}<TitlePreview {item}/>{/key}
+    {#key [cardPath,item.path].join("\0")}<TitlePreview {item} {cardPath}/>{/key}
     {#if item.kind === 'installed'}
       <section class="manage-note">
         <strong>Manage on your 3DS</strong>
@@ -437,7 +437,7 @@
       {#if item.id && item.name !== item.id}<dt>Title ID</dt><dd class="mono">{item.id}</dd>{/if}
       {#if item.size}<dt>Size</dt><dd>{formatBytes(item.size)}</dd>{/if}
       <dt>Location</dt><dd class="mono">{item.path}</dd>
-      {#if item.save}<dt>Save file</dt><dd class="mono">{item.save}</dd>{/if}
+      {#if item.save}<dt>Save found on card</dt><dd class="mono">{item.save}</dd>{/if}
     </dl>
     <div class="actions">
       {#if item.save}<Button onclick={() => onReveal(joinCardPath(item.save!))}>Show save in Finder</Button>{/if}

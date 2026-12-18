@@ -14,9 +14,19 @@
     window.addEventListener('lens-cover',onCover);
     return ()=>window.removeEventListener('lens-cover',onCover);
   });
+  $effect(()=>{
+    const current=item;
+    if(current.group!=='games')return;
+    const refresh=(e:Event)=>{
+      if((e as CustomEvent).detail!=='wikipedia'||isShop(current))revision++;
+    };
+    window.addEventListener('lens-cover-refresh',refresh);
+    return ()=>window.removeEventListener('lens-cover-refresh',refresh);
+  });
   let high = $state<Cover | null>(null);
   const alternate=$derived(mode!=='standard'&&isShop(item)&&high?.source!=='GameTDB');
   $effect(() => {
+    void revision;
     const current = item, option=mode;
     high = null;
     if (!host) return;

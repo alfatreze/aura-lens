@@ -276,6 +276,13 @@ impl Channel {
             _ => Err(BAD.into()),
         }
     }
+    pub(crate) fn delivery_records(&self) -> Result<[u8; 113]> {
+        self.0
+            .borrow_mut()
+            .request(12, "", &[])?
+            .try_into()
+            .map_err(|_| BAD.into())
+    }
     pub(crate) fn aura_build(&self) -> Result<u16> {
         let reply = self.0.borrow_mut().request(11, "", &[])?;
         let build = u64::from_be_bytes(reply.try_into().map_err(|_| BAD)?);
@@ -425,6 +432,15 @@ mod tests {
         assert_eq!(fs::read(&dest).unwrap(), game);
         assert!(receive().unwrap_err().contains("already exists"));
         assert_eq!(fs::read(dest).unwrap(), game);
+        let reconnect = Channel::authenticate(socket(), &*secret).unwrap();
+        let receipt = reconnect.delivery_records().unwrap();
+        assert_eq!(receipt[0], crate::push::PushKind::NdsRom as u8);
+        assert_eq!(
+            &receipt[1..33],
+            &ring::digest::digest(&ring::digest::SHA256, &game).as_ref()[..]
+        );
+        assert!(receipt[33..].iter().all(|&b| b == 0));
+        drop(reconnect);
         assert!(child.wait().unwrap().success());
         assert_eq!(
             fs::read(card.path().join("Root Game.sav")).unwrap(),

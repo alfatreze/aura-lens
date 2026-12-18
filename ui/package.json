@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "preview:offline": "node preview.mjs",
-    "test": "node tests/workbench.mjs && node tests/sessions.mjs && node tests/catalog.mjs",
+    "test": "node tests/workbench.mjs && node tests/sessions.mjs && node tests/catalog.mjs && node tests/save-history.mjs && node tests/installations.mjs",
     "check": "svelte-check --tsconfig ./tsconfig.json"
   },
   "dependencies": {

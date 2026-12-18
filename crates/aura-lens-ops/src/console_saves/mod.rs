@@ -102,11 +102,16 @@ fn classify(path: &str) -> Result<&'static str> {
         return Err("Invalid save path.".into());
     }
     match parts.as_slice() {
-        ["Nintendo 3DS", a, b, "title", "00040000", low, "data", "00000001.sav"]
-            if hex(a, 32) && hex(b, 32) && hex(low, 8) =>
-        {
-            Ok("encrypted")
-        }
+        [
+            "Nintendo 3DS",
+            a,
+            b,
+            "title",
+            "00040000",
+            low,
+            "data",
+            "00000001.sav",
+        ] if hex(a, 32) && hex(b, 32) && hex(low, 8) => Ok("encrypted"),
         ["_aura", "p", uid, "3ds", id]
             if is_strict_uid8_token(uid) && (hex(id, 8) || hex(id, 16)) =>
         {
@@ -461,17 +466,29 @@ fn reader(card: Option<&Path>, connection: Option<(&str, &str)>) -> Result<Reade
 }
 /// Verify the current receiver before sharing a temporary key across tools.
 /// Neither the key nor the endpoint is included in the reply.
+pub type VerifiedAir = (aura_lens_core::ConsoleModel, u64, Option<u16>);
 pub fn verify_air(
     address: &str,
-    key: String,
-) -> Result<(aura_lens_core::ConsoleModel, u64, Option<u16>)> {
-    let secret = zeroize::Zeroizing::new(key);
-    let channel = secure::Channel::open(address, &secret)?;
-    // Older receivers may close on an unknown opcode. Query last so pairing still succeeds.
+    key: &str,
+) -> Result<(VerifiedAir, crate::installation::Observation)> {
+    let channel = secure::Channel::open(address, key)?;
+    let model = channel.model()?;
+    let free = channel.free_bytes()?;
+    let mut device = linked::Device::Secure(Box::new(channel));
+    let identity = device.console_id().ok();
+    let linked::Device::Secure(channel) = device else {
+        return Err("Secure session unavailable.".into());
+    };
+    // Optional queries come last so older receivers continue to pair.
+    let build = channel.aura_build().ok();
+    let wire = if build.is_some_and(|b| b >= 5) {
+        channel.delivery_records().ok()
+    } else {
+        None
+    };
     Ok((
-        channel.model()?,
-        channel.free_bytes()?,
-        channel.aura_build().ok(),
+        (model, free, build),
+        crate::installation::remote(identity, build, wire),
     ))
 }
 
@@ -549,9 +566,11 @@ mod tests {
             put(root, path, b"private");
             assert!(channel.read(path, 64).is_err());
         }
-        assert!(channel
-            .stage(&format!("{encrypted}.lens-part"), b"deny")
-            .is_err());
+        assert!(
+            channel
+                .stage(&format!("{encrypted}.lens-part"), b"deny")
+                .is_err()
+        );
         let mut reader = Reader {
             store: Box::new(channel),
             requests: 0,
@@ -614,9 +633,11 @@ mod tests {
                 fs::read(root.join(path)).unwrap()
             );
         }
-        assert!(Path::new(&receipt.folder)
-            .join("Aura Lens checksums.json")
-            .is_file());
+        assert!(
+            Path::new(&receipt.folder)
+                .join("Aura Lens checksums.json")
+                .is_file()
+        );
         assert!(copy(Some(root), None, &paths, root).is_err());
         // A manifest alone must never pass as a complete profile backup.
         fs::remove_file(root.join(format!("{slot}/world/save.dat"))).unwrap();
@@ -689,13 +710,15 @@ mod tests {
             let dest = tempdir().unwrap();
             std::os::unix::fs::symlink(dest.path(), card.path().join("Games")).unwrap();
             put(dest.path(), "test.sav", b"data");
-            assert!(copy(
-                Some(card.path()),
-                None,
-                &["Games/test.sav".into()],
-                dest.path()
-            )
-            .is_err());
+            assert!(
+                copy(
+                    Some(card.path()),
+                    None,
+                    &["Games/test.sav".into()],
+                    dest.path()
+                )
+                .is_err()
+            );
         }
     }
     #[test]

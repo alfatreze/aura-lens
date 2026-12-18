@@ -1,4 +1,5 @@
 <script lang="ts">
+  import InstallationHistory from '../ui/InstallationHistory.svelte';
   import {getVersion} from '@tauri-apps/api/app';
   import {onMount} from 'svelte';
   import {invoke,isTauriRuntime} from '../api';
@@ -91,7 +92,8 @@
 </script>
 <div class="centre">
   <header>
-    <h2>Update Centre</h2>
+    <h2 style="margin-right:auto">Update Centre</h2>
+    <InstallationHistory/>
     {#if !usb}
       <Button variant="ghost" loading={checking||progress} disabled={locked||checking} onclick={()=>{retry++;refreshStatus()}}>
         {checking||progress?'Checking…':'Refresh'}

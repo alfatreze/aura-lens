@@ -2,7 +2,9 @@
 
 mod archive;
 mod atomic_fs;
+pub mod art_cache;
 pub mod artwork;
+pub mod installation;
 pub mod aura_version;
 pub mod batch;
 pub mod console_saves;

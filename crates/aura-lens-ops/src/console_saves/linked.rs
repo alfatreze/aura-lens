@@ -143,9 +143,9 @@ impl Device {
             return Err(format!("File appeared at {to}. Review again."));
         }
         match self {
-            Self::Local(root) => fs::rename(
-                resolve_confined_card_path(root, from)?,
-                resolve_confined_card_path(root, to)?,
+            Self::Local(root) => crate::batch::rename_new(
+                &resolve_confined_card_path(root, from)?,
+                &resolve_confined_card_path(root, to)?,
             )
             .map_err(err),
             Self::Secure(c) => c.rename(from, to),
@@ -250,6 +250,18 @@ impl Device {
         bytes: &[u8],
         backups: &Path,
     ) -> Result<()> {
+        self.replace_recorded(path, original, bytes, backups, |_| Ok(()))
+    }
+
+    /// Save a verified previous version before committing a replacement.
+    pub(crate) fn replace_recorded(
+        &mut self,
+        path: &str,
+        original: Option<&str>,
+        bytes: &[u8],
+        backups: &Path,
+        record: impl FnOnce(&[u8]) -> Result<()>,
+    ) -> Result<()> {
         if bytes.is_empty() || bytes.len() as u64 > MAX_FILE {
             return Err("Invalid copy size.".into());
         }
@@ -298,6 +310,7 @@ impl Device {
                 if fs::read(&dest).map_err(err)? != *data {
                     return Err("Mac backup failed verification.".into());
                 }
+                record(data)?;
             }
 
             Ok(true)
@@ -306,8 +319,24 @@ impl Device {
             self.discard(&tmp)?;
             return prepare.map(|_| ());
         }
-        if original.is_some() {
-            self.rename(path, &bak)?
+        if let Some(expected) = original {
+            self.rename(path, &bak)?;
+            // Another writer may have changed the source during Mac backup.
+            // Never discard those bytes, even if a new destination appeared.
+            if self
+                .get(&bak, MAX_FILE)?
+                .as_deref()
+                .map(sha256_hex)
+                .as_deref()
+                != Some(expected)
+            {
+                if self.rename(&bak, path).is_ok() {
+                    self.discard(&tmp)?;
+                }
+                return Err(format!(
+                    "{path} changed while backing it up. Check the card and compare again."
+                ));
+            }
         }
         if let Err(e) = self.rename(&tmp, path) {
             if original.is_some() {

@@ -5,9 +5,9 @@ export type LauncherFile = {
   status:'same'|'different'|'older'|'newer'|'missing'|'unknown';
   native?:{state:'running'|'restart'|'recovery';build:number;target:number};
 };
-export const auraVersion='0.4.0-dev.4';
-export const auraBuild=4;
-export const highlights='Signed HOME Menu updates now recover from damaged downloads. This build also fixes game selection and cartridge history.';
+export const auraVersion='0.4.0-dev.5';
+export const auraBuild=5;
+export const highlights='Signed HOME Menu updates now record installation history. Reconnect to check the last Air Sync delivery.';
 export const fileLabels={
   same:'Matches bundle', older:'Earlier build', newer:'Newer installer on card',
   different:'Unrecognized build', missing:'Missing', unknown:'Unable to verify'

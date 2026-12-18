@@ -1,4 +1,5 @@
 <script lang="ts">
+  import InstallationHistory from '../ui/InstallationHistory.svelte';
   import { tick } from 'svelte';
   import {pendingReceipt, acknowledgeReceipt, awaitReceipt} from '../receipt';
   import { auraVersion, auraBuild } from '../auraUpdate';
@@ -160,6 +161,7 @@
     <header>
       <div class="quick"><h1 tabindex="-1" bind:this={heading}>Air Sync</h1>
         <button disabled={checking||copying} onclick={()=>shortcuts=true}><Icon name="gamepad" size={19}/> Shortcuts</button>
+        <InstallationHistory/>
       </div>
       <p>Sync players, manage homebrew or send files to your 3DS.</p>
       {#if $sharedAir}

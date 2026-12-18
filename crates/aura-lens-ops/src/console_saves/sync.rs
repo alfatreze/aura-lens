@@ -1,4 +1,5 @@
 //! Two independent profile stores. No clock-based winners or cross-device playtime writes.
+pub mod history;
 mod inventory;
 mod portrait;
 pub use portrait::{card_portrait, Portrait};
@@ -77,6 +78,11 @@ struct Game {
     name: String,
     aura: String,
     lite: String,
+    aura_modified: Option<u64>,
+    lite_modified: Option<u64>,
+    aura_hash: Option<String>,
+    lite_hash: Option<String>,
+    last_sync: Option<u64>,
     aura_size: usize,
     lite_size: usize,
     same: bool,
@@ -677,6 +683,7 @@ fn run_with_identity(
     } else {
         tracking::Tracker::default()
     };
+    let mut histories = BTreeMap::new();
     if !s.games {
         for (i, side) in sides.iter_mut().enumerate() {
             pair.aliases[i] = history_aliases(&mut side.d, &pair.players[i]);
@@ -730,6 +737,11 @@ fn run_with_identity(
                     .into_owned(),
                 aura: x.path.clone(),
                 lite: y.path.clone(),
+                aura_modified: history::modified(&sides[0].d, &x),
+                lite_modified: history::modified(&sides[1].d, &y),
+                aura_hash: source_hashes[0].clone(),
+                lite_hash: source_hashes[1].clone(),
+                last_sync: None,
                 aura_size: sizes[0],
                 lite_size: sizes[1],
                 same,
@@ -761,6 +773,14 @@ fn run_with_identity(
                     "lite" => (0, &y, &x),
                     _ => return Err("Invalid save direction.".into()),
                 };
+                if file.bytes.is_some() {
+                    let bucket = if dest == 0 {
+                        history::binding(&history::console_scope(&pair.scope), &a, key, file)?
+                    } else {
+                        history::binding(&history::lite_scope(&ids[0]), &b, key, file)?
+                    };
+                    histories.insert((dest, file.path.clone()), bucket);
+                }
                 add_save(
                     dest,
                     file,
@@ -787,7 +807,23 @@ fn run_with_identity(
                 let device = &mut sides[ch.dest].d;
                 if let Err(e) = portrait::check_slot(device, ch)
                     .and_then(|_| {
-                        device.replace(&ch.path, ch.old.as_deref(), &ch.data, &dir.join(target))
+                        device.replace_recorded(
+                            &ch.path,
+                            ch.old.as_deref(),
+                            &ch.data,
+                            &dir.join(target),
+                            |previous| {
+                                if let Some(bucket) = histories.get(&(ch.dest, ch.path.clone())) {
+                                    history::archive(
+                                        journal,
+                                        bucket,
+                                        history::Origin::Sync,
+                                        previous,
+                                    )?;
+                                }
+                                Ok(())
+                            },
+                        )
                     })
                     .and_then(|_| match &ch.retire_checksum {
                         Some(hash) => device.retire_checksum(&ch.path, hash),
@@ -954,7 +990,11 @@ mod tests {
         assert!(!root.join(sidecar).exists());
         put(root, "roms/nds/First.sav", b"game");
         run(c.clone(), Some(select()), None, t.path()).unwrap();
-        put(root, "roms/nds/First.sav.sha256.lens-part", stale.as_bytes());
+        put(
+            root,
+            "roms/nds/First.sav.sha256.lens-part",
+            stale.as_bytes(),
+        );
         assert!(run(c.clone(), Some(select()), None, t.path()).is_err());
         fs::remove_file(root.join("roms/nds/First.sav.sha256.lens-part")).unwrap();
         put(root, "roms/nds/First.sav.part.sha256", stale.as_bytes());

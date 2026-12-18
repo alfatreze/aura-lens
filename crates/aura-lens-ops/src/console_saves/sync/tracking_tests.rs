@@ -91,6 +91,11 @@ fn opt_in_on_apply_only_and_suggestions_are_never_writes() {
         assert_eq!(fs::read(Path::new(&f.c.lite).join(B)).unwrap(), b"lite");
     }
     f.remember();
+    let recorded = f.compare();
+    let game = first(&recorded);
+    assert!(
+        game.last_sync.is_some() && game.aura_modified.is_some() && game.lite_modified.is_some()
+    );
     f.save(A, b"game");
     f.check("aura_changed", Some("aura"), true);
     f.apply(None, true);

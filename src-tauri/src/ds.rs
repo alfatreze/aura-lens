@@ -55,7 +55,13 @@ pub async fn ds_setup(
             .join("ds");
         let cache = app_cache_dir(&app)?;
         let root = mounted(&path)?;
-        ds_support::apply(&root, &cache, &bundle, &token, route, install).await
+        let state = ds_support::apply(&root, &cache, &bundle, &token, route, install).await?;
+        if install {
+            use aura_lens_ops::installation::{Route as Source, local_scope};
+            super::installations::aura(&app, &bundle, local_scope(&root), Source::Card, false);
+            super::installations::observe(&app, aura_lens_ops::installation::local(&root));
+        }
+        Ok(state)
     })
     .await
 }

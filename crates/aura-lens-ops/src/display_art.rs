@@ -1,8 +1,8 @@
 //! Mac-only cover cache. Never passed a path on the selected card.
+use crate::art_cache::ArtCache;
 use crate::artwork::{build_gametdb_client, gametdb_regions_for_code, validate_artwork_sync_url};
-use crate::atomic_fs::write_validated_atomic;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use std::{fs, path::Path, sync::OnceLock, time::Duration};
+use std::{sync::OnceLock, time::Duration};
 const LIMIT: usize = 2 * 1024 * 1024;
 static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 fn valid(bytes: &[u8]) -> bool {
@@ -26,7 +26,11 @@ fn valid(bytes: &[u8]) -> bool {
 fn data(bytes: &[u8]) -> String {
     format!("data:image/jpeg;base64,{}", STANDARD.encode(bytes))
 }
-pub async fn display_cover(cache: &Path, sys: &str, code: &str) -> Result<Option<String>, String> {
+pub async fn display_cover(
+    cache: &ArtCache,
+    sys: &str,
+    code: &str,
+) -> Result<Option<String>, String> {
     if !matches!(sys, "ds" | "3ds")
         || code.len() != 4
         || !code
@@ -35,30 +39,23 @@ pub async fn display_cover(cache: &Path, sys: &str, code: &str) -> Result<Option
     {
         return Err("Invalid cover code".into());
     }
-    let dir = cache.join("display-covers-v1").join(sys);
-    let path = dir.join(format!("{code}.jpg"));
-    let miss = dir.join(format!("{code}.miss"));
-    let cached = path.clone();
-    let missed = miss.clone();
-    // Decode on the blocking pool even on cache hits. A corrupt cache entry must not reach the webview.
-    if let Some(result) = tokio::task::spawn_blocking(move || {
-        if fs::symlink_metadata(&cached).is_ok_and(|m| m.is_file() && m.len() <= LIMIT as u64)
-            && let Ok(bytes) = fs::read(&cached)
-            && valid(&bytes)
-        {
-            return Some(Some(data(&bytes)));
-        }
-        fs::symlink_metadata(&missed)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age.as_secs() < 86400)
-            .then_some(None)
+    // Keep locking, filesystem access and image decoding off the async runtime.
+    let lookup = cache.clone();
+    let (platform, key) = (sys.to_owned(), code.to_owned());
+    let (entry, hit, missing) = tokio::task::spawn_blocking(move || {
+        let entry = lookup.cover(&platform, &key);
+        let hit = entry
+            .as_ref()
+            .and_then(|e| e.read(LIMIT, None))
+            .filter(|bytes| valid(bytes))
+            .map(|bytes| data(&bytes));
+        let missing = hit.is_none() && entry.as_ref().is_some_and(|e| e.missed());
+        (entry, hit, missing)
     })
     .await
-    .map_err(|e| e.to_string())?
-    {
-        return Ok(result);
+    .map_err(|e| e.to_string())?;
+    if hit.is_some() || missing {
+        return Ok(hit);
     }
     if CLIENT.get().is_none() {
         let _ = CLIENT.set(build_gametdb_client()?);
@@ -92,12 +89,15 @@ pub async fn display_cover(cache: &Path, sys: &str, code: &str) -> Result<Option
                 }
                 bytes.extend_from_slice(&chunk);
             }
-            let dest = path.clone();
+            let dest = entry.clone();
             let ready = tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
                 if !valid(&bytes) {
                     return Ok(None);
                 }
-                write_validated_atomic(&dest, &bytes, |b| b == bytes)?;
+                // A cache failure should not hide a valid downloaded cover.
+                if let Some(dest) = dest {
+                    let _ = dest.store(&bytes, false);
+                }
                 Ok(Some(data(&bytes)))
             })
             .await
@@ -107,31 +107,29 @@ pub async fn display_cover(cache: &Path, sys: &str, code: &str) -> Result<Option
             }
         }
     }
-    if not_found {
-        let _ = tokio::task::spawn_blocking(move || {
-            write_validated_atomic(&miss, b"404", |b| b == b"404")
-        })
-        .await;
+    if not_found && let Some(entry) = entry {
+        entry.save(b"404".to_vec(), true).await;
     }
     Ok(None)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     #[test]
     fn rejects_bad_keys_and_corrupt_thumbnails() {
         let temp = tempfile::tempdir().unwrap();
+        let cache = ArtCache::new(temp.path().into(), temp.path().into());
         let rt = tokio::runtime::Runtime::new().unwrap();
         for (sys, code) in [("../", "CDEF"), ("ds", "/ABC"), ("3ds", "CTR-P-ABBE")] {
-            assert!(rt.block_on(display_cover(temp.path(), sys, code)).is_err())
+            assert!(rt.block_on(display_cover(&cache, sys, code)).is_err())
         }
         assert!(!valid(&[255, 216, 255, 0, 9]));
         let dir = temp.path().join("display-covers-v1/3ds");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("ABCD.miss"), b"404").unwrap();
         assert_eq!(
-            rt.block_on(display_cover(temp.path(), "3ds", "ABCD"))
-                .unwrap(),
+            rt.block_on(display_cover(&cache, "3ds", "ABCD")).unwrap(),
             None
         );
     }

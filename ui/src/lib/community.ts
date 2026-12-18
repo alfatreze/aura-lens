@@ -7,6 +7,7 @@ export interface Listing {
   systems:string[]; categories:string[]; ids:number[]; version:string; repo:string; files:string[]; page:string;
 }
 export interface Release {
+  compatibility?:{rule:'3ds'|'new'|'old'|'ds'|'dsi';signed_match:boolean}|null;
   token:string; path:string; version:string; sha:string; published_hash:boolean; recovery?:boolean; available_bytes?:number|null;
   size:number; same:boolean; replacing:boolean; repo:string;
 }

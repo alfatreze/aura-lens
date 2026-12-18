@@ -31,6 +31,14 @@ use aura_lens_ops::aura_version::{NativeStatus, cia_build, receipt};
 fn previous(name: &str, data: &[u8]) -> bool {
     const LEGACY: &[(&str, &str)] = &[
         (
+            "Aura.cia",
+            "4edf43349bf3c63f9e0680c2ac9cf7279cb8fca792bf8011d404091b419fa6a7",
+        ),
+        (
+            "Aura.3dsx",
+            "1b2d721bc864fc85d882770a70a05a22d685fd1ae2dc74680d873dbb14570bcb",
+        ),
+        (
             "Aura.3dsx",
             "590dd75c5da74857f5c0f90ed9825c3f9d1b25a9ef02b196fd79384377888beb",
         ),
@@ -316,7 +324,14 @@ pub async fn launcher_versions(
         &card_path,
         "read_launcher_versions",
         Some(30),
-        move || inspect(Path::new(&path), &bundle, &token),
+        move || {
+            let root = Path::new(&path);
+            let result = inspect(root, &bundle, &token)?;
+            if result.files.iter().any(|f| f.label == "Signed update") {
+                super::installations::observe(&app, aura_lens_ops::installation::local(root));
+            }
+            Ok(result)
+        },
     )
     .await
 }
@@ -328,14 +343,14 @@ mod tests {
     fn aura_title_build_is_specific_and_ordered() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../packs/ds");
         let expected = bundled_file(&root, "Aura.cia").unwrap();
-        assert_eq!(cia_build(&expected), Some(4));
+        assert_eq!(cia_build(&expected), Some(5));
         let mut sample = expected.clone();
         let offset = [0, 8, 12]
             .into_iter()
             .map(|n| (u32::from_le_bytes(sample[n..n + 4].try_into().unwrap()) as usize + 63) & !63)
             .sum::<usize>()
             + 0x140;
-        for (build, status) in [(0u16, "older"), (5, "newer"), (4, "same")] {
+        for (build, status) in [(0u16, "older"), (6, "newer"), (5, "same")] {
             sample[offset + 0x9c..offset + 0x9e].copy_from_slice(&build.to_be_bytes());
             assert_eq!(classify("Aura.cia", &sample, &expected), status);
         }
@@ -346,7 +361,7 @@ mod tests {
         assert_eq!(cia_build(&[255; 64]), None);
         assert_eq!(classify("Aura.3dsx", b"custom", &expected), "different");
         let dsx = bundled_file(&root, "Aura.3dsx").unwrap();
-        let label: Vec<_> = "Aura 0.4.0-dev.4 |"
+        let label: Vec<_> = "Aura 0.4.0-dev.5 |"
             .encode_utf16()
             .flat_map(u16::to_le_bytes)
             .collect();

@@ -8,15 +8,15 @@ use std::{
     path::Path,
 };
 
-const ROUTE: &str = "_aura/ds/route.txt";
+pub(crate) const ROUTE: &str = "_aura/ds/route.txt";
 const BOOT_SHA: &str = "39a3a5e62ea8d1f700c3735199424b1acdd0ccfcfcd31d61bc69984cb2e10b4c";
-const DB: &str = "_aura/ds/ROMList.h";
+pub(crate) const DB: &str = "_aura/ds/ROMList.h";
 const DSX: &str = "3ds/Aura/Aura.3dsx";
 const UPDATE: &str = "_aura/update/card.aup";
 const CIA: &str = "cias/Aura.cia";
 const BRIDGE: &str = "_aura/AURA_TWL_BRIDGE.nds";
-const BOOT: &str = "_nds/nds-bootstrap-release.nds";
-const DB_SHA: &str = "b1a7a45e8b0bacc6aec1b1acd7ed2e1d02ff380c9cc2405d1268b393106f397b";
+pub(crate) const BOOT: &str = "_nds/nds-bootstrap-release.nds";
+pub(crate) const DB_SHA: &str = "b1a7a45e8b0bacc6aec1b1acd7ed2e1d02ff380c9cc2405d1268b393106f397b";
 const DB_REV: &str = "f40a056d1af930adbda52850f41ef9fd3f16a059";
 type Result<T> = std::result::Result<T, String>;
 type Files = Vec<(&'static str, Vec<u8>)>;
@@ -54,7 +54,7 @@ pub struct Status {
 // manifest placed alongside external resources at runtime.
 const PROVENANCE: &str = include_str!("../../../packs/PROVENANCE.json");
 
-pub fn bundled_file(bundle: &Path, name: &str) -> Result<Vec<u8>> {
+pub(crate) fn bundled_identity(name: &str) -> Result<(u64, String)> {
     let inventory: serde_json::Value =
         serde_json::from_str(PROVENANCE).map_err(|e| e.to_string())?;
     let key = format!("ds/{name}");
@@ -66,6 +66,14 @@ pub fn bundled_file(bundle: &Path, name: &str) -> Result<Vec<u8>> {
         .as_u64()
         .filter(|n| (512..=16 << 20).contains(n))
         .ok_or("Invalid Aura component size.")?;
+    let hash = row["sha256"]
+        .as_str()
+        .ok_or("Invalid Aura component digest.")?;
+    Ok((len, hash.to_owned()))
+}
+
+pub fn bundled_file(bundle: &Path, name: &str) -> Result<Vec<u8>> {
+    let (len, hash) = bundled_identity(name)?;
     let err = || format!("Check {name} in the Lens app bundle. Reinstall Lens if it changed.");
     let path = bundle.join(name);
     if !fs::symlink_metadata(bundle).is_ok_and(|m| m.is_dir())
@@ -79,7 +87,7 @@ pub fn bundled_file(bundle: &Path, name: &str) -> Result<Vec<u8>> {
         .take(len + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| err())?;
-    if bytes.len() as u64 != len || row["sha256"] != sha256_hex(&bytes) {
+    if bytes.len() as u64 != len || hash != sha256_hex(&bytes) {
         return Err(err());
     }
     Ok(bytes)
@@ -87,7 +95,7 @@ pub fn bundled_file(bundle: &Path, name: &str) -> Result<Vec<u8>> {
 
 // Mirror aura3ds/bridge_runtime.hpp for an existing shared nds-bootstrap.
 // Match its DSi homebrew ABI and all four section ranges before claiming support.
-fn compatible_bootstrap(data: &[u8]) -> bool {
+pub(crate) fn compatible_bootstrap(data: &[u8]) -> bool {
     if data.len() < 512
         || data.len() > (16 << 20)
         || !data.starts_with(b"NDSBOOTSTRAPKBSE")

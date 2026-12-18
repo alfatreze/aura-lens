@@ -1,0 +1,50 @@
+{
+  "schema": 1,
+  "releases": [
+    {
+      "repo": "mtheall/ftpd",
+      "tag": "v3.2.1",
+      "file": "ftpd.cia",
+      "sha256": "4d4fc5ef0532a263fe8ad633854d82cdc374175e375a0ea049f34b4a417ec3c8",
+      "target": "3ds"
+    }
+  ],
+  "dedicated": [
+    {
+      "file": "Aura.3dsx",
+      "sha256": "1b2d721bc864fc85d882770a70a05a22d685fd1ae2dc74680d873dbb14570bcb"
+    },
+    {
+      "file": "Aura.cia",
+      "sha256": "4edf43349bf3c63f9e0680c2ac9cf7279cb8fca792bf8011d404091b419fa6a7"
+    },
+    {
+      "file": "LAUNCHER.nds",
+      "sha256": "aee7d9d1d4055c01cd48628e4570388f8d71305b2dd41b98f80adfc260f186a9"
+    },
+    {
+      "file": "AURA_TWL_BRIDGE.nds",
+      "sha256": "47b73ac95ad3e796051775ac51e185c74193a3f3e1b8a5505a283282991514bb"
+    },
+    {
+      "file": "AuraProbe.nds",
+      "sha256": "5fd0bcdba4f6a1f6032a53a4948b0f7e6ea421c688797ed020fb77d743b80972"
+    },
+    {
+      "file": "LUMEN_SWITCHER.nds",
+      "sha256": "7e4684f308ce98978be345bb7bae271904f755e96f62ea71f2b166cf7ee14a6a"
+    },
+    {
+      "file": "Aura.3dsx",
+      "sha256": "f72598bd34e1a1569ef278b6addf7ecec92fca0fc38dbb115ff756e56a56ace9"
+    },
+    {
+      "file": "Aura.cia",
+      "sha256": "a95780e670761f991ef65dd798673906123e2a838b65221335178f11218e6f7b"
+    },
+    {
+      "file": "LAUNCHER.nds",
+      "sha256": "066e30074071a2dd604a5d8470eaafdc2e40be02792c6bbeed292bcd4821759f"
+    }
+  ]
+}

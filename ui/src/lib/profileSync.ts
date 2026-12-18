@@ -5,7 +5,7 @@ import type {LibraryItem} from './library';
 
 type Row = NonNullable<ProfileInventoryItem['playtime']>[number];
 export type Player={portrait?:Portrait|null;theme:string;backdrop:string;language:number;name:string;avatar:number;uid:string;owner:boolean;playtime:Row[];minutes_only:boolean};
-export type Game={code:string;name:string;aura:string;lite:string;aura_size:number;lite_size:number;same:boolean;trackable:boolean;tracked:boolean;state:string;suggested:Side|null};
+export type Game={code:string;name:string;aura:string;lite:string;aura_modified?:number|null;lite_modified?:number|null;aura_hash?:string|null;lite_hash?:string|null;last_sync?:number|null;aura_size:number;lite_size:number;same:boolean;trackable:boolean;tracked:boolean;state:string;suggested:Side|null};
 type Aliases=[Record<string,string>,Record<string,string>];
 export type DualInventory={matched:number;issues:{code:string;reason:'only_aura'|'only_lite'|'revision'|'duplicate';aura:string[];lite:string[]}[]};
 export type Pair={inventory?:DualInventory;aliases:Aliases;aura:Player[];lite:Player[];scope:string;token:string;games:Game[];players:Player[];skipped:number;backup:string|null};

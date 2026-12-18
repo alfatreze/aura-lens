@@ -1,5 +1,6 @@
 //! Reviewed game transfers. Both transports use the same immutable plan. Only
 //! the native host holds the plan used to execute a row.
+pub mod compatibility;
 use crate::{executor, push};
 use aura_lens_core::{DeviceTarget, inspect::detect_card_target};
 use serde::Serialize;
@@ -31,8 +32,16 @@ pub struct Item {
     pub cia: bool,
     pub title_id: Option<String>,
     pub issue: Option<String>,
+    pub compatibility: Option<compatibility::Assessment>,
     #[serde(skip)]
     hash: String,
+}
+
+impl Item {
+    /// Compare with the recorded result only after transfer() succeeds.
+    pub fn verified_hash(&self) -> &str {
+        &self.hash
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -205,7 +214,12 @@ pub(crate) fn validate_cia(mut file: impl Read + io::Seek, bytes: u64) -> Result
     Ok(id)
 }
 
-fn check_item(item: &mut Item, catalog: &Catalog, target: DeviceTarget) -> Result<()> {
+fn check_item(
+    item: &mut Item,
+    catalog: &Catalog,
+    target: DeviceTarget,
+    context: &compatibility::Context,
+) -> Result<()> {
     let path = Path::new(&item.source);
     let ext = extension_of(&item.name);
     let platform = match ext.as_str() {
@@ -271,6 +285,11 @@ fn check_item(item: &mut Item, catalog: &Catalog, target: DeviceTarget) -> Resul
     .ok_or("Cannot resolve game folder.")?;
     item.destination = omega::validate_intent_dest_rel(&rel)?;
     item.hash = digest(path, item.bytes)?;
+    item.compatibility = Some(if item.cia {
+        compatibility::Assessment::installer()
+    } else {
+        context.assess(&item.destination, &header)
+    });
     Ok(())
 }
 
@@ -427,6 +446,14 @@ pub fn review(
     } else {
         BTreeSet::new()
     };
+    let context = compatibility::Context::load(
+        root.filter(|_| {
+            files
+                .iter()
+                .any(|f| extension_of(&f.to_string_lossy()) == "nds")
+        }),
+        target,
+    );
     let total = files.len();
     let mut items = Vec::new();
     let (mut hashes, mut names, mut ids) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
@@ -446,9 +473,10 @@ pub fn review(
             title_id: None,
             hash: String::new(),
             issue: None,
+            compatibility: None,
         };
         let mut check = || -> Result<()> {
-            check_item(&mut item, &catalog, target)?;
+            check_item(&mut item, &catalog, target, &context)?;
             if receiver.is_some() {
                 let kind = if item.cia {
                     push::PushKind::Cia
@@ -483,6 +511,11 @@ pub fn review(
         let result = check();
         item.issue = result.err();
         items.push(item);
+    }
+    if let Some(root) = root
+        && Some(self::mount(root)?) != mount
+    {
+        return Err("The card changed during review. Check the destination again.".into());
     }
     let available = root
         .map(|p| {
@@ -723,6 +756,114 @@ pub(crate) mod tests {
         fs::write(d.join("_picoboot.nds"), "demo").unwrap();
         tmp
     }
+    #[test]
+    fn compatibility_is_separate_from_transfer_on_card_and_air() {
+        let tmp = fixture();
+        let d = tmp.path();
+        let air = review(
+            vec![d.join("in").display().to_string()],
+            None,
+            Some("192.168.1.1:5002".into()),
+            |_, _, _| {},
+        )
+        .unwrap();
+        let ds = air.items[0].compatibility.as_ref().unwrap();
+        assert_eq!(ds.launch, "Check on 3DS");
+        assert!(ds.player.is_none() && ds.save_path.is_none());
+        let cia = air.items[1].compatibility.as_ref().unwrap();
+        assert_eq!(cia.launch, "Install on 3DS");
+        assert!(cia.save_path.is_none());
+
+        // A filename alone cannot identify the menu or its save rules.
+        fs::write(d.join("LAUNCHER.nds"), "another launcher").unwrap();
+        let flash = card(d);
+        let check = flash.items[0].compatibility.as_ref().unwrap();
+        assert!(check.player.is_none() && check.save_path.is_none());
+        assert_eq!(check.launch, "Check flashcart menu");
+        assert!(flash.items[1].issue.is_some());
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs/ds/LAUNCHER.nds"),
+            d.join("LAUNCHER.nds"),
+        )
+        .unwrap();
+        let lite = card(d);
+        let local = lite.items[0].compatibility.as_ref().unwrap();
+        assert_eq!(local.launch, "Aura Lite detected");
+        assert_eq!(local.player.as_deref(), Some("Owner"));
+        assert_eq!(local.save_path.as_deref(), Some("roms/nds/a.sav"));
+
+        fs::create_dir(d.join("Nintendo 3DS")).unwrap();
+        for (unit, code, launch) in [
+            (3, b"ABCE", "DSi only"),
+            (0, b"####", "Check homebrew loader"),
+        ] {
+            let mut rom = make_nds(1);
+            rom[18] = unit;
+            rom[12..16].copy_from_slice(code);
+            let crc = header_crc(&rom[..0x15e]);
+            rom[0x15e..0x160].copy_from_slice(&crc.to_le_bytes());
+            fs::write(d.join("in/a.nds"), rom).unwrap();
+            let plan = card(d);
+            assert!(plan.items[0].issue.is_none());
+            let item = plan.items[0].compatibility.as_ref().unwrap();
+            assert!(item.attention && item.save_path.is_none());
+            assert_eq!(item.launch, launch);
+        }
+        assert!(!d.join("roms").exists());
+    }
+
+    #[test]
+    fn read_only_library_and_review_agree_and_never_assume_owner_when_profile_is_ambiguous() {
+        use aura_lens_core::{
+            PROFILES_MANIFEST_REL, default_profiles_manifest, resolve_effective_ds_sav_rel_path,
+        };
+        let tmp = fixture();
+        let d = tmp.path();
+        fs::create_dir(d.join("Nintendo 3DS")).unwrap();
+        fs::create_dir_all(d.join("roms/nds")).unwrap();
+        fs::write(d.join("roms/nds/a.sav"), b"keep").unwrap();
+        let plan = card(d);
+        let before = plan.items[0].compatibility.as_ref().unwrap();
+        assert_eq!(before.launch, "Check system setup");
+        assert_eq!(before.save_path.as_deref(), Some("roms/nds/a.sav"));
+        plan.transfer(0, "", |_, _| {}).unwrap();
+        let read = || compatibility::on_card(d, "roms/nds/a.nds").unwrap();
+        assert_eq!(
+            serde_json::to_value(before).unwrap(),
+            serde_json::to_value(read()).unwrap()
+        );
+        assert!(compatibility::on_card(d, "../a.nds").is_err());
+        fs::write(d.join("roms/nds/a.sav.bak"), b"also keep").unwrap();
+        assert!(read().save.contains("recovery"));
+        let mut players = default_profiles_manifest();
+        let mut second = players.profiles[0].clone();
+        second.uid8 = "player02".into();
+        second.display_name = "Iris".into();
+        second.is_owner = false;
+        players.active_uid = second.uid8.clone();
+        players.profiles.push(second);
+        let manifest = d.join(PROFILES_MANIFEST_REL);
+        fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        fs::write(&manifest, serde_json::to_vec(&players).unwrap()).unwrap();
+        let secondary =
+            resolve_effective_ds_sav_rel_path(false, "player02", "ABCE", "roms/nds/a.nds").unwrap();
+        fs::create_dir_all(d.join(&secondary).parent().unwrap()).unwrap();
+        fs::write(d.join(&secondary), b"second player").unwrap();
+        let profile = read();
+        assert_eq!(profile.player.as_deref(), Some("Iris"));
+        assert_eq!(profile.save_path.as_ref(), Some(&secondary));
+        fs::write(
+            d.join(format!("{secondary}.meta")),
+            b"/roms/nds/another.nds",
+        )
+        .unwrap();
+        assert!(read().save.contains("another ROM"));
+        fs::write(manifest, b"broken manifest").unwrap();
+        assert!(read().player.is_none() && read().save_path.is_none());
+        assert_eq!(fs::read(d.join("roms/nds/a.sav")).unwrap(), b"keep");
+        assert_eq!(fs::read(d.join(&secondary)).unwrap(), b"second player");
+    }
+
     #[test]
     fn reviewed_flashcart_and_console() {
         let tmp = fixture();

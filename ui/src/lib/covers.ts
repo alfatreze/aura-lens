@@ -15,6 +15,11 @@ export function setCoverMode(item:LibraryItem,mode:CoverMode){
 }
 export type Cover = {src: string; source: 'Wikipedia' | 'GameTDB'};
 const pending = new Map<string,Promise<Cover | null>>();
+export function refreshCovers(source:string|null){
+  if(source && !['game_tdb','wikipedia'].includes(source))return;
+  pending.clear();
+  window.dispatchEvent(new CustomEvent('lens-cover-refresh',{detail:source}));
+}
 const queue: (() => void)[] = [];
 let running = 0;
 export function displayCover(item: LibraryItem,mode:CoverMode=coverMode(item)): Promise<Cover | null> {
@@ -43,6 +48,6 @@ export function displayCover(item: LibraryItem,mode:CoverMode=coverMode(item)): 
     finally { running--; queue.shift()?.(); }
   })();
   pending.set(key,promise);
-  void promise.finally(() => pending.delete(key));
+  void promise.finally(() => {if(pending.get(key)===promise)pending.delete(key)});
   return promise;
 }

@@ -69,12 +69,35 @@ pub async fn transfer_game(
         .ok_or("Select a receiver.")?;
     run_tracked_blocking_job(&jobs, &key, "transfer_game", None, move || {
         let mut last = std::time::Instant::now();
-        plan.transfer(index, &code, |done, total| {
+        let result = plan.transfer(index, &code, |done, total| {
             if done == total || last.elapsed().as_millis() >= 100 {
                 last = std::time::Instant::now();
                 let _ = app.emit("aura-lens://game-progress", (id, index, done, total));
             }
-        })
+        });
+        if let Some(item) = plan.items.get(index)
+            && (result.is_ok() || result.as_ref().is_err_and(|e| e.contains("UnknownCommit")))
+        {
+            use aura_lens_ops::installation::{Route, local_scope};
+            let (route, scope) = if let Some(path) = &plan.selected_card {
+                (Route::Card, local_scope(std::path::Path::new(path)))
+            } else {
+                (
+                    Route::Air,
+                    super::installations::air(plan.receiver.as_deref().unwrap_or_default(), &code),
+                )
+            };
+            super::installations::file(
+                &app,
+                scope,
+                route,
+                item.cia,
+                &item.name,
+                item.verified_hash(),
+                result.is_err(),
+            );
+        }
+        result
     })
     .await
 }

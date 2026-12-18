@@ -11,6 +11,7 @@
   import { displayItems, type LibraryItem } from '../library';
   import type { CardInventory } from '../types';
   import CopySave from '../ui/CopySave.svelte';
+  import SaveHistory from './SaveHistory.svelte';
   import ConsoleSaves from './ConsoleSaves.svelte';
   import PlayerFace from '../ui/PlayerFace.svelte';
   import DisplayCover from '../ui/DisplayCover.svelte';
@@ -109,6 +110,7 @@
   let transferOpen = $state(false);
   let pictureRevision = $state(0);
   const items = $derived(displayItems(card));
+  const dsGames = $derived(items.filter(i=>i.kind==='game' && i.platform==='NDS'));
   const selected = $derived(inventory?.items.find(i => i.profile.uid8 === selectedUid) ??
     inventory?.items.find(i => i.profile.uid8 === inventory?.manifest.activeUid) ?? inventory?.items[0]);
   let linkedRevision=$state(0);
@@ -627,7 +629,17 @@
           </div>
         {/each}
         {#if titles.length}<p>Archives are encrypted and tied to this console. Use Checkpoint on the 3DS for a portable backup. Only stored Aura snapshots can transfer between profiles.</p>{/if}
-        {#if ds.length || selected.nds_save_count}<h4>Nintendo DS</h4>{/if}
+        {#if dsGames.length || ds.length || selected.nds_save_count}
+          <div class="row"><h4 class="grow">Nintendo DS</h4>
+            {#if dsGames.length}
+              {#key JSON.stringify([cardPath, selected.profile.uid8])}
+                <SaveHistory {cardPath} uid={selected.profile.uid8} player={selected.profile.displayName}
+                  games={dsGames} initial={ds.find(f=>f.game)?.game?.path} bind:busy disabled={blocked||loadingCard}
+                  onChanged={()=>{void reloadProfiles();onChanged?.()}}/>
+              {/key}
+            {/if}
+          </div>
+        {/if}
         {#each ds as file}
           <div class="row save">
             <span class="cover">{#if file.game}<DisplayCover item={file.game}/>{:else}<Icon name="save"/>{/if}</span>

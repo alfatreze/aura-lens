@@ -1,5 +1,6 @@
 <script lang="ts">
   import {pendingReceipt, acknowledgeReceipt, awaitReceipt} from '../receipt';
+  import GameCompatibility from '../ui/GameCompatibility.svelte';
   import DsSupport from './DsSupport.svelte';
   import {onMount,tick} from 'svelte';
   import {listen} from '@tauri-apps/api/event';
@@ -29,7 +30,7 @@
   const card=$derived(cards.find(v=>v.path===target));
   const destination=$derived(air?'Air Sync · '+(plan?.receiver||'3DS'):(card?.name??target));
   const stats=$derived(summary(rows,plan?.available??null));
-  let dsBusy=$state(false);
+  let dsBusy=$state(false),setupChanged=$state(false);
   const busy=$derived(active!==null||checking||refreshing||dsBusy);
   const finished=$derived(started&&stats.verified>0&&!stats.pending.length);
   const endpoint=$derived(secureAddress(address));
@@ -113,7 +114,7 @@
     checking=true;message='';checked='Reading game files…';
     try{
       plan=await reviewGames(paths,air?null:target,air?endpoint:null);
-      rows=makeQueue(plan);editingKey=false;remember();void top();
+      rows=makeQueue(plan);editingKey=false;setupChanged=false;remember();void top();
     }catch(e){message=String(e)}finally{checking=false;checked=''}
   }
   function toggle(r:QueueItem){
@@ -247,9 +248,10 @@
           {#if air}
             <p>DS games go to /roms/nds on the console SD. Air Sync can’t check DS support. For direct play, connect the SD and open Software → DS game support.</p>
           {:else if card?.detected_target==='nintendo_3ds' && !started}
-            <DsSupport path={target} bind:busy={dsBusy} transfer onChanged={()=>{changed=target}}/>
+            <DsSupport path={target} bind:busy={dsBusy} transfer onChanged={()=>{changed=target;setupChanged=true}}/>
+            {#if setupChanged}<p class="note">DS settings changed. <button class="link" disabled={busy} onclick={edit}>Review again to refresh launch and save details</button></p>{/if}
           {:else if card?.detected_target!=='nintendo_3ds'}
-            <p>Open /roms/nds on your flashcart. Choose your player in Aura Lite before starting the game. Saves stay on the flashcart.</p>
+            <p>Open /roms/nds in your flashcart menu. Check the player before starting a game. Saves on the two cards stay separate.</p>
           {:else}
             <p>Open the games in Aura on your 3DS once DS support is installed.</p>
           {/if}
@@ -273,7 +275,10 @@
               {:else}<input type="checkbox" aria-label={'Include '+row.name} checked={row.selected} disabled={busy||finished} onchange={()=>toggle(row)}/>{/if}
               <div class="detail">
                 <strong title={row.source}>{row.name}</strong>
-                <small class:warn={!!row.issue||!!row.error}>{row.issue||row.error||(row.done?(row.cia?'Verified · Finish on 3DS':'Copy verified'):!row.selected?'Skipped':row.cia?'3DS installer · /cias':'DS game · /roms/nds')}</small>
+                <small class:warn={!!row.issue||!!row.error}>{row.issue||row.error||(row.done?(row.cia?'Verified · Finish on 3DS':'Copy verified'):!row.selected?'Skipped':active===row.index?'Transferring…':(air?'Ready to send':'Ready to copy')+(row.cia?' · 3DS installer · /cias':' · DS game · /roms/nds'))}</small>
+                {#if !row.issue && row.compatibility && (row.cia || !setupChanged)}
+                  <GameCompatibility assessment={row.compatibility} compact/>
+                {/if}
               </div>
               <span>{formatBytes(row.bytes)}</span>
               {#if !busy&&!row.done&&!row.issue&&!finished}

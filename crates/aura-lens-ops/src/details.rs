@@ -1,10 +1,9 @@
 //! Optional public game data. Local paths, save data and profile identifiers stay on the Mac.
-use crate::atomic_fs::write_validated_atomic;
-use aura_lens_core::sha256_hex;
+use crate::art_cache::ArtCache;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::Client;
 use serde_json::{Value, json};
-use std::{fs, path::Path, time::Duration};
+use std::time::Duration;
 
 fn wiki_article(url: &reqwest::Url) -> bool {
     url.scheme() == "https"
@@ -54,31 +53,27 @@ pub fn open_attribution(url: String) -> Result<(), String> {
     }
 }
 
-fn recent_miss(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|m| {
-        m.is_file()
-            && m.modified()
-                .ok()
-                .and_then(|t| t.elapsed().ok())
-                .is_some_and(|age| age.as_secs() < 86400)
+async fn fetch(client: &Client, cache: &ArtCache, url: &str, limit: usize) -> Option<Vec<u8>> {
+    let lookup = cache.clone();
+    let key = url.to_owned();
+    let (entry, hit, missing) = tokio::task::spawn_blocking(move || {
+        let entry = lookup.preview(&key);
+        let hit = entry
+            .as_ref()
+            .and_then(|e| e.read(limit, Some(Duration::from_secs(30 * 86400))));
+        let missing = hit.is_none() && entry.as_ref().is_some_and(|e| e.missed());
+        (entry, hit, missing)
     })
-}
-
-async fn fetch(client: &Client, dir: &Path, url: &str, limit: usize) -> Option<Vec<u8>> {
-    let path = dir.join(sha256_hex(url.as_bytes()));
-    if let Ok(m) = fs::metadata(&path)
-        && m.len() <= limit as u64
-        && m.modified().ok()?.elapsed().ok()?.as_secs() < 30 * 86400
-    {
-        return fs::read(&path).ok();
-    }
-    let miss = path.with_extension("miss");
-    if recent_miss(&miss) {
-        return None;
+    .await
+    .ok()?;
+    if hit.is_some() || missing {
+        return hit;
     }
     let mut res = client.get(url).send().await.ok()?;
     if matches!(res.status().as_u16(), 404 | 410) {
-        let _ = write_validated_atomic(&miss, b"missing", |bytes| bytes == b"missing");
+        if let Some(entry) = entry {
+            entry.save(b"missing".to_vec(), true).await;
+        }
         return None;
     }
     if !res.status().is_success() || res.content_length().unwrap_or_default() > limit as u64 {
@@ -94,7 +89,9 @@ async fn fetch(client: &Client, dir: &Path, url: &str, limit: usize) -> Option<V
     if data.is_empty() {
         return None;
     }
-    let _ = write_validated_atomic(&path, &data, |s| s == data);
+    if let Some(entry) = entry {
+        entry.save(data.clone(), false).await;
+    }
     Some(data)
 }
 fn client() -> Result<Client, String> {
@@ -153,7 +150,7 @@ fn original(src: &str) -> Option<String> {
     }
     Some(format!("https://upload.wikimedia.org/wikipedia/en/{path}"))
 }
-pub async fn eshop_cover(cache: &Path, code: &str) -> Result<String, String> {
+pub async fn eshop_cover(cache: &ArtCache, code: &str) -> Result<String, String> {
     if !code.starts_with("CTR-N-") && !code.starts_with("KTR-N-") {
         return Err("Use the retail cover.".into());
     }
@@ -163,8 +160,7 @@ pub async fn eshop_cover(cache: &Path, code: &str) -> Result<String, String> {
         .get(code)
         .and_then(|v| v.as_str())
         .ok_or("Unknown game serial.")?;
-    let dir = cache.join("previews-v1");
-    let page = fetch(&client()?, &dir, &wiki_url(name), 4000000)
+    let page = fetch(&client()?, cache, &wiki_url(name), 4000000)
         .await
         .ok_or("No alternate artwork.")?;
     let html = String::from_utf8(page).map_err(|_| "Invalid response.")?;
@@ -286,15 +282,14 @@ fn ds_name(dat: &str, code: &str) -> Option<String> {
 }
 fn page_task(
     client: &Client,
-    path: &Path,
+    cache: &ArtCache,
     url: &str,
     max: usize,
 ) -> tokio::task::JoinHandle<Option<Vec<u8>>> {
-    let (http, dir, url) = (client.clone(), path.to_path_buf(), url.to_owned());
-    tokio::spawn(async move { fetch(&http, &dir, &url, max).await })
+    let (http, cache, url) = (client.clone(), cache.clone(), url.to_owned());
+    tokio::spawn(async move { fetch(&http, &cache, &url, max).await })
 }
-pub async fn details(cache: &Path, sys: &str, code: &str, tid: &str) -> Result<Value, String> {
-    let dir = cache.join("previews-v1");
+pub async fn details(cache: &ArtCache, sys: &str, code: &str, tid: &str) -> Result<Value, String> {
     let http = client()?;
     let valid = code.len() == 4 && code.bytes().all(|c| c.is_ascii_alphanumeric());
     let mut snap = String::new();
@@ -314,7 +309,7 @@ pub async fn details(cache: &Path, sys: &str, code: &str, tid: &str) -> Result<V
             "ASM" => "Super Mario 64 DS (USA)".into(),
             "AZE" => "Legend of Zelda, The - Phantom Hourglass (USA)".into(),
             _ => {
-                let b = fetch(&http, &dir, url, 10000000)
+                let b = fetch(&http, cache, url, 10000000)
                     .await
                     .ok_or("No DS record.")?;
                 ds_name(&String::from_utf8_lossy(&b), code).ok_or("No DS record.")?
@@ -341,17 +336,17 @@ pub async fn details(cache: &Path, sys: &str, code: &str, tid: &str) -> Result<V
         _ => name.as_str(),
     };
     let article = wiki_url(wiki);
-    let wiki_data = page_task(&http, &dir, &article, 4000000);
+    let wiki_data = page_task(&http, cache, &article, 4000000);
     let slug = life_slug(&name);
     let link = format!("https://www.nintendolife.com/games/{sys}/{slug}/screenshots");
-    let gallery = (sys == "3ds").then(|| page_task(&http, &dir, &link, 1200000));
+    let gallery = (sys == "3ds").then(|| page_task(&http, cache, &link, 1200000));
     let eshop = async {
         if sys != "3ds" {
             return None;
         }
         let b = fetch(
             &http,
-            &dir,
+            cache,
             &format!("https://api.ghseshop.cc/{tid}"),
             600000,
         )
@@ -404,7 +399,7 @@ pub async fn details(cache: &Path, sys: &str, code: &str, tid: &str) -> Result<V
     )
 }
 
-pub async fn picture(cache: &Path, url: &str) -> Result<String, String> {
+pub async fn picture(cache: &ArtCache, url: &str) -> Result<String, String> {
     let parsed = reqwest::Url::parse(url).map_err(|_| "Invalid picture")?;
     let allowed = match parsed.host_str() {
         Some("upload.wikimedia.org") => {
@@ -434,7 +429,7 @@ pub async fn picture(cache: &Path, url: &str) -> Result<String, String> {
     {
         return Err("Unsupported image.".into());
     }
-    let data = fetch(&client()?, &cache.join("previews-v1"), url, 2400000)
+    let data = fetch(&client()?, cache, url, 2400000)
         .await
         .ok_or("No preview.")?;
     let kind = if data.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -455,10 +450,11 @@ mod tests {
     #[test]
     fn caches_missing_titles_and_limits_external_links() {
         let tmp = tempfile::tempdir().unwrap();
-        let miss = tmp.path().join("page.miss");
-        assert!(!recent_miss(&miss));
-        fs::write(&miss, b"missing").unwrap();
-        assert!(recent_miss(&miss));
+        let cache = ArtCache::new(tmp.path().into(), tmp.path().into());
+        let entry = cache.preview(&wiki_url("A Game")).unwrap();
+        assert!(!entry.missed());
+        entry.store(b"missing", true).unwrap();
+        assert!(entry.missed());
         let url = reqwest::Url::parse(&wiki_url("A Game")).unwrap();
         assert!(wiki_article(&url) && allow_attribution(&url));
         for unsafe_url in [

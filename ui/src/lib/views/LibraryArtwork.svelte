@@ -1,9 +1,11 @@
 <script lang="ts">
+  import ArtworkStorage from './ArtworkStorage.svelte';
   import Button from '../ui/Button.svelte';
   import { compileGameArt, pickImageFile, syncSdBoxArt } from '../api';
   import type { ArtCompileReport, SyncBoxArtReport } from '../types';
 
   let { cardPath, onChanged, busy = $bindable(false) }: { cardPath: string; onChanged: () => void; busy?: boolean } = $props();
+  let macStorage=$state(false);
   let artCode = $state('');
   let artFront = $state('');
   let artSpine = $state('');
@@ -70,6 +72,13 @@
 </script>
 
 
+  <div class="places" role="group" aria-label="Artwork location">
+    <button disabled={busy} aria-pressed={!macStorage} onclick={()=>macStorage=false}>On this card</button>
+    <button disabled={busy} aria-pressed={macStorage} onclick={()=>macStorage=true}>On this Mac</button>
+  </div>
+  {#if macStorage}
+    <ArtworkStorage bind:busy/>
+  {:else}
   <p class="mono">{cardPath}</p>
   <section>
     <div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex-wrap: wrap;">
@@ -245,7 +254,12 @@
   </section>
 
 
+  {/if}
 <style>
+  .places{display:inline-flex;gap:4px;padding:4px;background:var(--rail);border-radius:11px;margin-bottom:12px}
+  .places button{background:transparent;color:var(--note);border:0;border-radius:8px;padding:8px 14px;font:inherit;font-size:14px;font-weight:600;cursor:pointer}
+  .places button[aria-pressed=true]{background:var(--paper);color:var(--ink);box-shadow:0 1px 5px #0001}
+  .places button:disabled{cursor:default}
   p {color:var(--note);font-size:14px;font-weight:400;overflow-wrap:anywhere}
   section {display:grid;gap:14px;padding:18px 0;border-top:1px solid var(--rule)}
   h3,p {margin:4px 0}

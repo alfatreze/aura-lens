@@ -4,9 +4,13 @@ import { isTauriRuntime } from './api';
 import { isDsFlashcartTarget, type PushReport, type VolumeInfo } from './types';
 import { isStorageVolume } from './workbench';
 
+export type GameCompatibility = {
+  launch:string; detail:string; save:string; player:string|null;
+  save_path:string|null; save_label:string; attention:boolean;
+};
 export type GameFile = {
   source:string; name:string; destination:string; cia:boolean; bytes:number;
-  title_id:string|null; issue:string|null;
+  title_id:string|null; issue:string|null; compatibility?:GameCompatibility|null;
 };
 export type GamePlan = {
   id:number; selected_card:string|null; receiver:string|null;

@@ -457,6 +457,33 @@ pub(crate) fn push_via<F>(
 where
     F: FnMut(u64, u64),
 {
+    push_via_observed(
+        host_port,
+        pairing_code,
+        file_path,
+        kind,
+        wire_filename,
+        reviewed_hash,
+        connect,
+        on_progress,
+        |_, _, _| {},
+    )
+}
+
+fn push_via_observed<F>(
+    host_port: &str,
+    pairing_code: &str,
+    file_path: &Path,
+    kind: PushKind,
+    wire_filename: String,
+    reviewed_hash: Option<&str>,
+    connect: impl FnOnce(&str, &str) -> Result<Channel, String>,
+    on_progress: F,
+    uncertain: impl FnOnce(PushKind, &str, &str),
+) -> Result<PushReport, String>
+where
+    F: FnMut(u64, u64),
+{
     if !file_path.is_file() {
         return Err(format!("File not found: {}", file_path.display()));
     }
@@ -489,14 +516,21 @@ where
     };
     source.rewind().map_err(|e| e.to_string())?;
     let channel = connect(&addr, pairing_code)?;
-    channel.send_file(
+    let result = channel.send_file(
         kind,
         &wire_filename,
         total_bytes,
         &sha256,
         source,
         on_progress,
-    )?;
+    );
+    if result
+        .as_ref()
+        .is_err_and(|e| e.starts_with("UnknownCommit:"))
+    {
+        uncertain(kind, &wire_filename, &sha256_hex);
+    }
+    result?;
     Ok(PushReport {
         host_port: addr,
         filename: wire_filename,
@@ -517,6 +551,25 @@ pub fn push_file_to_3ds<F>(
 where
     F: FnMut(u64, u64),
 {
+    push_file_observed(
+        host_port,
+        pairing_code,
+        file_path,
+        on_progress,
+        |_, _, _| {},
+    )
+}
+
+pub fn push_file_observed<F>(
+    host_port: &str,
+    pairing_code: &str,
+    file_path: &Path,
+    on_progress: F,
+    uncertain: impl FnOnce(PushKind, &str, &str),
+) -> Result<PushReport, String>
+where
+    F: FnMut(u64, u64),
+{
     let kind = PushKind::infer_from_path(file_path)?;
     if kind == PushKind::EffectJson {
         let reports = push_effect_pack(host_port, pairing_code, file_path, on_progress)?;
@@ -530,7 +583,7 @@ where
         .and_then(|n| n.to_str())
         .ok_or_else(|| "Invalid UTF-8 filename".to_string())?
         .to_string();
-    push_via(
+    push_via_observed(
         host_port,
         pairing_code,
         file_path,
@@ -539,6 +592,7 @@ where
         None,
         Channel::open,
         on_progress,
+        uncertain,
     )
 }
 
@@ -1363,7 +1417,8 @@ mod tests {
         ] {
             let mut last = 0;
             let (channel, receiver) = mock::receiver(reply);
-            let error = push_via(
+            let mut lost = false;
+            let error = push_via_observed(
                 HOST,
                 KEY,
                 &path,
@@ -1372,8 +1427,15 @@ mod tests {
                 None,
                 |_, _| Ok(channel),
                 |done, _| last = done,
+                |kind, name, digest| {
+                    assert_eq!(kind, PushKind::NdsRom);
+                    assert_eq!(name, "Demo.nds");
+                    assert_eq!(digest, aura_lens_core::sha256_hex(&data));
+                    lost = true;
+                },
             )
             .unwrap_err();
+            assert_eq!(lost, reason == "UnknownCommit");
             assert!(error.contains(reason), "{error}");
             assert!(!error.contains(KEY));
             assert_eq!(

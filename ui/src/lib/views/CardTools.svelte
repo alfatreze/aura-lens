@@ -2,6 +2,7 @@
   import { exportLibraryPlayCard, inspectCardHealth, pickFolder, revealInFinder, sweepAppleDouble } from '../api';
   import { formatBytes, isDsFlashcartTarget, type AppleDoubleSweepReport, type CardReport, type CardHealthReport, type DeviceTarget, type PlayCardExportReport } from '../types';
   import { proposePlansForCard, summarizeCardIssues, type ProposedPlan } from '../plans';
+  import ArtworkStorage from './ArtworkStorage.svelte';
   import CardShelf from './CardShelf.svelte';
   import Button from '../ui/Button.svelte';
   import Modal from '../ui/Modal.svelte';
@@ -11,6 +12,7 @@
     report:CardReport; targetOverride:DeviceTarget|null;
     onChangeTarget:(target:DeviceTarget|null)=>void; onPlan:(plan:ProposedPlan)=>void;busy?:boolean;
   }=$props();
+  let storage=$state(false);
   let open=$state(false);
   let changing=$state(false);
   let health=$state<CardHealthReport|null>(null);
@@ -46,6 +48,12 @@
 <button class="tools" onclick={()=>{open=true;void run('inspect');}}>
   <Icon name="wrench" size={20}/><span><strong>Card tools</strong><small>Check storage, clean up Mac files or export a play card</small></span><Icon name="chevron-right"/>
 </button>
+<button class="tools" disabled={busy} onclick={()=>storage=true}>
+  <Icon name="layers" size={20}/><span><strong>Artwork storage</strong><small>Manage downloads and storage limits on this Mac</small></span><Icon name="chevron-right"/>
+</button>
+<Modal open={storage} locked={busy} title="Artwork on this Mac" onclose={()=>storage=false}>
+  {#if storage}<ArtworkStorage bind:busy/>{/if}
+</Modal>
 <Modal {open} locked={busy} title={changing?'Check flashcart model':'Card tools'} onclose={close}>
   {#if changing}
     <CardShelf modelsOnly onConfirm={change} onDismiss={()=>changing=false} onIdentify={()=>{}} inspected={false}/>

@@ -227,7 +227,7 @@
   {#if selected}
     {@const a=selected}
     <div class="detail">
-      {#if !wireless&&consoleSD&&detected==='unknown'&&a.files.some(f=>['new','old'].includes(requirement(a,f)))}
+      {#if !wireless&&consoleSD&&detected==='unknown'&&(error||a.files.some(f=>['new','old'].includes(requirement(a,f))))}
         {@render modelChoice()}
       {/if}
       <div class="hero"><span class="icon">{@render tile(a)}</span><div><strong>{a.title}</strong>
@@ -271,7 +271,17 @@
               {#if !success}<p class="notice warn" role="alert">Lens will save the current file and temporary copies on this Mac. If the original is missing, Lens will restore the previous backup when available. It will then remove the temporary copies from the 3DS.</p>{/if}
             {:else}
             <strong>{review.version} · {formatBytes(review.size)}</strong>
-            {#if !review.published_hash}<p class="notice warn" role="alert">No published checksum. Lens can verify the copy but cannot compare this download with a published hash. Check the project and release before continuing.</p>{/if}
+            {#if review.compatibility}
+              {@const proof=review.compatibility}
+              <div class="hardware">
+                <Icon name="cpu" size={18}/>
+                <div>
+                  <b>{platformName(proof.rule)} · {proof.signed_match?'Signed rule matched':'Estimated compatibility'}</b>
+                  <small>{proof.signed_match?'This file matches the release fingerprint in Lens’s signed hardware list.':'Lens used the catalog and file format. Check the project’s hardware requirements before copying.'}</small>
+                </div>
+              </div>
+            {/if}
+            {#if !review.published_hash}<p class="notice warn" role="alert">GitHub provides no checksum for this file. Check the project and release before continuing.</p>{/if}
             {#if wireless && !success && !review.same && review.available_bytes != null}
               <small>{formatBytes(review.available_bytes)} free on the console SD. Lens checks again before copying and keeps 128 MiB free.</small>
             {/if}
@@ -339,6 +349,10 @@
   .key .description {line-clamp:3;-webkit-line-clamp:3}
   .detail {font-size:14px;line-height:1.45;overflow-wrap:anywhere}
   .hero,.result {padding:16px;background:var(--rail);border-radius:13px}
+  .hardware {display:flex;align-items:flex-start;gap:9px;padding-block:12px}
+  .hardware > div {flex:1}
+  .hardware b {font-weight:620}
+  .hardware small {font-size:13px;line-height:1.45;margin-top:3px}
   .hero .icon {width:64px;height:64px}
   .hero>div {flex:1}
   .hero strong {font-size:20px}

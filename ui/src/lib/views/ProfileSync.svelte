@@ -24,6 +24,8 @@
   let tracked=$state<Record<string,boolean>>({});
   let quick=$state(false);
   let conflicts=$state(0);
+  let checked=$state(0);
+  const timestamp=(value?:number|null)=>value ? 'Modified '+new Date(value).toLocaleString() : 'Checked by Lens '+new Date(checked).toLocaleString();
   const following=$derived(pair?.games.filter(g=>tracked[g.code]&&(g.same||choices[g.code]||g.tracked))??[]);
   const sides:Side[]=['aura','lite'];
   const labels={aura:'Aura',lite:'Aura Lite'};
@@ -93,6 +95,7 @@
         try{remember(data,liteScope,sel)}catch{error='Card operations completed. Lens could not save the combined history or portrait on this Mac.'}
         onChanged?.();
       }else{
+        checked=Date.now();
         const plan=planSaves(data.games,isLinked(data,liteScope,sel));
         choices=plan.choices;tracked=plan.tracked;conflicts=plan.conflicts;
         step=sel.games?'saves':'review';
@@ -194,6 +197,13 @@
       {#each pair.games as g}
         <div class="save"><strong>{g.name}</strong><small>{g.code} · {saveReason(g)}</small>
           {#if !g.same&&(g.aura_size||g.lite_size)}
+            {#if g.aura_size && g.lite_size}
+              <div class="compare">
+                <div><strong>Aura · {pair.aura.find(p=>p.uid===sel.aura)?.name??pair.players[0]?.name}</strong><small>{formatBytes(g.aura_size)}{g.aura_hash?' · SHA-256 '+g.aura_hash.slice(0,10):''}</small><small>{timestamp(g.aura_modified)}</small></div>
+                <div><strong>Aura Lite · {pair.lite.find(p=>p.uid===sel.lite)?.name??pair.players[1]?.name}</strong><small>{formatBytes(g.lite_size)}{g.lite_hash?' · SHA-256 '+g.lite_hash.slice(0,10):''}</small><small>{timestamp(g.lite_modified)}</small></div>
+              </div>
+              <small>{g.last_sync?'Last verified sync · '+new Date(g.last_sync).toLocaleString():'No verified sync time recorded'}</small>
+            {/if}
             <select disabled={busy} aria-label={'Save for '+g.name} bind:value={choices[g.code]}>
               <option value="">Skip this game</option>
               {#if g.aura_size}<option value="aura">Aura → Aura Lite · {formatBytes(g.aura_size)}</option>{/if}
@@ -226,6 +236,9 @@
         <div class="save"><strong>{g.name}</strong><small>{choices[g.code]==='aura'?'Aura → Aura Lite':'Aura Lite → Aura'} · {g.aura_size&&g.lite_size?'Replace existing save':'New copy'}</small></div>
       {:else}<strong>No saves selected</strong>{/each}
       {#if sel.games}<small>{following.length} tracked for the next sync. Unselected games keep their separate saves. {pair.inventory?.issues.length?pair.inventory.issues.length+' unmatched or ambiguous games skipped.':''}</small>{/if}
+      {#if selected.some(g=>g.aura_size && g.lite_size)}
+        <p>Lens saves the previous version on this Mac before replacing it. Connect the receiving card and open Profiles → DS save history to restore it.</p>
+      {/if}
       {#if step==='done'&&pair.backup}<Button onclick={()=>revealInFinder(pair!.backup!).catch(e=>error=String(e))}>Show previous files in Finder</Button>{/if}
     {/if}
     {#if error}<p class="notice danger" role="alert">{error}</p>{/if}
@@ -248,6 +261,7 @@
   h2,p{margin:0}h2{font-size:21px;letter-spacing:-.03em}
   p,small{color:var(--note)}small{display:block;font-size:13px;font-weight:450}
   .save,label:not(.check){gap:5px;flex:1}
+  .compare{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(185px,100%),1fr));gap:10px;background:var(--rail);border-radius:10px;padding:10px}
   .save{border-top:1px solid var(--rule);padding:10px 0}
   .device img{width:50px;height:50px;object-fit:contain}
   select{background:var(--paper);color:inherit;border:1px solid var(--rule);padding:8px 10px;border-radius:8px;font:inherit;width:100%;min-width:0}

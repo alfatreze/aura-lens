@@ -498,7 +498,7 @@ try {
     updates.files=[{label:'Aura',path:'3ds/Aura/Aura.3dsx',status:'older'}];
     assert.match(reopen(),/Signed HOME Menu updates.*Update available.*Earlier build/s);
     globalThis.__page='main';
-    assert.match(softScreen('overview'),/Aura update available.*0.4.0-dev.4.*Signed HOME Menu updates.*Review update/s);
+    assert.match(softScreen('overview'),/Aura update available.*0.4.0-dev.5.*Signed HOME Menu updates.*Review update/s);
     assert.match(reopen(),/Signed HOME Menu updates.*Update available.*Review update/s);
     updates.files.push({label:'Installer',path:'cias/Aura.cia',status:'newer'});
     assert.doesNotMatch(softScreen('overview'),/Aura update available/);
@@ -516,11 +516,11 @@ try {
     assert.match(reopen(),/Restart Aura/);
     updates.files=receipt('recovery',2,3);
     assert.match(reopen(),/Recovery required/);
-    updates.files=receipt('running',4,4);
+    updates.files=receipt('running',5,5);
     assert.match(reopen(),/HOME Menu up to date/);
     updates.files.push({label:'Launcher',path:'3ds/Aura/Aura.3dsx',status:'older'});
     assert.match(reopen(),/HOME Menu app is current.*SD update available/s);
-    updates.files=receipt('running',5,5);
+    updates.files=receipt('running',6,6);
     assert.match(reopen(),/Newer console version/);
     updates.files=[];
     const flashUpdates=await screen('PICO','software');
@@ -732,6 +732,8 @@ try {
   const files=['one.cia','two.nds','three.cia','four.nds','other.3ds'].map((name,index)=>({
     name,source:'/source/'+name,destination:'',bytes:4096,cia:name.endsWith('cia'),issue:index===4?'Cartridge image':null,
   }));
+  files[1].compatibility={launch:'Check on 3DS',detail:'Air Sync cannot verify DS support on the receiving console.',
+    save:'Check the player and save slot on the receiving 3DS.',player:null,save_path:null,attention:true};
   const airPlan={id:1,items:files,ignored:1,receiver:'192.168.1.12:5002',selected_card:null,available:null};
   const directPlan={...airPlan,receiver:null,selected_card:'/Volumes/N3DS',available:1e9};
   const q=makeQueue(directPlan);
@@ -757,6 +759,7 @@ try {
   }
   const batchReview=showBatch(airPlan,'');
   assert.match(batchReview,/4 selected.*1 skipped.*Pairing key.*Send games/s);
+  assert.match(batchReview,/Launch.*Check on 3DS.*Save.*Check first/s);
   assert.doesNotMatch(batchReview,/Find 3DS|Pairing code|:5000/);
   const readyBatch=showBatch(airPlan);
   assert.match(readyBatch,/Change pairing key/);

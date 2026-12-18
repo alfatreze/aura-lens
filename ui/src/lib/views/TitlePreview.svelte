@@ -5,8 +5,21 @@
   import type {LibraryItem} from '../library';
   import {gameInfo,libretroName,type Details} from '../gameDetails';
   import {essentials,type Listing} from '../community';
+  import type {GameCompatibility as Assessment} from '../batch';
+  import GameCompatibility from '../ui/GameCompatibility.svelte';
   import Gallery from '../ui/Gallery.svelte';
-  let {item}:{item:LibraryItem}=$props();
+  let {item,cardPath=''}:{item:LibraryItem;cardPath?:string}=$props();
+  let compatibility=$state.raw<Assessment|null>(null),compatibilityUnavailable=$state(false);
+  $effect(()=>{
+    compatibility=null;
+    compatibilityUnavailable=false;
+    if(!cardPath || item.kind!=='game' || item.format.toLowerCase()!=='.nds' || !isTauriRuntime())return;
+    let current=true;
+    void invoke<Assessment>('game_compatibility',{cardPath,rel:item.path}).then(result=>{
+      if(current)compatibility=result;
+    }).catch(()=>{if(current)compatibilityUnavailable=true});
+    return ()=>{current=false};
+  });
   let data=$state.raw<Details|null>(null),app=$state.raw<Listing|null>(null),images=$state<string[]>([]);
   let loading=$state(false),expanded=$state(false);
   let live=true;
@@ -48,6 +61,11 @@
   }
   onMount(()=>{void load();return ()=>{live=false}});
 </script>
+{#if compatibility}
+  <GameCompatibility assessment={compatibility}/>
+{:else if compatibilityUnavailable}
+  <p class="unavailable" role="status">Launch and save details unavailable. Check the card and game file, then reopen this game.</p>
+{/if}
 {#if info.facts.length||info.about||app||images.length||loading}
   <section class="preview">
     {#if app}<p>{essentials.find(([slug])=>slug===app?.slug)?.[2]||app.description}</p>
@@ -72,6 +90,7 @@
   </section>
 {/if}
 <style>
+  .unavailable{margin-top:16px;color:var(--note);font-size:14px}
   .preview{display:grid;gap:12px;margin:18px 0 0;line-height:1.55;font-size:14px}
   .facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:15px;padding:18px;border-radius:14px;background:var(--rail)}
   .facts div{display:grid;align-content:start}

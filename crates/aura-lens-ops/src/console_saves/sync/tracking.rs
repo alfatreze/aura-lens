@@ -29,6 +29,8 @@ pub(super) fn volume_id(token: &str) -> Option<String> {
 struct Baseline {
     digest: String,
     size: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    synced_at: Option<u64>,
 }
 
 type Records = BTreeMap<String, Baseline>;
@@ -126,6 +128,7 @@ impl Tracker {
         let old = self.records.get(&binding);
         let [a, b] = [game.aura_size, game.lite_size];
         game.tracked = old.is_some();
+        game.last_sync = old.and_then(|record| record.synced_at);
         game.trackable = self.file.is_some() && files.iter().all(|f| !f.legacy);
         game.state = match (a, b) {
             (0, 0) => "missing",
@@ -159,8 +162,16 @@ impl Tracker {
             Observation {
                 binding,
                 available: [
-                    x.map(|digest| Baseline { digest, size: a }),
-                    y.map(|digest| Baseline { digest, size: b }),
+                    x.map(|digest| Baseline {
+                        digest,
+                        size: a,
+                        synced_at: None,
+                    }),
+                    y.map(|digest| Baseline {
+                        digest,
+                        size: b,
+                        synced_at: None,
+                    }),
                 ],
             },
         );
@@ -199,14 +210,20 @@ impl Tracker {
                 None if game.tracked => continue,
                 _ => return Err("Choose a save to copy before remembering the game.".into()),
             };
-            let baseline = item.available[source]
+            let mut baseline = item.available[source]
                 .clone()
                 .ok_or("Missing source save.")?;
-            if self.records.get(&item.binding) != Some(&baseline) {
-                self.records.insert(item.binding.clone(), baseline.clone());
-                self.verify.push((game.code.clone(), baseline));
-                self.dirty = true;
+            // Matching bytes were just read from both devices. A transfer
+            // also needs read-back before its timestamp may be published.
+            let known = self.records.get(&item.binding).is_some_and(|prior| {
+                prior.digest == baseline.digest && prior.size == baseline.size
+            });
+            if !game.same || !known {
+                self.verify.push((game.code.clone(), baseline.clone()));
             }
+            baseline.synced_at = Some(history::now_ms()?);
+            self.records.insert(item.binding.clone(), baseline);
+            self.dirty = true;
         }
         if !requested.is_empty() {
             return Err("Choose only games from this comparison.".into());
