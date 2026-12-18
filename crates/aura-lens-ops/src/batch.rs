@@ -147,10 +147,12 @@ pub(crate) fn validate_nds(header: &[u8], size: u64) -> Result<()> {
     {
         return Err("The DS header checksum does not match. Check the original file.".into());
     }
+    // Match Aura's CheckDsGame and Secure Air Sync. Neither CPU image can
+    // start inside the 512-byte DS header, even with a correct header CRC.
     for p in [0x20, 0x30] {
         let offset = u32::from_le_bytes(header[p..p + 4].try_into().unwrap()) as u64;
         let len = u32::from_le_bytes(header[p + 12..p + 16].try_into().unwrap()) as u64;
-        if offset < 0x160 || len == 0 || offset + len > size {
+        if offset < 512 || len == 0 || offset + len > size {
             return Err("Incomplete DS game. Check the original file.".into());
         }
     }
@@ -272,7 +274,31 @@ fn check_item(item: &mut Item, catalog: &Catalog, target: DeviceTarget) -> Resul
     Ok(())
 }
 
+/// Promote a staged file without replacing a file that arrived after review.
+/// The same rule applies when putting a previous copy back during rollback.
+pub(crate) fn rename_new(src: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+    {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        renameat_with(CWD, src, CWD, dst, RenameFlags::NOREPLACE)?;
+    }
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+    {
+        fs::hard_link(src, dst)?;
+        fs::remove_file(src)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn directory(root: &Path, rel: &str, create: bool) -> Result<PathBuf> {
+    if rel.contains('\\')
+        || rel.split('/').any(|part| matches!(part, "" | "." | ".."))
+        || Path::new(rel)
+            .components()
+            .any(|part| !matches!(part, std::path::Component::Normal(_)))
+    {
+        return Err("Invalid card-relative destination.".into());
+    }
     let mut dir = root.to_owned();
     for part in Path::new(rel).parent().unwrap().components() {
         dir.push(part);
@@ -557,6 +583,11 @@ impl Plan {
                     if n == 0 {
                         break;
                     }
+                    if n as u64 > item.bytes - done {
+                        return Err(io::Error::other(
+                            "File grew during transfer. Review the batch again.",
+                        ));
+                    }
                     writer.write_all(&buf[..n])?;
                     done += n as u64;
                     progress(done, item.bytes);
@@ -570,21 +601,7 @@ impl Plan {
                 }
                 verify_mount().map_err(io::Error::other)?;
                 directory(root, &item.destination, false).map_err(io::Error::other)?;
-                // Never fall back to a potentially overwriting std::fs::rename.
-                #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
-                {
-                    use rustix::fs::{CWD, RenameFlags, renameat_with};
-                    renameat_with(CWD, &part, CWD, &dst, RenameFlags::NOREPLACE)?;
-                }
-                #[cfg(not(any(
-                    target_vendor = "apple",
-                    target_os = "linux",
-                    target_os = "android"
-                )))]
-                {
-                    fs::hard_link(&part, &dst)?;
-                    fs::remove_file(&part)?;
-                }
+                rename_new(&part, &dst)?;
                 Ok(())
             };
             let result = stage();
@@ -605,6 +622,24 @@ impl Plan {
 pub(crate) mod tests {
     use super::*;
 
+    #[test]
+    fn rejects_non_relative_destinations_before_creating_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        for path in [
+            "",
+            "/",
+            "/roms/test.nds",
+            "../test.nds",
+            "roms/../test.nds",
+            "roms/./test.nds",
+            r"roms\test.nds",
+        ] {
+            assert!(directory(temp.path(), path, false).is_err());
+        }
+        assert!(directory(temp.path(), "roms/../test.nds", true).is_err());
+        assert!(!temp.path().join("roms").exists());
+    }
+
     pub(crate) fn make_nds(suffix: u8) -> Vec<u8> {
         let mut data = vec![0; 65536];
         data[..4].copy_from_slice(b"Demo");
@@ -619,6 +654,17 @@ pub(crate) mod tests {
         data[4000] = suffix;
         data
     }
+    #[test]
+    fn rejects_ds_images_overlapping_the_header() {
+        for p in [0x20, 0x30] {
+            let mut game = make_nds(0);
+            game[p..p + 4].copy_from_slice(&352u32.to_le_bytes());
+            let crc = header_crc(&game[..0x15e]);
+            game[0x15e..0x160].copy_from_slice(&crc.to_le_bytes());
+            assert!(validate_nds(&game, game.len() as u64).is_err());
+        }
+    }
+
     pub(crate) fn make_cia(id: u64) -> Vec<u8> {
         let mut data = vec![0; 0x3000];
         for (off, n) in [(0, 0x2020u32), (8, 64), (12, 64), (16, 0xb34), (24, 128)] {

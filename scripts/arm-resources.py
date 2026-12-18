@@ -62,6 +62,18 @@ def bridge_provenance(compare):
         "noticeSha256": hashlib.sha256(notice).hexdigest(),
     }
 
+def check_update_identity(data):
+    # The desktop compares the live receiver with these constants before sending.
+    # Catch a stale UI even in a checkout without the sibling ARM sources.
+    source = (ROOT / "ui/src/lib/auraUpdate.ts").read_text()
+    build = int.from_bytes(data[16:18], "little")
+    version = data[54:86].split(b"\0", 1)[0].decode("ascii")
+    if (data[:8] != b"AURADEV1" or not build or not version
+            or not re.search(rf"export const auraBuild\s*=\s*{build}\s*;", source)
+            or not re.search(rf"export const auraVersion\s*=\s*['\"]{re.escape(version)}['\"]\s*;", source)):
+        raise SystemExit("Lens version or build disagrees with the Aura update header")
+
+
 def refresh(manifest):
     rows = [r for r in manifest["embeddedBinaries"] if not r["path"].startswith("ds/")]
     core = revision(CORE)
@@ -83,6 +95,7 @@ def refresh(manifest):
         })
         if name == BRIDGE:
             rows[-1].update(bridge_provenance(True))
+    check_update_identity(builds["Aura.aup"])
     if builds["Aura.aup"][512:] != builds["Aura.cia"]:
         raise SystemExit("DEV update package does not match the CIA")
     subprocess.run(["python3", AURA/"updater/package.py", "--verify"],cwd=AURA,check=True)
@@ -137,6 +150,10 @@ def check(manifest, args):
             if any(row.get(k) != v for k, v in expected.items()):
                 raise SystemExit("TWL bridge provenance or notice mismatch")
         data = read_binary(PACKS / path)
+        if name == "Aura.aup":
+            check_update_identity(data)
+            if data[512:] != read_binary(PACKS / "ds/Aura.cia"):
+                raise SystemExit("Packaged update payload differs from the installer")
         if len(data) != row["sizeBytes"] or hashlib.sha256(data).hexdigest() != row["sha256"]:
             raise SystemExit(f"Unexpected bytes in {path}")
         if args.bundle and read_binary(args.bundle / path) != data:

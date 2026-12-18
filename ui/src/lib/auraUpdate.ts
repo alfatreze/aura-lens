@@ -1,12 +1,13 @@
 export type LauncherFile = {
   label:string;
   path:string;
+  review?:string;
   status:'same'|'different'|'older'|'newer'|'missing'|'unknown';
   native?:{state:'running'|'restart'|'recovery';build:number;target:number};
 };
-export const auraVersion='0.4.0-dev.3';
-export const auraBuild=3;
-export const highlights='Signed HOME Menu updates from SD, Air Sync or Wi-Fi. Check your running version in System & Diagnostics.';
+export const auraVersion='0.4.0-dev.4';
+export const auraBuild=4;
+export const highlights='Signed HOME Menu updates now recover from damaged downloads. This build also fixes game selection and cartridge history.';
 export const fileLabels={
   same:'Matches bundle', older:'Earlier build', newer:'Newer installer on card',
   different:'Unrecognized build', missing:'Missing', unknown:'Unable to verify'
@@ -14,7 +15,8 @@ export const fileLabels={
 export function updateSummary(files:LauncherFile[]) {
   const has=(status:LauncherFile['status'])=>files.some(file=>file.status===status);
   const native=files.find(f=>f.native)?.native;
-  const blocked=has('newer')||!!native&&native.target>auraBuild;
+  const newerConsole=!!native && native.target>auraBuild;
+  const blocked=has('newer')||newerConsole;
   const uncertain=has('different')||has('unknown');
   const staged=files.some(f=>f.path==='_aura/update/card.aup'&&f.status==='same');
   const current=native?.state==='running'&&native.build===auraBuild;
@@ -22,20 +24,27 @@ export function updateSummary(files:LauncherFile[]) {
   const recovery=native?.state==='recovery';
   const restart=native?.state==='restart';
   const pending=!blocked&&!current&&!restart&&!recovery&&staged;
-  const available=!blocked&&!uncertain&&!current&&!restart&&!pending&&!recovery&&
+  // Air Sync can update the native title without refreshing the SD launcher or bridge.
+  const sdUpdate=current&&!blocked&&files.some(f=>f.status==='older' && f.path!=='_aura/update/card.aup');
+  const available=!blocked&&!current&&!restart&&!pending&&!recovery&&
     (has('older')||!!native&&native.build<auraBuild);
-  const attention=available||pending||restart||recovery;
-  const label=blocked?(native&&native.target>auraBuild?'Newer console version':'Newer installer on card'):
-    recovery?'Recovery required':restart?'Restart Aura':pending?(native?'Ready to install':'Confirm on 3DS'):
-    uncertain?'Review version':available?'Update available':current?'HOME Menu up to date':
+  const attention=available||pending||restart||recovery||sdUpdate;
+  const canCopy=!!files.length&&!has('unknown')&&!blocked&&!restart&&!recovery&&!pending&&!matches;
+  const label=recovery?'Recovery required':restart?'Restart Aura':
+    blocked?(newerConsole?'Newer console version':'Newer installer on card'):
+    pending?(native?'Ready to install':'Confirm on 3DS'):sdUpdate?'SD update available':
+    available?'Update available':uncertain?'Review version':current?'HOME Menu up to date':
     matches?'Matches bundle':!files.length?'Comparison unavailable':
     files.every(f=>f.status==='missing')?'Files missing':'Some files missing';
-  const detail=blocked?'Keep the newer build and check Lens releases.':
-    recovery?'An installation was interrupted or could not be verified. Check Aura Installer for pending imports. If Aura cannot open, reinstall Aura.cia with FBI.':
+  const detail=recovery?'An installation was interrupted. Check Aura Installer for pending imports. If Aura cannot open, use FBI to reinstall the same or a newer build.':
     restart?'Open Aura from the HOME Menu to confirm the new version.':
+    blocked?'Keep the newer build and check Lens releases.':
     pending&&native?'Open Aura from the HOME Menu and review the update.':
     pending?'Open Aura from the HOME Menu. If no update appears, check the installed version and use FBI for the first upgrade.':
+    sdUpdate?'The HOME Menu app is current. Refresh the older files on the SD card.':
+    available?highlights:
+    uncertain?'Lens could not identify every file. Check for custom builds before replacing anything.':
     current?'The HOME Menu app reported this build at its last successful launch.':
-    available?highlights:'HOME Menu version unconfirmed.';
-  return {available,blocked,uncertain,matches,label,detail,attention,pending,restart,recovery,current,native};
+    !files.length?'Check the card again in Software.':'HOME Menu version unconfirmed.';
+  return {available,blocked,uncertain,matches,label,detail,attention,pending,restart,recovery,current,native,sdUpdate,canCopy};
 }

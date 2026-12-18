@@ -56,7 +56,7 @@
   <Icon name={cardPath?'save':'wifi'} size={22}/>
   <div>
     <strong>{cardPath ? '3DS saves' : 'Copy saves from a 3DS'}</strong>
-    <p>{cardPath ? loading?'Checking console storage…':error?'Scan unavailable':(saves?.length??0)+' encrypted files on this card, including titles without a profile' : 'Back up selected saves to your Mac with Secure Air Sync.'}</p>
+    <p>{cardPath ? loading?'Checking console storage…':error?'Scan unavailable':(saves?.length??0)+' encrypted '+(saves?.length===1?'file':'files')+' on this card, including titles without a profile' : 'Back up selected saves to your Mac with Secure Air Sync.'}</p>
   </div>
   <Button disabled={busy || disabled} onclick={() => {open=true}}>{cardPath ? 'Browse saves' : 'Connect…'}</Button>
 </div>

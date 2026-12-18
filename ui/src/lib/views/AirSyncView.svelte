@@ -32,6 +32,7 @@
   let checking = $state(false);
   const remoteBuild=$derived($sharedAir?.auraBuild);
   let updateMessage=$state(''), updateError=$state(''), sendingUpdate=$state(false);
+  $effect(()=>{ $sharedAir; updateMessage=updateError=''; });
   async function sendUpdate(){
     const pair=useAir();
     if(!pair||!pair.auraBuild||pair.auraBuild>=auraBuild||copying||checking||$pendingReceipt)return;
@@ -43,8 +44,8 @@
         await invoke<void>('send_aura_update',{hostPort:dest,pairingCode:pair.key});
         return true;
       });
-      updateMessage='Delivered to '+dest+'. Close Air Sync on the 3DS and review the update in Aura.';
-    }catch(e){updateError=String(e)}
+      if(useAir()===pair)updateMessage='Delivered to '+dest+'. Close Air Sync on the 3DS and review the update in Aura.';
+    }catch(e){if(useAir()===pair)updateError=String(e)}
     finally{sendingUpdate=copying=false}
   }
   let fileError = $state('');
@@ -204,15 +205,15 @@
     <section class="update-row">
       <img src="/previews/aura-3ds.svg" width="48" height="48" alt=""/>
       <div><strong>Aura {auraVersion}</strong>
-        <p>{!$sharedAir?'Pair to check the HOME Menu version.':
+        {#if !updateMessage}<p>{!$sharedAir?'Pair to check the HOME Menu version.':
           remoteBuild==null?'This receiver cannot report its version. Check Aura on the SD card.':
           !remoteBuild?'Open Aura from the HOME Menu and pair again.':
           remoteBuild===auraBuild?'Up to date on this 3DS.':
-          remoteBuild>auraBuild?'Your console has a newer build.':'Build '+remoteBuild+' is running. A signed update is available.'}</p>
+          remoteBuild>auraBuild?'Your console has a newer build.':'Build '+remoteBuild+' is running. A signed update is available.'}</p>{/if}
         {#if updateMessage}<p role="status">{updateMessage}</p>{/if}
         {#if updateError}<p class="notice danger" role="alert">{updateError}</p>{/if}
       </div>
-      {#if !$sharedAir || (remoteBuild && remoteBuild<auraBuild)}
+      {#if !$sharedAir || (!updateMessage && remoteBuild && remoteBuild<auraBuild)}
       <button disabled={checking||copying||!!$pendingReceipt} onclick={()=>{
         if($sharedAir)void sendUpdate();else{pairOpen=true;heading?.focus()}
       }}>{sendingUpdate?'Accept on 3DS…':$sharedAir?'Send update':'Pair to check'}</button>
@@ -434,7 +435,12 @@
     .stage {gap:6%}
   }
   @container(max-width:720px) {
-    .shelf,.stage {grid-template-columns:1fr;gap:18px}
+    .stage {grid-template-columns:1fr;gap:18px}
+    .shelf {gap:10px}
+    .shelf button {padding:16px 9px}
+    .shelf strong {font-size:18px}
+    .shelf b {gap:6px;font-size:13px;padding:10px}
+    .shelf img,.shelf .software {height:72px;margin-bottom:6px}
     .left {padding:0}
     .console {width:95px;float:left;margin:0 18px 10px 0}
     ol {gap:10px;flex-wrap:wrap}
@@ -449,5 +455,8 @@
     .shelf button:nth-child(3){background:#432d20;--action:#ffc298}
     .shelf b {color:#121e1b}
     .shelf small {color:var(--note)}
+  }
+  @container(max-width:565px) {
+    .shelf {grid-template-columns:1fr}
   }
 </style>

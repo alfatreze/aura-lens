@@ -6,7 +6,7 @@
   import {isTauriRuntime} from '../api';
   import {validSecureKey,secureAddress,transferIssue} from '../transfer';
   import {formatBytes,type VolumeInfo,type PushReport} from '../types';
-  import {eligibleCards,makeQueue,summary,moveRow,chooseSources,reviewGames,transferGame,type GamePlan,type QueueItem} from '../batch';
+  import {eligibleCards,initialDestination,makeQueue,summary,moveRow,chooseSources,reviewGames,transferGame,type GamePlan,type QueueItem} from '../batch';
   import AirPairing from '../ui/AirPairing.svelte';
   import Icon from '../ui/Icon.svelte';
   import Spinner from '../ui/Spinner.svelte';
@@ -74,7 +74,7 @@
   }
   export function show(preferred:string|null=null,drop:string[]=[]){
     if(busy)return;
-    if(!visible&&!plan&&!paths.length)target=preferred&&(preferred==='air'||cards.some(v=>v.path===preferred))?preferred:cards[0]?.path??'air';
+    if(!visible&&!plan&&!paths.length)target=initialDestination(cards,preferred);
     else if(!visible&&preferred&&target!==preferred)message='Your saved queue is for '+destination+'. Change the destination before transferring if needed.';
     if(!visible)previousFocus=document.activeElement instanceof HTMLElement?document.activeElement:null;
     visible=true;
@@ -210,6 +210,8 @@
             {#if air}
               <p>Keep both devices on the same Wi-Fi network.</p>
               <AirPairing bind:address bind:code disabled={busy} onedit={()=>message=''}/>
+            {:else if !target}
+              <p>Choose a connected card or Air Sync to continue.</p>
             {:else if !card}
               <p class="warning">Reconnect {short(target)} and refresh, or choose another destination.</p>
             {:else}

@@ -18,7 +18,7 @@ use std::{
     path::Path,
 };
 const SMALL: u64 = 262144;
-const SAVE: u64 = 16777216;
+const SAVE: u64 = crate::profiles::MAX_DS_SAVE_BYTES;
 #[derive(Deserialize, Serialize, Clone)]
 pub struct Connection {
     pub aura: String,
@@ -415,19 +415,8 @@ fn save(d: &mut Device, p: &UserProfile, code: &str, rom: &str) -> Result<SaveFi
         lower
             .strip_prefix(&name.to_ascii_lowercase())
             .is_some_and(|suffix| {
-                matches!(
-                    suffix,
-                    ".bak"
-                        | ".part"
-                        | ".new"
-                        | ".part.sha256"
-                        | ".bak.sha256"
-                        | ".lens-part"
-                        | ".lens-bak"
-                        | ".sha256.lens-bak"
-                        | ".meta.lens-part"
-                        | ".meta.lens-bak"
-                )
+                matches!(suffix, ".bak" | ".part" | ".part.sha256" | ".bak.sha256")
+                    || crate::profiles::FOREIGN_SAVE_RECOVERY_SUFFIXES.contains(&suffix)
             })
     }) {
         return Err(format!(
@@ -965,6 +954,9 @@ mod tests {
         assert!(!root.join(sidecar).exists());
         put(root, "roms/nds/First.sav", b"game");
         run(c.clone(), Some(select()), None, t.path()).unwrap();
+        put(root, "roms/nds/First.sav.sha256.lens-part", stale.as_bytes());
+        assert!(run(c.clone(), Some(select()), None, t.path()).is_err());
+        fs::remove_file(root.join("roms/nds/First.sav.sha256.lens-part")).unwrap();
         put(root, "roms/nds/First.sav.part.sha256", stale.as_bytes());
         assert!(run(c.clone(), Some(select()), None, t.path()).is_err());
         assert_eq!(fs::read(root.join("roms/nds/First.sav")).unwrap(), b"game");

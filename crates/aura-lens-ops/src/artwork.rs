@@ -77,7 +77,10 @@ fn check_dimensions(w: u32, h: u32) -> Result<(), String> {
 }
 
 fn decode_png_bytes(bytes: &[u8]) -> Result<RgbaImage, String> {
-    let decoder = png::Decoder::new(Cursor::new(bytes));
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    // The pixel loop expects a byte per channel. Expand packed grayscale
+    // and indexed images, including transparency, and normalize 16-bit art.
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder
         .read_info()
         .map_err(|e| format!("Failed parsing PNG header: {e}"))?;
@@ -1783,6 +1786,41 @@ mod tests {
                 .any(|t| t.is_3ds && t.code4 == "BZLE" && t.title_hint == "Zelda OOT")
         );
         assert!(targets.iter().any(|t| !t.is_3ds && t.code4 == "A2DE"));
+    }
+
+    #[test]
+    fn handles_packed_grayscale_indexed_and_16_bit_png_covers() {
+        use png::{BitDepth, ColorType};
+        let decode = |color, depth, raw: &[u8]| {
+            let mut png = Vec::new();
+            {
+                let mut encoder = png::Encoder::new(&mut png, 2, 1);
+                encoder.set_color(color);
+                encoder.set_depth(depth);
+                if color == ColorType::Indexed {
+                    encoder.set_palette(vec![255, 0, 0, 0, 255, 0]);
+                    encoder.set_trns(vec![255, 64]);
+                }
+                encoder
+                    .write_header()
+                    .unwrap()
+                    .write_image_data(raw)
+                    .unwrap();
+            }
+            decode_png_bytes(&png).unwrap().rgba
+        };
+        assert_eq!(
+            decode(ColorType::Grayscale, BitDepth::One, &[0x40]),
+            [0, 0, 0, 255, 255, 255, 255, 255]
+        );
+        assert_eq!(
+            decode(ColorType::Indexed, BitDepth::One, &[0x40]),
+            [255, 0, 0, 255, 0, 255, 0, 64]
+        );
+        assert_eq!(
+            decode(ColorType::Grayscale, BitDepth::Sixteen, &[23, 0, 42, 0]),
+            [23, 23, 23, 255, 42, 42, 42, 255]
+        );
     }
 
     #[test]

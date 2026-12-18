@@ -137,7 +137,7 @@ const output = await build({
         "export {pictureSize,thumbnail,playStats, duration, portraitSets, playerTitles, separateSaves, readSet, writeSet} from '/src/lib/players.ts'",
         "export {inGroup, libraryItems} from '/src/lib/library.ts'",
         "export {default as GameTransfers} from '/src/lib/views/GameTransfers.svelte'",
-        "export {summary,moveRow,makeQueue,eligibleCards} from '/src/lib/batch.ts'",
+        "export {summary,moveRow,makeQueue,eligibleCards,initialDestination} from '/src/lib/batch.ts'",
         "export {default as AirSync} from '/src/lib/views/AirSyncView.svelte'",
         "export {acknowledgeReceipt,awaitReceipt} from '/src/lib/receipt.ts'",
         "export {mayContainPrivateDetails} from '/src/lib/support.ts'",
@@ -154,7 +154,7 @@ const output = await build({
 const file = resolve('node_modules/.workbench-' + process.pid + '.mjs');
 await writeFile(file, output.output[0].code);
 try {
-  const { ProfileSync,acknowledgeReceipt,awaitReceipt,mayContainPrivateDetails,secureAddress,validSecureKey,DsSupport,Support,decodeProbe,probeAdvice,GameTransfers,makeQueue,moveRow,summary,eligibleCards,guide:shortcutsGuide, dsCombo, sources, standardConsole, combine, remember, linkFor, renameLink, pictureSize, thumbnail, gameInfo, libretroName, compatible, community, targetModel, editValue, currentValue, playStats, duration, portraitSets, playerTitles, separateSaves, readSet, writeSet, inspectProfiles, App, LibraryArtwork, inGroup, libraryItems, AirSync, receiverAddress, transferIssue, inspectCard, browseCard, listVolumes, preferredVolume, device, backupTask, runBackupCard, proposePlansForCard } = await import(pathToFileURL(file));
+  const { ProfileSync,acknowledgeReceipt,awaitReceipt,mayContainPrivateDetails,secureAddress,validSecureKey,DsSupport,Support,decodeProbe,probeAdvice,GameTransfers,makeQueue,moveRow,summary,eligibleCards,initialDestination,guide:shortcutsGuide, dsCombo, sources, standardConsole, combine, remember, linkFor, renameLink, pictureSize, thumbnail, gameInfo, libretroName, compatible, community, targetModel, editValue, currentValue, playStats, duration, portraitSets, playerTitles, separateSaves, readSet, writeSet, inspectProfiles, App, LibraryArtwork, inGroup, libraryItems, AirSync, receiverAddress, transferIssue, inspectCard, browseCard, listVolumes, preferredVolume, device, backupTask, runBackupCard, proposePlansForCard } = await import(pathToFileURL(file));
   assert.equal(decodeProbe('D1-3FE-64').distinct,true);
   assert.equal(decodeProbe('D1-3FE-64').cart,'loader');
   assert.equal(decodeProbe('D1-2FE-71').cart,'boot');
@@ -498,7 +498,7 @@ try {
     updates.files=[{label:'Aura',path:'3ds/Aura/Aura.3dsx',status:'older'}];
     assert.match(reopen(),/Signed HOME Menu updates.*Update available.*Earlier build/s);
     globalThis.__page='main';
-    assert.match(softScreen('overview'),/Aura update available.*0.4.0-dev.3.*Signed HOME Menu updates.*Review update/s);
+    assert.match(softScreen('overview'),/Aura update available.*0.4.0-dev.4.*Signed HOME Menu updates.*Review update/s);
     assert.match(reopen(),/Signed HOME Menu updates.*Update available.*Review update/s);
     updates.files.push({label:'Installer',path:'cias/Aura.cia',status:'newer'});
     assert.doesNotMatch(softScreen('overview'),/Aura update available/);
@@ -516,9 +516,11 @@ try {
     assert.match(reopen(),/Restart Aura/);
     updates.files=receipt('recovery',2,3);
     assert.match(reopen(),/Recovery required/);
-    updates.files=receipt('running',3,3);
-    assert.match(reopen(),/HOME Menu up to date/);
     updates.files=receipt('running',4,4);
+    assert.match(reopen(),/HOME Menu up to date/);
+    updates.files.push({label:'Launcher',path:'3ds/Aura/Aura.3dsx',status:'older'});
+    assert.match(reopen(),/HOME Menu app is current.*SD update available/s);
+    updates.files=receipt('running',5,5);
     assert.match(reopen(),/Newer console version/);
     updates.files=[];
     const flashUpdates=await screen('PICO','software');
@@ -738,6 +740,13 @@ try {
   assert.equal(summary(q,null).count,4);
   assert.equal(summary(q,null).blocked,1);
   assert.equal(moveRow(q,0,1)[0].index,3);
+  const destinations=[{path:'/console'},{path:'/flashcart'}];
+  assert.equal(initialDestination(destinations,null),'');
+  assert.equal(initialDestination(destinations,'/blank'),'');
+  assert.equal(initialDestination(destinations,'/flashcart'),'/flashcart');
+  assert.equal(initialDestination(destinations,'air'),'air');
+  assert.equal(initialDestination(destinations.slice(0,1),'/missing'),'');
+  assert.equal(initialDestination(destinations.slice(0,1),null),'/console');
   assert.equal(eligibleCards([{detected_target:'unknown'},{detected_target:'dspico_uf2'},
     {detected_target:'nintendo_3ds',media_kind:'nvme'},{detected_target:'dspico_sd'}]).length,1);
   let actions;

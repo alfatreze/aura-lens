@@ -1,12 +1,12 @@
 <script lang="ts">
-  import { displayCover, coverMode, isShop } from '../covers';
+  import { type Cover, displayCover, coverMode, isShop } from '../covers';
   import type { LibraryItem } from '../library';
   import Icon from './Icon.svelte';
   let { item }: {item: LibraryItem} = $props();
   let host = $state<HTMLSpanElement>();
   let revision=$state(0);
   const mode=$derived.by(()=>{void revision;return coverMode(item)});
-  const alternate=$derived(mode!=='standard'&&isShop(item));
+
   $effect(()=>{
     const code=item.code;
     if(!isShop(item))return;
@@ -14,7 +14,8 @@
     window.addEventListener('lens-cover',onCover);
     return ()=>window.removeEventListener('lens-cover',onCover);
   });
-  let high = $state<string | null>(null);
+  let high = $state<Cover | null>(null);
+  const alternate=$derived(mode!=='standard'&&isShop(item)&&high?.source!=='GameTDB');
   $effect(() => {
     const current = item, option=mode;
     high = null;
@@ -31,11 +32,11 @@
 </script>
 <span class="image" bind:this={host}>
   {#if alternate&&(high||item.icon)}
-    {@const art=high||item.icon||''}
+    {@const art=high?.src||item.icon||''}
     <img class="wash" src={art} alt=""/>
     <img class="key" class:small={!high} src={art} alt="" title={high?'Game artwork via Wikipedia':'Original icon from card'}/>
   {:else if high || item.cover}
-    <img src={high || item.cover || ''} alt="" title={high ? 'High-resolution cover · GameTDB' : 'Cover from card'} />
+    <img src={high?.src || item.cover || ''} alt="" title={high ? 'High-resolution cover · GameTDB' : 'Cover from card'} />
     {#if item.icon}<img class="inset" src={item.icon} alt="" />{/if}
   {:else if item.icon}<img class="native" src={item.icon} alt="" />
   {:else}<Icon name={item.kind === 'package' ? 'package' : item.kind === 'app' ? 'layers' : 'gamepad'} size={26}/>{/if}

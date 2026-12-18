@@ -222,7 +222,28 @@ where
     }
 
     {
-        let mut f = File::create(&part)
+        // Never truncate an existing path. It may alias a live save via a
+        // hard link, redirect outside the card, or be the only recovery copy.
+        match fs::symlink_metadata(&part) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Failed inspecting {}: {e}", part.display())),
+            Ok(meta) if !meta.is_file() => {
+                return Err(format!("Expected a regular staging file at {}", part.display()));
+            }
+            Ok(_) => {
+                let staged = inspect_candidate_with(&part, &state_validator);
+                if staged == CandidateState::Unreadable
+                    || (staged == CandidateState::Verified
+                        && dst_state != CandidateState::Verified
+                        && bak_state != CandidateState::Verified)
+                {
+                    return Err(format!("Recover {} before replacing it.", part.display()));
+                }
+                fs::remove_file(&part)
+                    .map_err(|e| format!("Failed clearing stale {}: {e}", part.display()))?;
+            }
+        }
+        let mut f = File::create_new(&part)
             .map_err(|e| format!("Failed creating temp file {}: {e}", part.display()))?;
         f.write_all(bytes)
             .map_err(|e| format!("Failed writing temp file {}: {e}", part.display()))?;
@@ -330,4 +351,41 @@ where
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_does_not_overwrite_link_targets() {
+        let root = tempfile::tempdir().unwrap();
+        let dst = root.path().join("game.sav");
+        let part = part_path_for(&dst);
+        let other = root.path().join("other.sav");
+        fs::write(&other, b"other").unwrap();
+        fs::write(&dst, b"first").unwrap();
+        std::os::unix::fs::symlink(&other, &part).unwrap();
+        assert!(write_validated_atomic(&dst, b"new", |_| true).is_err());
+        assert_eq!(fs::read(&other).unwrap(), b"other");
+        assert_eq!(fs::read(&dst).unwrap(), b"first");
+        fs::remove_file(&part).unwrap();
+        fs::hard_link(&other, &part).unwrap();
+        write_validated_atomic(&dst, b"new", |_| true).unwrap();
+        assert_eq!(fs::read(&other).unwrap(), b"other");
+        assert_eq!(fs::read(&dst).unwrap(), b"new");
+    }
+
+    #[test]
+    fn only_valid_staging_copy_survives_another_write() {
+        let root = tempfile::tempdir().unwrap();
+        let dst = root.path().join("game.sav");
+        let part = part_path_for(&dst);
+        fs::write(&part, b"progress").unwrap();
+        assert!(write_validated_atomic(&dst, b"new", |_| true).is_err());
+        assert_eq!(fs::read(&part).unwrap(), b"progress");
+        recover_atomic_file(&dst, |_| true).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"progress");
+    }
 }

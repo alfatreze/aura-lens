@@ -1127,8 +1127,9 @@ async fn stage_aura_3ds_to_sd(
         move || {
             let root = Path::new(&card_for_work);
             let bundle = ds_bundle(&app)?;
-            versions::check_before_copy(root, &bundle, &token, &reviewed)?;
-            push::stage_aura_3ds_to_sd(root, &bundle)
+            push::stage_aura_3ds_to_sd(root, &bundle, || {
+                versions::check_before_copy(root, &bundle, &token, &reviewed)
+            })
         },
     )
     .await

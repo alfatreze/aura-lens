@@ -1083,12 +1083,14 @@ pub fn validate_and_normalize_manifest_with_warnings(
     let mut seen_uids = BTreeSet::new();
     let mut owner_count: usize = 0;
     for p in &mut m.profiles {
-        if p.uid8.trim().is_empty() {
+        if !is_strict_uid8_token(&p.uid8) {
             return Err(CoreError::new(
                 ErrorCode::Serialization,
-                "Profile entry uid8 cannot be empty.",
+                "Profile uid8 must contain 1–8 ASCII letters or digits.",
             ));
         }
+        // Corrupt lock data must never silently become an unlocked profile.
+        validate_kid_lock_pin(&p.pin_combo)?;
         warnings.extend(clamp_user_profile_with_warnings(p));
         if p.is_owner {
             owner_count += 1;
@@ -1109,10 +1111,10 @@ pub fn validate_and_normalize_manifest_with_warnings(
         ));
     }
 
-    if m.active_uid.trim().is_empty() {
+    if !is_strict_uid8_token(&m.active_uid) {
         return Err(CoreError::new(
             ErrorCode::Serialization,
-            "Profiles manifest activeUid cannot be empty.",
+            "Profiles manifest activeUid must contain 1–8 ASCII letters or digits.",
         ));
     }
     m.active_uid = sanitize_uid8(&m.active_uid);
@@ -3111,6 +3113,28 @@ mod tests {
         assert_eq!(p.theme_id, "sakura");
         assert_eq!(p.backdrop_fx_id, "prism-rays");
         assert_eq!(p.display_name, "Player");
+    }
+
+    #[test]
+    fn manifest_rejects_malformed_identifiers_and_never_clears_a_bad_pin() {
+        for uid in ["owner001X", "owner!001", " owner001", "ownér001"] {
+            let mut m = default_profiles_manifest();
+            m.active_uid = uid.into();
+            assert!(validate_and_normalize_manifest(&mut m).is_err());
+            m.active_uid = "owner001".into();
+            m.profiles[0].uid8 = uid.into();
+            assert!(validate_and_normalize_manifest(&mut m).is_err());
+        }
+        let mut m = default_profiles_manifest();
+        m.profiles[0].pin_combo = "UDL!".into();
+        assert!(validate_and_normalize_manifest(&mut m).is_err());
+        assert_eq!(m.profiles[0].pin_combo, "UDL!");
+        m.active_uid = "Al".into();
+        m.profiles[0].uid8 = "AL".into();
+        m.profiles[0].pin_combo = "udlr".into();
+        validate_and_normalize_manifest(&mut m).unwrap();
+        assert_eq!(m.active_uid, "al");
+        assert_eq!(m.profiles[0].pin_combo, "UDLR");
     }
 
     #[test]

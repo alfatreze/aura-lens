@@ -6,7 +6,10 @@
 <div class="changes">
   <strong>Aura {auraVersion} · {update.label}</strong>
   <p>{update.detail}</p>
-  {#if !update.current && !update.blocked && !update.recovery && !update.restart}
+  {#if update.native}
+    <p>Last reported HOME Menu build · DEV {update.native.build}{#if update.native.target!==update.native.build} → DEV {update.native.target}{/if}</p>
+  {/if}
+  {#if !update.current && !update.blocked && !update.recovery && !update.restart && !update.pending && update.canCopy}
     <ul>
       <li>On DEV 2 or later, open Aura from the HOME Menu and approve the update. Keep the default Luma Homebrew Launcher installed.</li>
       <li>For a first install or a build before DEV 2, use FBI → SD → cias → Aura.cia.</li>

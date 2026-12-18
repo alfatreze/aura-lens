@@ -19,56 +19,25 @@ struct Component {
     label: &'static str,
     path: String,
     status: &'static str,
+    review: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     native: Option<NativeStatus>,
 }
 
-#[derive(Serialize, Clone, Copy, Debug, PartialEq)]
-struct NativeStatus {
-    state: &'static str,
-    build: u16,
-    target: u16,
-}
-
-// A receipt is a local observation for this card, never permission to install.
-fn receipt(root: &Path) -> Option<NativeStatus> {
-    let path = resolve_confined_card_path(root, "_aura/update/status.txt").ok()?;
-    let m = fs::symlink_metadata(&path).ok()?;
-    if !m.is_file() || m.len() > 80 {
-        return None;
-    }
-    let mut line = String::new();
-    fs::File::open(path)
-        .ok()?
-        .take(81)
-        .read_to_string(&mut line)
-        .ok()?;
-    let fields: Vec<_> = line.strip_suffix('\n')?.split(' ').collect();
-    let ["AURADEV1", phase, from, to] = fields.as_slice() else {
-        return None;
-    };
-    let build = from.parse::<u16>().ok()?;
-    let target = to.parse::<u16>().ok()?;
-    if build == 0 || target < build {
-        return None;
-    }
-    let state = match *phase {
-        "running" if build == target => "running",
-        "restart" if target > build => "restart",
-        "installing" | "recovery" if target > build => "recovery",
-        _ => return None,
-    };
-    Some(NativeStatus {
-        state,
-        build,
-        target,
-    })
-}
+use aura_lens_ops::aura_version::{NativeStatus, cia_build, receipt};
 
 // A different file alone is never evidence of an upgrade. Only recognise
 // previous program files, never a card fingerprint, player ID or log.
 fn previous(name: &str, data: &[u8]) -> bool {
     const LEGACY: &[(&str, &str)] = &[
+        (
+            "Aura.3dsx",
+            "590dd75c5da74857f5c0f90ed9825c3f9d1b25a9ef02b196fd79384377888beb",
+        ),
+        (
+            "Aura.cia",
+            "4b54f410fbe604eff1faac4ee96729b90d040873f50ec030bf0773bb6a9740ce",
+        ),
         (
             "Aura.3dsx",
             "099152453ad783960b5d4514017a363df04e2976f23aaf0ab5ffd01dd3010c88",
@@ -134,34 +103,11 @@ fn previous(name: &str, data: &[u8]) -> bool {
     LEGACY.contains(&(name, hash.as_str()))
 }
 
-// The title metadata identifies the SD installer, never a HOME Menu installation.
-fn cia_build(data: &[u8]) -> Option<u16> {
-    let field = |offset: usize| {
-        Some(u32::from_le_bytes(data.get(offset..offset + 4)?.try_into().ok()?) as usize)
-    };
-    let mut tmd = 0usize;
-    for offset in [0, 8, 12] {
-        let n = field(offset)?;
-        if n == 0 || n > data.len() {
-            return None;
-        }
-        tmd = tmd.checked_add(n.checked_add(63)? & !63)?;
-    }
-    if data.get(tmd..tmd + 4)? != [0, 1, 0, 4] || field(16)? < 0x1e4 {
-        return None;
-    }
-    let body = data.get(tmd + 0x140..tmd.checked_add(field(16)?)?)?;
-    if body.get(0x4c..0x54)? != 0x000400000a0a0000u64.to_be_bytes() {
-        return None;
-    }
-    Some(u16::from_be_bytes(body.get(0x9c..0x9e)?.try_into().ok()?))
-}
-
 fn classify(name: &str, data: &[u8], expected: &[u8]) -> &'static str {
     if data == expected {
         return "same";
     }
-    if name == "Aura.aup"
+    if matches!(name, "Aura.aup" | "card.aup")
         && data.starts_with(b"AURADEV1")
         && data.len() > 512
         && expected.len() > 512
@@ -184,24 +130,29 @@ fn classify(name: &str, data: &[u8], expected: &[u8]) -> &'static str {
     }
     "different"
 }
-fn compare(root: &Path, path: &str, expected: &[u8]) -> &'static str {
+fn fingerprint(root: &Path, path: &str, expected: &[u8]) -> (&'static str, String) {
     let Ok(target) = resolve_confined_card_path(root, path) else {
-        return "unknown";
+        return ("unknown", String::new());
     };
     const LIMIT: u64 = 16 << 20;
     match fs::symlink_metadata(&target) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "missing",
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ("missing", String::new()),
         Ok(m) if m.is_file() && m.len() <= LIMIT => {
             let mut data = Vec::new();
             match fs::File::open(target).and_then(|f| f.take(m.len() + 1).read_to_end(&mut data)) {
-                Ok(_) if data.len() as u64 == m.len() => {
-                    classify(path.rsplit('/').next().unwrap_or(""), &data, expected)
-                }
-                _ => "unknown",
+                Ok(_) if data.len() as u64 == m.len() => (
+                    classify(path.rsplit('/').next().unwrap_or(""), &data, expected),
+                    aura_lens_core::verify::sha256_hex(&data),
+                ),
+                _ => ("unknown", String::new()),
             }
         }
-        _ => "unknown",
+        _ => ("unknown", String::new()),
     }
+}
+
+fn compare(root: &Path, path: &str, expected: &[u8]) -> &'static str {
+    fingerprint(root, path, expected).0
 }
 
 fn lite_locations(root: &Path) -> Result<Vec<String>, String> {
@@ -268,25 +219,27 @@ fn inspect(root: &Path, bundle: &Path, token: &str) -> Result<Versions, String> 
                 ),
             ] {
                 let bytes = bundled_file(bundle, name)?;
-                let mut status = compare(root, path, &bytes);
+                let (mut status, mut digest) = fingerprint(root, path, &bytes);
                 let mut path = path;
                 if name == "Aura.3dsx" && status == "missing" {
                     let alternate = "3ds/Aura.3dsx";
-                    let other = compare(root, alternate, &bytes);
+                    let (other, alt_digest) = fingerprint(root, alternate, &bytes);
                     if other != "missing" {
                         path = alternate;
+                        digest = alt_digest;
                         status = other
                     }
                 }
+                let native = (name == "Aura.cia").then(|| receipt(root)).flatten();
+                // Bind review to the actual bytes and receipt, including custom builds
+                // which would otherwise all receive the same "different" label.
+                let review = format!("{path}:{status}:{digest}:{native:?}");
                 files.push(Component {
                     label,
                     path: path.into(),
                     status,
-                    native: if name == "Aura.cia" {
-                        receipt(root)
-                    } else {
-                        None
-                    },
+                    native,
+                    review,
                 });
             }
         }
@@ -299,6 +252,7 @@ fn inspect(root: &Path, bundle: &Path, token: &str) -> Result<Versions, String> 
                 }
                 files.push(Component {
                     label: "Aura Lite",
+                    review: String::new(),
                     native: None,
                     path,
                     status,
@@ -323,9 +277,9 @@ pub(super) fn check_before_copy(
         .files
         .iter()
         .filter_map(|f| f.native)
-        .any(|n| n.target > build)
+        .any(|n| n.target > build || n.state != "running")
     {
-        return Err("Your console reported a newer Aura build. Update Lens first.".into());
+        return Err("Check the newer or pending Aura installation on your console first.".into());
     }
     if current.files.iter().any(|f| f.status == "newer") {
         return Err(
@@ -336,7 +290,7 @@ pub(super) fn check_before_copy(
         || !current
             .files
             .iter()
-            .map(|f| format!("{}:{}", f.path, f.status))
+            .map(|f| f.review.clone())
             .eq(reviewed.iter().cloned())
     {
         return Err("The Aura files changed or could not be verified. Refresh the card and review them again.".into());
@@ -374,14 +328,14 @@ mod tests {
     fn aura_title_build_is_specific_and_ordered() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../packs/ds");
         let expected = bundled_file(&root, "Aura.cia").unwrap();
-        assert_eq!(cia_build(&expected), Some(3));
+        assert_eq!(cia_build(&expected), Some(4));
         let mut sample = expected.clone();
         let offset = [0, 8, 12]
             .into_iter()
             .map(|n| (u32::from_le_bytes(sample[n..n + 4].try_into().unwrap()) as usize + 63) & !63)
             .sum::<usize>()
             + 0x140;
-        for (build, status) in [(0u16, "older"), (4, "newer"), (3, "same")] {
+        for (build, status) in [(0u16, "older"), (5, "newer"), (4, "same")] {
             sample[offset + 0x9c..offset + 0x9e].copy_from_slice(&build.to_be_bytes());
             assert_eq!(classify("Aura.cia", &sample, &expected), status);
         }
@@ -392,7 +346,7 @@ mod tests {
         assert_eq!(cia_build(&[255; 64]), None);
         assert_eq!(classify("Aura.3dsx", b"custom", &expected), "different");
         let dsx = bundled_file(&root, "Aura.3dsx").unwrap();
-        let label: Vec<_> = "Aura 0.4.0-dev.3 |"
+        let label: Vec<_> = "Aura 0.4.0-dev.4 |"
             .encode_utf16()
             .flat_map(u16::to_le_bytes)
             .collect();
@@ -433,6 +387,46 @@ mod tests {
             assert_eq!(receipt(root).map(|r| r.state), want);
         }
     }
+    #[test]
+    fn review_rejects_replaced_custom_files_and_changed_receipts() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let bundle = Path::new(env!("CARGO_MANIFEST_DIR")).join("../packs/ds");
+        fs::create_dir(root.join("Nintendo 3DS")).unwrap();
+        fs::create_dir_all(root.join("_aura/update")).unwrap();
+        fs::write(root.join("boot.firm"), b"mock").unwrap();
+        let path = root.join("_aura/update/card.aup");
+        fs::write(&path, b"custom1").unwrap();
+        let token = root_token(root).unwrap();
+        let reviewed: Vec<_> = inspect(root, &bundle, &token)
+            .unwrap()
+            .files
+            .into_iter()
+            .map(|f| f.review)
+            .collect();
+        check_before_copy(root, &bundle, &token, &reviewed).unwrap();
+        fs::write(&path, b"custom2").unwrap();
+        assert!(check_before_copy(root, &bundle, &token, &reviewed).is_err());
+        fs::write(&path, b"custom1").unwrap();
+        fs::write(
+            root.join("_aura/update/status.txt"),
+            b"AURADEV1 running 2 2\n",
+        )
+        .unwrap();
+        assert!(check_before_copy(root, &bundle, &token, &reviewed).is_err());
+        let signed = bundled_file(&bundle, "Aura.aup").unwrap();
+        let mut old = signed.clone();
+        let tmd = [0, 8, 12]
+            .into_iter()
+            .map(|o| 512 + o)
+            .map(|o| (u32::from_le_bytes(old[o..o + 4].try_into().unwrap()) as usize + 63) & !63)
+            .sum::<usize>()
+            + 512
+            + 0x140;
+        old[tmd + 0x9c..tmd + 0x9e].copy_from_slice(&2u16.to_be_bytes());
+        assert_eq!(classify("card.aup", &old, &signed), "older");
+    }
+
     #[test]
     fn checks_actual_bytes_and_refuses_links() {
         let t = tempfile::tempdir().unwrap();

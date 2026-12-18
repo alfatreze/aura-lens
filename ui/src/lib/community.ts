@@ -2,7 +2,7 @@ import type { CardInventory, CardReport } from './types';
 import { displayItems } from './library';
 
 export interface Listing {
-  hardware?:string;requirements?:Record<string,string>;screenshots?:string[];banner?:string;
+  hardware?:string;dsi_only?:boolean;requirements?:Record<string,string>;screenshots?:string[];banner?:string;
   slug:string; title:string; author:string; description:string; icon:string;
   systems:string[]; categories:string[]; ids:number[]; version:string; repo:string; files:string[]; page:string;
 }
@@ -26,11 +26,29 @@ export function targetModel(wireless:boolean,detected:string,declared:string,obs
   if(wireless)return observed==='old3ds'||observed==='new3ds'?observed:'unknown';
   return detected==='unknown'?declared:detected;
 }
-export const requirement=(a:Listing,f:string)=>a.requirements?.[f]||(f.endsWith('.nds')?'ds':a.hardware??'3ds');
+export const requirement=(a:Listing,f:string)=>a.requirements?.[f]||(f.endsWith('.nds')?(a.dsi_only?'dsi':'ds'):a.hardware??'3ds');
 export function compatible(rule:string,model:string){
   return rule==='ds'||(rule==='3ds'||rule==='dsi')&&model!=='ds'||rule==='new'&&model==='new3ds'||rule==='old'&&model==='old3ds';
 }
 export const platformName=(rule:string)=>rule==='new'?'New 3DS only':rule==='old'?'Original 3DS only':rule==='dsi'?'DSi mode required':rule==='ds'?'DS':'3DS';
+export function matchesPlatform(rule:string,platform:string,model:string){
+  if(!platform)return true;
+  if(platform==='compatible')return compatible(rule,model);
+  if(platform==='3ds')return ['3ds','old','new'].includes(rule);
+  return rule===(platform==='new3ds'?'new':platform==='old3ds'?'old':platform);
+}
+
+// Stay within the user's platform filter even when another build is already
+// installed. An incompatible choice stays visible with installation blocked.
+export function preferredBuild(app:CommunityApp,model:string,platform:string){
+  const files=app.files.filter(f=>matchesPlatform(requirement(app,f),platform,model));
+  const available=files.filter(f=>compatible(requirement(app,f),model));
+  const ext=app.home?'.cia':model==='ds'?'.nds':'.3dsx';
+  return available.find(f=>app.copies.some(p=>p.toLowerCase().endsWith('/'+f.toLowerCase())))||
+    available.find(f=>f.toLowerCase()===app.title.toLowerCase()+ext)||
+    available.find(f=>f.endsWith(ext))||available[0]||files[0]||'';
+}
+
 export function community(rows:Listing[],report:Pick<CardReport,'target'|'installed_modern_titles'>,inventory:CardInventory|null,presence:Presence|null=null) {
   const consoleSD=report.target==='nintendo_3ds';
   const installed=new Set(presence?.installed??Object.keys(inventory?.installed_paths??{}).map(id=>Number.parseInt(id,16)));
@@ -64,7 +82,10 @@ export function community(rows:Listing[],report:Pick<CardReport,'target'|'instal
     const launcher=entry.slug==='homebrew_launcher_dummy';
     const boot=launcher&&!!presence?.menu;
     const hardware=entry.hardware||'3ds';
-    const rules=Array.from(new Set([...files.map(f=>requirement(entry,f)),...entry.systems.filter(s=>!files.some(f=>systemOf(f)===s)).map(s=>s==='DS'?'ds':hardware)]));
+    // A project may advertise more systems than its downloadable builds.
+    // Only fall back to project-level labels for manual releases.
+    const rules=Array.from(new Set(files.length?files.map(f=>requirement(entry,f)):
+      entry.systems.filter(s=>consoleSD||s==='DS').map(s=>s==='DS'?(entry.dsi_only?'dsi':'ds'):hardware)));
     return {...entry,files,key,title,description,home,copies,installers,boot,menu:launcher?menu:undefined,rules,
       searchExtra:launcher?'3ds-hbmenu homebrew launcher wrapper boot.3dsx':'',icon:homeIcon||paths.find(i=>i.icon)?.icon||entry.icon,local:home||!!copies.length||boot};
   });

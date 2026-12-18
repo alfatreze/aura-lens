@@ -15,6 +15,12 @@ export type GamePlan = {
 export type QueueItem = GameFile & {index:number;selected:boolean;done:boolean;error:string};
 export const eligibleCards=(volumes:VolumeInfo[])=>volumes.filter(v=>!isStorageVolume(v) &&
   (v.detected_target==='nintendo_3ds'||isDsFlashcartTarget(v.detected_target)));
+// A disconnected or unsupported card must never silently select another card.
+export function initialDestination(cards:VolumeInfo[],preferred:string|null) {
+  if(preferred==='air')return 'air';
+  if(preferred)return cards.some(card=>card.path===preferred)?preferred:'';
+  return cards.length===1?cards[0].path:cards.length?'':'air';
+}
 export const makeQueue=(plan:GamePlan):QueueItem[]=>plan.items.map((item,index)=>({
   ...item,index,selected:!item.issue,done:false,error:'',
 })).sort((a,b)=>Number(!!a.issue)-Number(!!b.issue)||Number(a.cia)-Number(b.cia));

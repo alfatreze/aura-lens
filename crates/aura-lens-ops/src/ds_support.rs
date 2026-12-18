@@ -150,9 +150,25 @@ fn is_bridge(data: &[u8]) -> bool {
         && data.get(0x230..0x238) == Some(&0x000300044841554cu64.to_le_bytes()[..])
 }
 
+// Update the same Homebrew Launcher entry Lens reviewed. The flat location
+// predates the app folder. Creating a second executable leaves a stale icon.
+pub(crate) fn launcher_path(root: &Path) -> Result<&'static str> {
+    const LEGACY: &str = "3ds/Aura.3dsx";
+    for rel in [DSX, LEGACY] {
+        batch::directory(root, rel, false)?;
+        match fs::symlink_metadata(root.join(rel)) {
+            Ok(m) if m.is_file() => return Ok(rel),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            _ => return Err(format!("Check {rel} before updating Aura.")),
+        }
+    }
+    Ok(DSX)
+}
+
 pub fn inspect(root: &Path, bundle: &Path) -> Result<Status> {
     let id = console(root)?;
-    let mut stamp = format!("{id:?}");
+    let launcher = launcher_path(root)?;
+    let mut stamp = format!("{id:?}:{launcher}");
     let mut get = |rel, limit| -> Result<Vec<u8>> {
         let data = read(root, rel, limit)?;
         stamp.push_str(
@@ -174,21 +190,30 @@ pub fn inspect(root: &Path, bundle: &Path) -> Result<Status> {
     }
     let db = get(DB, 1 << 20)?;
     let bridge = get(BRIDGE, 8 << 20)?;
-    let dsx = get(DSX, 16 << 20)?;
+    let dsx = get(launcher, 16 << 20)?;
     let cia = get(CIA, 16 << 20)?;
     let staged_update = get(UPDATE, 16 << 20)?;
+    let status_bytes = get("_aura/update/status.txt", 1024)?;
     let current_update = bundled_file(bundle, "Aura.aup").ok();
-    // Include the staged package in the review token and never replace a newer build.
-    let can_stage = current_update.as_ref().is_some_and(|new| {
+    // DS setup can also replace the whole Aura bundle. Apply the same rollback
+    // and interrupted-install guards as the standalone update review.
+    let can_stage = current_update.as_deref().is_some_and(|new| {
+        use crate::aura_version::{cia_build, parse_receipt};
         let version = |data: &[u8]| {
-            if data.starts_with(b"AURADEV1") && data.len() >= 512 {
-                Some(u16::from_le_bytes([data[16], data[17]]))
-            } else {
-                None
+            if !data.starts_with(b"AURADEV1") {
+                return None;
             }
+            let build = u16::from_le_bytes(data.get(16..18)?.try_into().ok()?);
+            (build > 0 && cia_build(data.get(512..)?) == Some(build)).then_some(build)
         };
-        staged_update.is_empty()
-            || (version(&staged_update).is_some() && version(&staged_update) <= version(new))
+        let Some(build) = version(new) else {
+            return false;
+        };
+        (staged_update.is_empty() || version(&staged_update).is_some_and(|n| n <= build))
+            && (cia.is_empty() || cia_build(&cia).is_some_and(|n| n <= build))
+            && (status_bytes.is_empty()
+                || parse_receipt(&status_bytes)
+                    .is_some_and(|n| n.state == "running" && n.target <= build))
     });
     let current_bridge = bundled_file(bundle, "AURA_TWL_BRIDGE.nds").ok();
     let current_dsx = bundled_file(bundle, "Aura.3dsx").ok();
@@ -363,6 +388,9 @@ fn commit(
     if files.iter().any(|(path, _)| *path == UPDATE) && !before.available {
         return Err("Check Lens and the signed update on this card before replacing Aura.".into());
     }
+    if let Some((path, _)) = files.iter_mut().find(|(path, _)| *path == DSX) {
+        *path = launcher_path(root)?;
+    }
     files.push((ROUTE, route.bytes().to_vec()));
     push::stage_locked(root, files)?;
     inspect(root, bundle)
@@ -462,6 +490,42 @@ mod tests {
         assert!(inspect(d, d).is_err());
     }
     #[test]
+    fn legacy_launcher_is_updated_in_place_and_path_changes_require_review() {
+        let tmp = fixture();
+        let root = tmp.path();
+        let bundle = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs/ds");
+        let legacy = root.join("3ds/Aura.3dsx");
+        fs::create_dir_all(root.join("3ds/Aura")).unwrap();
+        fs::write(&legacy, b"legacy").unwrap();
+        let before = inspect(root, &bundle).unwrap();
+        fs::rename(&legacy, root.join(DSX)).unwrap();
+        assert!(
+            commit(
+                root,
+                &bundle,
+                &before.token,
+                Route::Ask,
+                aura_files(&bundle).unwrap()
+            )
+            .is_err()
+        );
+        fs::rename(root.join(DSX), &legacy).unwrap();
+        let after = commit(
+            root,
+            &bundle,
+            &before.token,
+            Route::Ask,
+            aura_files(&bundle).unwrap(),
+        )
+        .unwrap();
+        assert!(after.aura && !root.join(DSX).exists());
+        assert_eq!(
+            fs::read(legacy).unwrap(),
+            bundled_file(&bundle, "Aura.3dsx").unwrap()
+        );
+    }
+
+    #[test]
     fn resources_are_verified_and_cia_is_required() {
         let tmp = fixture();
         let d = tmp.path();
@@ -493,6 +557,22 @@ mod tests {
             fs::read(d.join("_aura/update/card.aup")).unwrap(),
             bundled_file(b, "Aura.aup").unwrap()
         );
+        let receipt = d.join("_aura/update/status.txt");
+        fs::write(&receipt, b"AURADEV1 running 65000 65000\n").unwrap();
+        assert!(!inspect(d, b).unwrap().available);
+        assert!(commit(d, b, &after.token, Route::Aura, aura_files(b).unwrap()).is_err());
+        fs::write(&receipt, b"AURADEV1 installing 1 2\n").unwrap();
+        assert!(!inspect(d, b).unwrap().available);
+        fs::remove_file(receipt).unwrap();
+        let mut future = bundled_file(b, "Aura.cia").unwrap();
+        let tmd = [0, 8, 12]
+            .into_iter()
+            .map(|o| (u32::from_le_bytes(future[o..o + 4].try_into().unwrap()) as usize + 63) & !63)
+            .sum::<usize>()
+            + 0x140;
+        future[tmd + 0x9c..tmd + 0x9e].copy_from_slice(&65000u16.to_be_bytes());
+        fs::write(d.join(CIA), future).unwrap();
+        assert!(!inspect(d, b).unwrap().available);
         fs::remove_file(d.join(CIA)).unwrap();
         assert!(!inspect(d, b).unwrap().aura);
         let mut stale = fs::read(b.join("Aura.cia")).unwrap();

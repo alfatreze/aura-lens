@@ -4,7 +4,7 @@
   import {invoke} from '../api';
   import {onMount,untrack} from 'svelte';
   import Gallery from "../ui/Gallery.svelte";
-  import {compatible,targetModel,platformName,requirement,type Presence,community, categories, type Listing, type CommunityApp, type Release} from '../community';
+  import {compatible,matchesPlatform,preferredBuild,targetModel,platformName,requirement,type Presence,community, categories, type Listing, type CommunityApp, type Release} from '../community';
   import {formatBytes,type CardInventory,type CardReport} from '../types';
   import {revealInFinder,isTauriRuntime} from '../api';
   import SoftwareArt from '../ui/SoftwareArt.svelte';
@@ -66,13 +66,16 @@
     if(detecting||!isTauriRuntime())return;
     if(wireless){if(!canConnect)return;connection=secureAddress(address)!;presence=null}
     detecting=true;deviceError='';
-    try{presence=await invoke<Presence>('homebrew_presence',target)}
+    try{
+      presence=await invoke<Presence>('homebrew_presence',target);
+      if(selected)selected=apps.find(a=>a.slug===selected?.slug)??selected;
+    }
     catch(e){deviceError='Could not verify installed apps. '+String(e);presence=null}
     finally{detecting=false}
   }
   const apps=$derived(community(rows,report??{target:'nintendo_3ds',installed_modern_titles:[]},inventory,presence));
   const results=$derived(apps.filter(a=>(!installedOnly||a.local) && (!category||a.categories.includes(category)) &&
-    (!platform||(platform==='new3ds'?a.rules.includes('new'):platform==='3ds'?a.rules.some(r=>['3ds','old','new'].includes(r)):platform==='ds'||platform==='dsi'?a.rules.includes(platform):a.rules.some(r=>compatible(r,model)))) && [a.title,a.searchExtra,a.author,a.description,a.repo,...a.copies].join(' ').toLowerCase().includes(query.trim().toLowerCase())));
+    a.rules.some(r=>matchesPlatform(r,platform,model)) && [a.title,a.searchExtra,a.author,a.description,a.repo,...a.copies].join(' ').toLowerCase().includes(query.trim().toLowerCase())));
   const featured=$derived(!query.trim()&&!category&&!platform&&!installedOnly);
   const groups=$derived([
     {title:'Essentials',apps:featured?results.filter(a=>a.key>=0):[]},
@@ -99,17 +102,26 @@
   function reset(){category=platform=query='';installedOnly=false;limit=30}
   function choose(a:CommunityApp){
     selected=a;
-    const available=a.files.filter(f=>compatible(requirement(a,f),model));
-    file=available.find(f=>a.copies.some(p=>p.toLowerCase().endsWith('/'+f.toLowerCase())))||
-      available.find(f=>f.toLowerCase()===a.title.toLowerCase()+(a.home?'.cia':consoleSD?'.3dsx':'.nds'))||
-      available.find(f=>!a.home&&f.endsWith(consoleSD?'.3dsx':'.nds'))||
-      available.find(f=>a.home&&f.endsWith('.cia'))||available[0]||a.files[0]||'';
-    error=success=backup='';review=null;
+    file=preferredBuild(a,model,platform);
+    clearReview();
+  }
+  function clearReview(){
+    error=success=backup='';review=null;trusted=false;
+  }
+  function changeModel(event:Event){
+    declared=(event.currentTarget as HTMLSelectElement).value;
+    clearReview();
+    if(selected&&!compatible(rule,model))file=preferredBuild(selected,model,platform)||file;
   }
   async function check(){
     if(!selected||!file||busy||!compatible(rule,model)||!ready||unverifiedDetail)return;
     busy=true;error=success=backup='';review=null;trusted=false;
-    try{review=await invoke<Release>('review_homebrew',{...target,slug:selected.slug,file,model:model==='ds'?'unknown':model,expectedId:wireless?presence?.id??null:report?.root_token??null})}
+    const {slug,repo}=selected;
+    try{
+      const result=await invoke<Release>('review_homebrew',{...target,slug,file,model:model==='ds'?'unknown':model,expectedId:wireless?presence?.id??null:report?.root_token??null});
+      if(result.repo!==repo)throw Error('The project source changed. Refresh the catalog and review the new source before installing.');
+      review=result;
+    }
     catch(e){error=String(e)}
     finally{busy=false}
   }
@@ -137,7 +149,7 @@
 
 {#snippet modelChoice()}
     <div class="model"><span>Target model</span>
-      <select aria-label="Target console model" bind:value={declared} disabled={busy} onchange={()=>{review=null;trusted=false}}>
+      <select aria-label="Target console model" value={declared} disabled={busy} onchange={changeModel}>
         <option value="unknown">Unknown · Block model-specific apps</option>
         <option value="old3ds">Original 3DS / 3DS XL / 2DS</option>
         <option value="new3ds">New 3DS / New 3DS XL / New 2DS XL</option>
@@ -179,7 +191,7 @@
   {#if detecting&&!wireless}<p role="status">Checking installed titles…</p>{/if}
   <div class="filters">
     <label><Icon name="search"/><input type="search" aria-label="Search homebrew" placeholder="Search apps or authors" bind:value={query} oninput={()=>limit=30}/></label>
-    {#if consoleSD}<select aria-label="Platform" bind:value={platform} onchange={()=>limit=30}><option value="">All platforms</option><option value="compatible">Compatible</option><option value="ds">DS</option><option value="dsi">DSi mode</option><option value="3ds">3DS</option><option value="new3ds">New 3DS only</option></select>{/if}
+    {#if consoleSD}<select aria-label="Platform" bind:value={platform} onchange={()=>limit=30}><option value="">All platforms</option><option value="compatible">Compatible</option><option value="ds">DS</option><option value="dsi">DSi mode</option><option value="3ds">3DS</option><option value="new3ds">New 3DS only</option><option value="old3ds">Original 3DS only</option></select>{/if}
     <select aria-label="Category" bind:value={category} onchange={()=>limit=30}><option value="">All categories</option>{#each Object.entries(categories) as [id,title]}<option value={id}>{title}</option>{/each}</select>
     <button disabled={!ready} class="scope" aria-pressed={installedOnly} onclick={()=>{installedOnly=!installedOnly;limit=30}}>Installed ({apps.filter(a=>a.local).length})</button>
   </div>
@@ -215,7 +227,7 @@
   {#if selected}
     {@const a=selected}
     <div class="detail">
-      {#if detail&&consoleSD&&detected==='unknown'&&a.files.some(f=>['new','old'].includes(requirement(a,f)))}
+      {#if !wireless&&consoleSD&&detected==='unknown'&&a.files.some(f=>['new','old'].includes(requirement(a,f)))}
         {@render modelChoice()}
       {/if}
       <div class="hero"><span class="icon">{@render tile(a)}</span><div><strong>{a.title}</strong>
@@ -240,17 +252,17 @@
       <Gallery images={a.screenshots??[]} banner={a.banner} title={a.title}/>
       {#if a.files.length}
         <label class="format">Choose how to use this app
-          <select aria-label="Release file" bind:value={file} disabled={busy} onchange={()=>{review=null;error=success=backup=''}}>
-            {#each a.files as f}<option value={f}>{f.endsWith('.cia')?'HOME Menu installer':f.endsWith('.nds')?'DS menu':'Homebrew Launcher'} · {f}</option>{/each}
+          <select aria-label="Release file" bind:value={file} disabled={busy} onchange={clearReview}>
+            {#each a.files as f}<option value={f}>{f.endsWith('.cia')?'HOME Menu installer':f.endsWith('.nds')?'DS menu':'Homebrew Launcher'} · {platformName(requirement(a,f))} · {f}</option>{/each}
           </select>
         </label>
         <p>{file.endsWith('.cia')?'Copies an installer to the card. Open it in FBI on the 3DS to install or update the HOME Menu app.':file.endsWith('.nds')?'Copies a DS app to the Homebrew folder. Open it from a compatible DS menu.':'Open this copy from Homebrew Launcher. A separate HOME Menu installation stays unchanged.'}</p>
         <small>Only the selected file is copied. Check the project for any required data files.</small>
         {#if unverifiedDetail}
           <p role="status">Close this review and refresh the card to verify its identity before checking downloads.</p>
-        {:else if !compatible(rule,model)}
+        {:else if !success&&!compatible(rule,model)}
           <p role="alert" class="notice warn">{platformName(rule)}. {model==='unknown'?(wireless?'Connect to a console that reports its model in Secure Air Sync.':'Choose your console model before installing.'):'This build is incompatible with the current target.'}</p>
-        {:else if !ready}<p>Connect to Secure Air Sync in Aura to install or check for updates.</p>
+        {:else if !success&&!ready}<p>Connect to Secure Air Sync in Aura to install or check for updates.</p>
         {:else if review}
           <div class="result">
             {#if review.recovery}
@@ -265,12 +277,16 @@
             {/if}
             <p>{review.path}</p>
             {#if !success}<p>{review.same?'This file already matches the release.':review.replacing?'The files differ. Lens will back up the existing file on this Mac before replacing it. The current version may be newer.':'This adds a new file to the card.'}</p>{/if}
+            {#if !success&&!review.same&&!review.replacing&&a.copies.some(p=>p.toLowerCase().endsWith('/'+file.toLowerCase()))}
+              <p class="notice warn" role="status">A copy with this name exists in another folder. Installing here will leave that copy unchanged.</p>
+            {/if}
             <details><summary>{review.published_hash?'GitHub checksum matched':'No published checksum · Local SHA-256'}</summary>{review.sha}</details>
             {/if}
           </div>
           {#if success}
           <p class="notice success" role="status">{success}</p>
-          {#if review.recovery}<Button disabled={busy} onclick={check}>Review release</Button>{/if}
+          {#if deviceError}<p class="notice warn" role="alert">{deviceError}</p>{/if}
+          {#if review.recovery}<Button disabled={busy||detecting||!ready||!compatible(rule,model)} onclick={check}>Review release</Button>{/if}
           {#if backup}<Button onclick={()=>revealInFinder(backup).catch(e=>error=String(e))}>Show backup in Finder</Button>{/if}
 
         {:else if !review.same}
@@ -327,6 +343,6 @@
   .hero>div {flex:1}
   .hero strong {font-size:20px}
   .hero {gap:16px}
-  .format select {max-width:100%}
+  .format select,.model select,.filters select {max-width:100%;min-width:0}
   summary {cursor:pointer;font-size:13px;margin-top:8px;color:var(--accent)}
 </style>

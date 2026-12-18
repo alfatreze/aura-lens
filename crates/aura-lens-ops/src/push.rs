@@ -652,9 +652,36 @@ struct BundleStageItem {
     promoted: bool,
 }
 
+impl BundleStageItem {
+    fn rollback(&self, root: &Path) -> std::io::Result<()> {
+        if !self.promoted && !self.had_prev {
+            return Ok(());
+        }
+        crate::batch::directory(root, self.rel, false).map_err(std::io::Error::other)?;
+        if self.promoted {
+            // A second writer may have replaced our file. Leave both copies
+            // for recovery if we cannot establish that this one is ours.
+            let meta = fs::symlink_metadata(&self.dest_path)?;
+            if !meta.is_file()
+                || meta.len() != self.bytes.len() as u64
+                || <[u8; 32]>::from(Sha256::digest(fs::read(&self.dest_path)?)) != self.expected_sha
+            {
+                return Err(std::io::Error::other(
+                    "The destination changed during rollback.",
+                ));
+            }
+            fs::remove_file(&self.dest_path)?;
+        }
+        if self.had_prev {
+            crate::batch::rename_new(&self.backup_path, &self.dest_path)?;
+        }
+        Ok(())
+    }
+}
+
 fn write_and_verify_in_stage(path: &Path, bytes: &[u8], expected: &[u8; 32]) -> Result<(), String> {
     {
-        let mut f = File::create(path)
+        let mut f = File::create_new(path)
             .map_err(|e| format!("Failed creating staged file {}: {e}", path.display()))?;
         f.write_all(bytes)
             .map_err(|e| format!("Failed writing staged file {}: {e}", path.display()))?;
@@ -720,22 +747,17 @@ pub(crate) fn stage_locked(
     for (rel, _) in &specs {
         crate::batch::directory(card_path, rel, false)?;
     }
-    crate::batch::directory(card_path, "_aura/staging", false)?;
-    let aura_dir = card_path.join("_aura");
-    fs::create_dir_all(&aura_dir)
-        .map_err(|e| format!("Failed creating {}: {e}", aura_dir.display()))?;
+    let aura_dir = crate::batch::directory(card_path, "_aura/staging", true)?;
     let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
     let staging_dir = aura_dir.join(format!(".stage_bundle_{}_{seq}", std::process::id()));
-    if fs::symlink_metadata(&staging_dir).is_ok() {
-        return Err(format!("Staging collision at {}", staging_dir.display()));
-    }
-    fs::create_dir_all(&staging_dir).map_err(|e| {
+    fs::create_dir(&staging_dir).map_err(|e| {
         format!(
             "Failed creating bundle staging dir {}: {e}",
             staging_dir.display()
         )
     })?;
 
+    let mut rollback_failed = false;
     let outcome: Result<AuraStageReport, String> = (|| {
         let mut items: Vec<BundleStageItem> = Vec::with_capacity(specs.len());
         for (idx, (rel, bytes)) in specs.into_iter().enumerate() {
@@ -762,11 +784,7 @@ pub(crate) fn stage_locked(
         // Preserve any prior copies before promoting any file, and promote atomically across all targets.
         let promote_res: Result<(), String> = (|| {
             for item in &mut items {
-                if let Some(parent) = item.dest_path.parent() {
-                    fs::create_dir_all(parent).map_err(|e| {
-                        format!("Failed creating destination dir {}: {e}", parent.display())
-                    })?;
-                }
+                crate::batch::directory(card_path, item.rel, true)?;
                 match fs::symlink_metadata(&item.dest_path) {
                     Err(e) if e.kind() == ErrorKind::NotFound => {}
                     Err(e) => {
@@ -782,19 +800,22 @@ pub(crate) fn stage_locked(
                                 item.dest_path.display()
                             ));
                         }
-                        fs::rename(&item.dest_path, &item.backup_path).map_err(|e| {
-                            format!(
-                                "Failed backing up existing {}: {e}",
-                                item.dest_path.display()
-                            )
-                        })?;
+                        crate::batch::rename_new(&item.dest_path, &item.backup_path).map_err(
+                            |e| {
+                                format!(
+                                    "Failed backing up existing {}: {e}",
+                                    item.dest_path.display()
+                                )
+                            },
+                        )?;
                         item.had_prev = true;
                     }
                 }
             }
 
             for item in &mut items {
-                fs::rename(&item.staged_path, &item.dest_path)
+                crate::batch::directory(card_path, item.rel, false)?;
+                crate::batch::rename_new(&item.staged_path, &item.dest_path)
                     .map_err(|e| format!("Failed finalizing {}: {e}", item.dest_path.display()))?;
                 item.promoted = true;
 
@@ -817,19 +838,15 @@ pub(crate) fn stage_locked(
 
         if let Err(err) = promote_res {
             for item in items.iter().rev() {
-                if item.promoted {
-                    let _ = fs::remove_file(&item.dest_path);
-                }
-                if item.had_prev && item.backup_path.is_file() {
-                    let _ = fs::rename(&item.backup_path, &item.dest_path);
-                }
+                // Always try every restore, even if an earlier one failed.
+                rollback_failed |= item.rollback(card_path).is_err();
             }
             return Err(err);
         }
 
         let staged_3dsx_rel = items
             .iter()
-            .find(|i| i.rel == "3ds/Aura/Aura.3dsx")
+            .find(|i| matches!(i.rel, "3ds/Aura/Aura.3dsx" | "3ds/Aura.3dsx"))
             .map(|i| i.rel.to_string());
         let staged_cia_rel = items
             .iter()
@@ -849,17 +866,15 @@ pub(crate) fn stage_locked(
         })
     })();
 
-    if outcome.is_err()
-        && fs::read_dir(&staging_dir).is_ok_and(|mut entries| {
-            entries.any(|e| {
-                e.is_ok_and(|file| file.path().extension().is_some_and(|ext| ext == "prev"))
-            })
-        })
-    {
-        return Err(format!(
-            "Rollback incomplete. Previous files preserved at {}",
-            staging_dir.display()
-        ));
+    // A card I/O failure can also prevent reading the staging directory.
+    // Never infer that it is safe to remove a backup from a failed listing.
+    if rollback_failed {
+        return outcome.map_err(|err| {
+            format!(
+                "{err} Rollback incomplete. Check recovery files at {}",
+                staging_dir.display()
+            )
+        });
     }
     let _ = fs::remove_dir_all(&staging_dir);
     outcome
@@ -882,20 +897,25 @@ pub fn send_aura_update(host: &str, key: &str, bundle: &Path) -> Result<(), Stri
 
 /// Atomically stages Aura.3dsx (`/3ds/Aura/Aura.3dsx`), Aura.cia (`/cias/Aura.cia`),
 /// and AURA_TWL_BRIDGE.nds (`/_aura/AURA_TWL_BRIDGE.nds`) to a 3DS SD card.
-pub fn stage_aura_3ds_to_sd(card_path: &Path, bundle: &Path) -> Result<AuraStageReport, String> {
+pub fn stage_aura_3ds_to_sd(
+    card_path: &Path,
+    bundle: &Path,
+    validate_review: impl FnOnce() -> Result<(), String>,
+) -> Result<AuraStageReport, String> {
     let _guard = VolumeWriteGuard::acquire(card_path)?;
     if crate::batch::mount(card_path)?.target != aura_lens_core::DeviceTarget::Nintendo3ds {
         return Err("Choose a recognized 3DS SD card.".into());
     }
     let mut files = Vec::new();
     for (name, rel) in [
-        ("Aura.3dsx", "3ds/Aura/Aura.3dsx"),
+        ("Aura.3dsx", crate::ds_support::launcher_path(card_path)?),
         ("Aura.cia", "cias/Aura.cia"),
         ("Aura.aup", "_aura/update/card.aup"),
         ("AURA_TWL_BRIDGE.nds", "_aura/AURA_TWL_BRIDGE.nds"),
     ] {
         files.push((rel, crate::ds_support::bundled_file(bundle, name)?));
     }
+    validate_review()?;
     stage_locked(card_path, files)
 }
 
@@ -1539,6 +1559,34 @@ mod tests {
             fs::read(sd.join("_aura/AURA_TWL_BRIDGE.nds")).unwrap(),
             b"TWL_BRIDGE_BYTES"
         );
+    }
+
+    #[test]
+    fn rollback_preserves_conflicting_file_and_original_backup() {
+        let sd = TempDir::new().unwrap();
+        let item = BundleStageItem {
+            rel: "Aura.cia",
+            bytes: b"new".to_vec(),
+            expected_sha: Sha256::digest(b"new").into(),
+            staged_path: sd.path().join("new.part"),
+            dest_path: sd.path().join("Aura.cia"),
+            backup_path: sd.path().join("bak.prev"),
+            had_prev: true,
+            promoted: false,
+        };
+        fs::write(&item.backup_path, b"old").unwrap();
+        fs::write(&item.dest_path, b"usr").unwrap();
+        assert!(item.rollback(sd.path()).is_err());
+        let item = BundleStageItem {
+            promoted: true,
+            ..item
+        };
+        assert!(item.rollback(sd.path()).is_err());
+        assert_eq!(fs::read(&item.dest_path).unwrap(), b"usr");
+        assert_eq!(fs::read(&item.backup_path).unwrap(), b"old");
+        fs::write(&item.dest_path, b"new").unwrap();
+        item.rollback(sd.path()).unwrap();
+        assert_eq!(fs::read(&item.dest_path).unwrap(), b"old");
     }
 
     #[test]

@@ -257,15 +257,17 @@
       {#if warning}<p class={'notice '+warning.severity}>{warning.body}</p>{/if}
       {#if current.whatsInstalled.length}
         <details><summary>Files and components</summary>
-          {#each current.whatsInstalled as file}<div class="mono">{file}</div>{/each}
+          {#each current.whatsInstalled as file}<div class="mono">{file==='/3ds/Aura/Aura.3dsx' && launchers.some(f=>f.path==='3ds/Aura.3dsx')?'/3ds/Aura.3dsx':file}</div>{/each}
         </details>
       {/if}
+      {#if current.auraAction!=='stage_aura_3ds' || update.canCopy}
       <footer>
         <span>{current.estimatedTime}</span>
         <Button variant="primary" disabled={auraBusy || (current.auraAction==='stage_aura_3ds' && (checkingLaunchers || update.blocked || launchers.some(f=>f.status==='unknown') || !launchers.length))} onclick={()=>start(current)}>
           {current.auraAction==='open_switcher_aura_lite'?'Open Startup':current.auraAction==='stage_aura_3ds'?'Continue to copy':suite?'Review full setup':'Open guide'}
         </Button>
       </footer>
+      {/if}
     </div>
   {/if}
 </Modal>

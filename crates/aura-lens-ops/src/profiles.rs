@@ -12,7 +12,7 @@ use aura_lens_core::{
     is_strict_uid8_token, parse_active_save_owner_manifest,
     parse_pending_profile_delete_journal, parse_pending_quarantine_reconcile,
     parse_pending_swap_journal, parse_profiles_manifest,
-    profile_avatar_preset_color, resolve_effective_ds_sav_rel_path, sanitize_uid8, sha256_hex,
+    profile_avatar_preset_color, resolve_effective_ds_sav_rel_path, sha256_hex,
     validate_and_normalize_manifest, validate_hotkey_set, validate_kid_lock_pin,
     validate_rel_path, validate_save_snapshot_manifest,
 };
@@ -50,8 +50,8 @@ fn is_valid_profiles_manifest(bytes: &[u8]) -> bool {
 
 fn is_valid_user_profile(bytes: &[u8]) -> bool {
     serde_json::from_slice::<UserProfile>(bytes).is_ok_and(|p| {
-        !p.uid8.trim().is_empty()
-            && is_strict_uid8_token(p.uid8.trim())
+        is_strict_uid8_token(&p.uid8)
+            && aura_lens_core::is_valid_kid_lock_pin(&p.pin_combo)
             && is_valid_language_override(p.language_override)
     })
 }
@@ -259,7 +259,29 @@ fn write_ds_save_with_sidecar(dst: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) const MAX_DS_SAVE_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const FOREIGN_SAVE_RECOVERY_SUFFIXES: &[&str] = &[
+    ".new", ".lens-part", ".lens-bak", ".sha256.lens-part", ".sha256.lens-bak",
+    ".meta.lens-part", ".meta.lens-bak",
+];
+
 fn recover_ds_save_with_sidecar(dst: &Path) -> Result<(), String> {
+    // A profile move cannot resolve a different writer's interrupted transaction.
+    for suffix in FOREIGN_SAVE_RECOVERY_SUFFIXES {
+        let mut path = dst.as_os_str().to_owned();
+        path.push(suffix);
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Cannot check save recovery files: {e}")),
+            Ok(_) => return Err(format!(
+                "An unfinished save operation needs review. All copies were kept. Check {}.",
+                Path::new(&path).display()
+            )),
+        }
+    }
+    if fs::symlink_metadata(dst).is_ok_and(|m| m.len() > MAX_DS_SAVE_BYTES) {
+        return Err("DS save exceeds the 16 MiB transfer limit. All copies were kept.".into());
+    }
     let part = atomic_fs::part_path_for(dst);
     let bak = atomic_fs::bak_path_for(dst);
     let part_sidecar = ds_save_sidecar_path(&part);
@@ -267,17 +289,17 @@ fn recover_ds_save_with_sidecar(dst: &Path) -> Result<(), String> {
     let legacy = read_ds_save_sidecar(&ds_save_sidecar_path(dst))?;
     let pending = read_ds_save_sidecar(&part_sidecar)?.is_some();
     let previous = read_ds_save_sidecar(&bak_sidecar)?.is_some();
-    if legacy.is_some() && !pending && !previous &&
-        (!dst.is_file() || part.try_exists().map_err(|e| e.to_string())?
+    if !pending && !previous &&
+        ((legacy.is_some() && !dst.is_file()) || part.try_exists().map_err(|e| e.to_string())?
             || bak.try_exists().map_err(|e| e.to_string())?) {
-        return Err("An interrupted save with an older checksum needs review. All copies were kept.".into());
+        return Err("An interrupted save without verified recovery data needs review. All copies were kept.".into());
     }
     if pending || previous {
         let mut verified = false;
         for path in [dst, &part, &bak] {
             match fs::symlink_metadata(path) {
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                Ok(m) if m.is_file() && m.len() <= 16 * 1024 * 1024 => {
+                Ok(m) if m.is_file() && m.len() <= MAX_DS_SAVE_BYTES => {
                     let bytes = fs::read(path).map_err(|e| e.to_string())?;
                     verified |= inspect_ds_save_candidate(dst, path, &bytes) == CandidateState::Verified;
                 }
@@ -753,6 +775,14 @@ pub fn create_profile(
     inspect_profiles(card_path).map_err(|e| e.message)
 }
 
+// A malformed ID must not be sanitized to another player's ID or guest001.
+fn checked_profile_uid(uid: &str) -> Result<String, String> {
+    if !is_strict_uid8_token(uid) {
+        return Err("Profile ID must contain 1–8 ASCII letters or digits.".into());
+    }
+    Ok(uid.to_ascii_lowercase())
+}
+
 /// Updates an existing profile's metadata/preferences atomically.
 /// Preserves the Owner invariant (`is_owner` cannot be toggled away or duplicated).
 pub fn update_profile(card_path: &Path, mut profile: UserProfile) -> Result<ProfilesInventory, String> {
@@ -762,6 +792,7 @@ pub fn update_profile(card_path: &Path, mut profile: UserProfile) -> Result<Prof
     if profile.display_name.trim().is_empty() {
         return Err("Display name cannot be empty.".into());
     }
+    let target_uid = checked_profile_uid(&profile.uid8)?;
     profile.pin_combo = validate_kid_lock_pin(&profile.pin_combo).map_err(|e| e.message)?;
     if profile.exit_combo_keys == 0 {
         return Err("QuickReturn hotkey cannot be empty (0x0000).".into());
@@ -773,7 +804,6 @@ pub fn update_profile(card_path: &Path, mut profile: UserProfile) -> Result<Prof
     let mut manifest = load_or_init_manifest(card_path)?;
     ensure_owner_dir_seeded(card_path, &manifest)?;
 
-    let target_uid = sanitize_uid8(&profile.uid8);
     let idx = manifest
         .profiles
         .iter()
@@ -801,7 +831,7 @@ pub fn delete_profile(card_path: &Path, uid8: &str) -> Result<ProfilesInventory,
     if !card_path.is_dir() {
         return Err(format!("SD card folder not found: {}", card_path.display()));
     }
-    let target_uid = sanitize_uid8(uid8);
+    let target_uid = checked_profile_uid(uid8)?;
     let _guard = VolumeWriteGuard::acquire(card_path)?;
     recover_pending_profile_deletes(card_path)?;
 
@@ -1053,6 +1083,9 @@ fn resolve_source_ds_save_rel(
     .map_err(|e| e.message)?;
 
     let primary_abs = resolve_confined_card_path(card_path, &primary_rel)?;
+    // A crash between rotation and commit may leave no canonical file.
+    // Recover it before the legacy fallback can select an older save.
+    recover_ds_save_with_sidecar(&primary_abs)?;
     match fs::symlink_metadata(&primary_abs) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_file() {
@@ -1104,6 +1137,7 @@ fn resolve_source_ds_save_rel(
             ));
         }
         if let Some(only) = found.into_iter().next() {
+            recover_ds_save_with_sidecar(&resolve_confined_card_path(card_path, &only)?)?;
             return Ok(only);
         }
     }
@@ -1131,8 +1165,8 @@ pub fn transfer_ds_save_between_profiles(
     let clean_rom_rel = canon_rom.trim_start_matches('/');
     validate_rel_path(clean_rom_rel).map_err(|e| e.message)?;
 
-    let from_clean = sanitize_uid8(from_uid8);
-    let to_clean = sanitize_uid8(to_uid8);
+    let from_clean = checked_profile_uid(from_uid8)?;
+    let to_clean = checked_profile_uid(to_uid8)?;
     if from_clean == to_clean {
         return Err("Source and destination profiles must be different.".into());
     }
@@ -1166,7 +1200,6 @@ pub fn transfer_ds_save_between_profiles(
     }
 
     let src_abs = resolve_confined_card_path(card_path, &src_rel)?;
-    recover_ds_save_with_sidecar(&src_abs)?;
     if !from_profile.is_owner {
         check_or_bind_ds_save_rom(&src_abs, &canon_rom, false)?;
     }
@@ -1267,6 +1300,13 @@ pub fn transfer_ds_save_between_profiles(
     }
 
     if move_file {
+        crate::volumes::check_reviewed_root(card_path)?;
+        let current = resolve_confined_card_path(card_path, &src_rel)?;
+        if !fs::metadata(&current).is_ok_and(|m| m.len() == src_bytes.len() as u64)
+            || !fs::read(&current).is_ok_and(|bytes| bytes == src_bytes)
+        {
+            return Err("Save copied, but the original changed or became unavailable. Both copies were kept.".into());
+        }
         remove_if_regular_or_file(&src_abs).map_err(|e| {
             format!("Copied and verified /{dst_rel}, but failed removing source: {e}")
         })?;
@@ -1492,6 +1532,19 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
+    fn malformed_profile_ids_cannot_target_an_existing_player() {
+        let card = TempDir::new().unwrap();
+        let mut profile = default_owner_profile();
+        profile.uid8 = "owner001extra".into();
+        assert!(update_profile(card.path(), profile).is_err());
+        assert!(delete_profile(card.path(), "!!!").unwrap_err().contains("Profile ID"));
+        assert!(transfer_ds_save_between_profiles(
+            card.path(), "roms/test.nds", "TEST", "owner001", "guest!001", true,
+        ).unwrap_err().contains("Profile ID"));
+        assert_eq!(fs::read_dir(card.path()).unwrap().count(), 0);
+    }
+
+    #[test]
     fn create_update_and_delete_profiles_with_owner_protection_and_pin_validation() {
         let dir = TempDir::new().unwrap();
         let root = dir.path();
@@ -1548,6 +1601,37 @@ mod tests {
         assert!(inv3.items[0].profile.is_owner);
         assert!(!root.join(format!("_aura/p/{}", alice.uid8)).exists());
         assert!(root.join(PROFILE_QUARANTINE_REL).is_dir());
+    }
+
+    #[test]
+    fn profile_moves_keep_unfinished_air_sync_and_unverified_save_files() {
+        let dir = TempDir::new().unwrap();
+        let card = dir.path();
+        let inv = create_profile(card, "Kid", 2, "UDLR", "sakura", "prism-rays").unwrap();
+        let kid = &inv.items.iter().find(|i| !i.profile.is_owner).unwrap().profile.uid8;
+        let dst = card.join("game.sav");
+        fs::write(&dst, b"played").unwrap();
+        for suffix in [".lens-bak", ".meta.lens-part", ".sha256.lens-part", ".part", ".bak"] {
+            let evidence = card.join(format!("game.sav{suffix}"));
+            fs::write(&evidence, b"previous").unwrap();
+            assert!(transfer_ds_save_between_profiles(
+                card, "game.nds", "TEST", "owner001", kid, true,
+            ).is_err());
+            assert_eq!(fs::read(&dst).unwrap(), b"played");
+            assert_eq!(fs::read(&evidence).unwrap(), b"previous");
+            fs::remove_file(evidence).unwrap();
+        }
+
+        // A verified Lens transaction can be recovered even without a live file.
+        let bak = atomic_fs::bak_path_for(&dst);
+        fs::rename(&dst, &bak).unwrap();
+        let sidecar = DsSaveShaSidecar { size_bytes: 6, sha256: sha256_hex(b"played") };
+        fs::write(ds_save_sidecar_path(&bak), serde_json::to_vec(&sidecar).unwrap()).unwrap();
+        let copied = transfer_ds_save_between_profiles(
+            card, "game.nds", "TEST", "owner001", kid, false,
+        ).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"played");
+        assert_eq!(fs::read(card.join(copied.dest_rel_path)).unwrap(), b"played");
     }
 
     #[test]

@@ -393,6 +393,11 @@ mod tests {
         let Device::Secure(link) = dev else { panic!() };
         link.rename("Root Game.sav", "Root Game.sav.lens-bak")
             .unwrap();
+        let stale = "Other.sav.sha256.lens-bak";
+        assert!(link.discard(stale).is_err());
+        fs::write(card.path().join(stale), b"stale").unwrap();
+        link.discard(stale).unwrap();
+        assert!(!card.path().join(stale).exists());
         drop(link);
         let game = crate::batch::tests::make_nds(33);
         let source = backup.path().join("Demo.nds");

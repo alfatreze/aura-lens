@@ -330,14 +330,27 @@ fn ds_info(
         raw = at(&mut file, offset, 0x840)?;
         &raw
     };
-    let title = utf16(&banner[0x340..0x440]);
+    // Some releases leave the English slot blank. The base banner has
+    // six 128-character UTF-16 slots, Japanese first and English second.
+    let title = [1, 0, 2, 3, 4, 5]
+        .into_iter()
+        .map(|language| {
+            let at = 0x240 + language * 0x100;
+            utf16(&banner[at..at + 0x100])
+        })
+        .find(|name| !name.is_empty())
+        .unwrap_or_default();
     let mut lines = title
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect::<Vec<_>>();
-    if lines.len() > 1 && meta.publisher.is_empty() {
-        meta.publisher = lines.pop()?.into()
+    if lines.len() > 1 {
+        if meta.publisher.is_empty() {
+            meta.publisher = lines.pop()?.into()
+        } else if lines.last()?.eq_ignore_ascii_case(meta.publisher.trim()) {
+            lines.pop();
+        }
     }
     if !lines.is_empty() {
         meta.name = lines.join(" ")
@@ -532,6 +545,22 @@ mod tests {
         assert!(texture(&buf).is_none());
         buf[17] = 0x28;
         assert!(texture(&buf).is_none());
+    }
+    #[test]
+    fn ds_banner_uses_the_first_available_title_without_repeating_the_publisher() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Sample.nds"), [0; 0x200]).unwrap();
+        let mut banner = [0; 0x840];
+        for (i, unit) in "サンプル\nStudio".encode_utf16().enumerate() {
+            banner[0x240 + i * 2..0x242 + i * 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        let mut meta = Metadata {
+            publisher: "Studio".into(),
+            ..Default::default()
+        };
+        ds_info(dir.path(), "Sample.nds", &banner, &mut meta, false).unwrap();
+        assert_eq!(meta.name, "サンプル");
+        assert_eq!(meta.publisher, "Studio");
     }
     #[test]
     fn banner_title_and_icon() {

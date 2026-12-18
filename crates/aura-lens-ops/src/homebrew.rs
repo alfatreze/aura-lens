@@ -28,6 +28,7 @@ pub struct App {
     systems: Vec<String>,
     requirements: std::collections::BTreeMap<String, String>,
     hardware: String,
+    dsi_only: bool,
     categories: Vec<String>,
     ids: Vec<u64>,
     version: String,
@@ -63,6 +64,47 @@ fn valid_file(name: &str) -> bool {
                 | "sysupdater.cia"
         )
 }
+// Reject incomplete downloads before a working launcher copy can be replaced.
+// Check the on-disk sections, not the in-memory BSS. This is a format check,
+// independent of the release checksum and the user's decision to trust the app.
+// https://www.3dbrew.org/wiki/3DSX_Format
+fn valid_3dsx(bytes: &[u8]) -> bool {
+    if bytes.len() < 32 || !bytes.starts_with(b"3DSX") {
+        return false;
+    }
+    let header = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
+    let reloc = u16::from_le_bytes([bytes[6], bytes[7]]) as usize;
+    let start = header + 3 * reloc;
+    if !(header == 32 || header >= 44)
+        || reloc < 8
+        || !reloc.is_multiple_of(4)
+        || start > bytes.len()
+    {
+        return false;
+    }
+    // Read sizes in u64 so even maximal u32 counts cannot overflow the sum.
+    let word = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as u64;
+    let (code, rodata, data, bss) = (word(16), word(20), word(24), word(28));
+    if code == 0 || bss > data {
+        return false;
+    }
+    let records: u64 = (header..start).step_by(4).map(word).sum();
+    let mut end = start as u64 + code + rodata + data - bss + records * 4;
+    if header >= 44 {
+        let (icon, size, romfs) = (word(32), word(36), word(40));
+        if size > 0 {
+            if icon < end {
+                return false;
+            }
+            end = icon + size;
+        }
+        if romfs > 0 && (romfs < end || romfs > bytes.len() as u64) {
+            return false;
+        }
+    }
+    end <= bytes.len() as u64
+}
+
 // Universal-DB groups both console generations under 3DS. Only strong evidence
 // can narrow a release. A faster mode or a recommended model is not a requirement.
 fn requirement(slug: &str, description: &str, file: &str) -> String {
@@ -90,19 +132,33 @@ fn requirement(slug: &str, description: &str, file: &str) -> String {
         .collect::<Vec<_>>();
     if ["old3ds", "o3ds", "old2ds", "o2ds"]
         .iter()
-        .any(|k| tags.contains(k))
+        .any(|k| tags.iter().any(|tag| tag.trim_end_matches("xl") == *k))
         || compact(&name).contains("old3ds")
+        || compact(&name).contains("old2ds")
     {
         return "old".into();
     }
     if ["new3ds", "n3ds", "new2ds", "n2ds"]
         .iter()
-        .any(|k| tags.contains(k))
+        .any(|k| tags.iter().any(|tag| tag.trim_end_matches("xl") == *k))
         || compact(&name).contains("new3ds")
+        || compact(&name).contains("new2ds")
     {
         return "new".into();
     }
-    let text = compact(description);
+    // Expand abbreviations before removing spaces. Otherwise "on 3DS only"
+    // becomes "on3dsonly" and looks like a New 3DS restriction.
+    let expanded = description
+        .to_ascii_lowercase()
+        .replace("n3ds", "new3ds")
+        .replace("n2ds", "new3ds")
+        .replace("o3ds", "old3ds")
+        .replace("o2ds", "old3ds");
+    let text = compact(&expanded)
+        .replace("new3ds/2ds", "new3ds")
+        .replace("new2ds", "new3ds")
+        .replace("old2ds", "old3ds")
+        .replace("3dsxl", "3ds");
     if matches!(
         slug,
         "sonic-1--2"
@@ -121,7 +177,7 @@ fn requirement(slug: &str, description: &str, file: &str) -> String {
         "requiresnew3ds",
         "new3dsisrequired",
         "new3dsonly",
-        "n3dsonly",
+        "new3dsrequired",
         "new3dsexclusive",
         "onlyworksonnew3ds",
     ]
@@ -130,7 +186,7 @@ fn requirement(slug: &str, description: &str, file: &str) -> String {
     {
         return "new".into();
     }
-    if text.contains("old3dsonly") || text.contains("o3dsonly") {
+    if text.contains("old3dsonly") || text.contains("old3dsrequired") {
         return "old".into();
     }
     "3ds".into()
@@ -146,7 +202,8 @@ fn check_model(detected: ConsoleModel, modern: bool, selected: ConsoleModel) -> 
 // SD cards can move between consoles. A local boot record is only a hint.
 // The receiver, in contrast, reports the hardware on its authenticated channel.
 fn last_boot_model(log: &[u8]) -> ConsoleModel {
-    log.split_inclusive(|&b| b == b'\n').rev()
+    log.split_inclusive(|&b| b == b'\n')
+        .rev()
         .filter_map(|line| line.strip_suffix(b"\n"))
         .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
         .find_map(|line| match line {
@@ -177,7 +234,7 @@ fn compatible(rule: &str, console: bool, model: ConsoleModel) -> bool {
 fn parse(bytes: &[u8]) -> Result<Vec<App>, String> {
     let rows: Vec<Value> =
         serde_json::from_slice(bytes).map_err(|_| "Unexpected catalog format")?;
-    let apps = rows
+    let mut apps = rows
         .iter()
         .filter_map(|row| {
             let text = |key: &str| row[key].as_str().unwrap_or("").to_string();
@@ -302,6 +359,7 @@ fn parse(bytes: &[u8]) -> Result<Vec<App>, String> {
                 systems,
                 requirements,
                 hardware,
+                dsi_only,
                 categories,
                 files,
                 ids,
@@ -309,6 +367,16 @@ fn parse(bytes: &[u8]) -> Result<Vec<App>, String> {
             })
         })
         .collect::<Vec<_>>();
+    // Review and project-page requests identify apps by slug. Never show the
+    // last entry for a duplicate key and then download the first entry.
+    let mut seen = std::collections::HashSet::new();
+    let mut ambiguous = std::collections::HashSet::new();
+    for app in &apps {
+        if !seen.insert(app.slug.clone()) {
+            ambiguous.insert(app.slug.clone());
+        }
+    }
+    apps.retain(|app| !ambiguous.contains(&app.slug));
     if apps.is_empty() {
         return Err("Empty community catalog".into());
     }
@@ -618,7 +686,7 @@ pub async fn prepare(
         let tid = batch::validate_cia(std::io::Cursor::new(&bytes), bytes.len() as u64)?;
         tid >> 32 == 0x40000 && (app.ids.is_empty() || app.ids.contains(&((tid >> 8) & 0xffffff)))
     } else if file.ends_with(".3dsx") {
-        bytes.starts_with(b"3DSX")
+        valid_3dsx(&bytes)
     } else {
         batch::validate_nds(&bytes, bytes.len() as u64)?;
         if bytes[0x12] == 3 && t != DeviceTarget::Nintendo3ds {
@@ -826,7 +894,7 @@ fn read_presence(device: &mut Device, console: bool) -> Result<Presence, String>
         out.id = sha256_hex(ids.as_bytes());
         out.menu = device
             .get("boot.3dsx", LIMIT)?
-            .is_some_and(|b| b.starts_with(b"3DSX"));
+            .is_some_and(|b| valid_3dsx(&b));
         for id in ids.split('.') {
             let base = format!("Nintendo 3DS/{id}");
             for child in device
@@ -898,6 +966,54 @@ fn read_presence(device: &mut Device, console: bool) -> Result<Presence, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rejects_incomplete_executables_and_out_of_bounds_sections() {
+        let mut bytes = vec![0u8; 60];
+        bytes[..8].copy_from_slice(b"3DSX\x20\0\x08\0");
+        bytes[16] = 4;
+        bytes[24] = 8;
+        bytes[28] = 8;
+        assert!(valid_3dsx(&bytes));
+        for n in 0..bytes.len() {
+            assert!(!valid_3dsx(&bytes[..n]));
+        }
+        bytes[28] = 9;
+        assert!(!valid_3dsx(&bytes));
+        bytes[28] = 8;
+        bytes[32] = 1;
+        assert!(!valid_3dsx(&bytes));
+        bytes.extend_from_slice(&[0; 4]);
+        assert!(valid_3dsx(&bytes));
+        bytes[32..36].fill(255);
+        assert!(!valid_3dsx(&bytes));
+        bytes[4] = 44;
+        bytes[32..44].fill(0);
+        bytes.resize(72, 0);
+        assert!(valid_3dsx(&bytes));
+        bytes[32] = 72;
+        bytes[36] = 4;
+        assert!(!valid_3dsx(&bytes));
+        bytes.resize(76, 0);
+        assert!(valid_3dsx(&bytes));
+        bytes[40] = 75;
+        assert!(!valid_3dsx(&bytes));
+        bytes[40] = 77;
+        assert!(!valid_3dsx(&bytes));
+    }
+
+    #[test]
+    fn ambiguous_slugs_cannot_redirect_a_review_to_another_project() {
+        let entries = parse(
+            br#"[{"slug":"demo","systems":["3DS"],"github":"Demo/One"},
+            {"slug":"demo","systems":["DS"],"github":"Demo/Two"},
+            {"slug":"safe","systems":["DSi"]}]"#,
+        )
+        .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].slug, "safe");
+        assert!(entries[0].dsi_only);
+    }
+
     #[test]
     fn catalog_never_uses_arbitrary_urls_or_system_payloads() {
         let json = serde_json::json!([
@@ -1043,7 +1159,9 @@ mod compatibility_tests {
             Old3ds
         );
         assert_eq!(
-            last_boot_model(b"noise [INFO] AURA.boot_n3ds\n[INFO] AURA.boot_o3ds-extra\n[INFO] AURA.boot_n3ds"),
+            last_boot_model(
+                b"noise [INFO] AURA.boot_n3ds\n[INFO] AURA.boot_o3ds-extra\n[INFO] AURA.boot_n3ds"
+            ),
             Unknown
         );
         assert_eq!(
@@ -1065,6 +1183,15 @@ mod compatibility_tests {
             "3ds"
         );
         assert_eq!(requirement("demo", "", "test-o3ds.3dsx"), "old");
+        assert_eq!(requirement("demo", "", "test-n2dsxl.3dsx"), "new");
+        assert_eq!(requirement("demo", "Works on 3DS only", "demo.cia"), "3ds");
+        for description in [
+            "Requires a New Nintendo 2DS XL",
+            "N3DS required",
+            "New 3DS/2DS only",
+        ] {
+            assert_eq!(requirement("demo", description, "test.3dsx"), "new");
+        }
         assert!(!compatible("new", true, ConsoleModel::Old3ds));
         assert!(!compatible("new", true, ConsoleModel::Unknown));
         assert!(compatible("new", true, ConsoleModel::New3ds));
@@ -1090,8 +1217,17 @@ mod compatibility_tests {
         let read = || read_presence(&mut Device::Local(root.into()), true).unwrap();
         let observed = read();
         assert_eq!(observed.observed_model, ConsoleModel::New3ds);
-        assert!(!serde_json::to_string(&observed).unwrap().contains("private-log-data"));
-        fs::OpenOptions::new().write(true).open(&log).unwrap().set_len(70 * 1024).unwrap();
+        assert!(
+            !serde_json::to_string(&observed)
+                .unwrap()
+                .contains("private-log-data")
+        );
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&log)
+            .unwrap()
+            .set_len(70 * 1024)
+            .unwrap();
         assert_eq!(read().observed_model, ConsoleModel::Unknown);
         #[cfg(unix)]
         {

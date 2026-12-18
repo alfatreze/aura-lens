@@ -29,7 +29,10 @@ export function libraryItems(inventory: CardInventory | null, names: Record<stri
     size = 0, save?: string | null, note = '', id = '') {
     const data = media[path];
     const code = data?.code && !['CTR-3DSX', 'NTR-NDS'].includes(data.code) ? data.code : '';
-    const nativeName = data?.name?.trim() || code || fallback;
+    // A banner-less DS title can still have a four-character product code.
+    // Use its filename as the title and retain the serial for search and details.
+    const native = data?.name?.trim();
+    const nativeName = !id && (!native || native === code) ? fallback : native || code || fallback;
     const unnamed = !!id && (nativeName === id || (nativeName === code && /^[A-Z0-9]+-[A-Z0-9]+-/i.test(code)));
     const alias = unnamed ? names[id] || '' : '';
     // Match the complete serial including the region. A title ID alone

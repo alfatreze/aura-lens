@@ -189,18 +189,19 @@
   let confirmAura = $state(false);
   let ejected = $state(false);
   let launchers=$state.raw<LauncherFile[]>([]);
+  let launcherIssue=$state('');
   let checkingLaunchers=$state(false);
   const auraUpdate=$derived(updateSummary(launchers));
   $effect(()=>{
     const cardPath=report?.card_path, token=report?.root_token;
     softwareStatusRefreshKey;
-    launchers=[]; checkingLaunchers=false;confirmAura=false;
+    launchers=[]; launcherIssue=''; checkingLaunchers=false;confirmAura=false;
     if(!cardPath || !token || !canUseBrowse || ejected || !isTauriRuntime())return;
     let stale=false;
     checkingLaunchers=true;
     invoke<{files:LauncherFile[]}>('launcher_versions',{cardPath,token})
       .then(data=>{if(!stale)launchers=data.files})
-      .catch(()=>{if(!stale)launchers=[]})
+      .catch(()=>{if(!stale)launcherIssue='Couldn’t check launcher files. Make sure the card is connected.'})
       .finally(()=>{if(!stale)checkingLaunchers=false});
     return ()=>{stale=true};
   });
@@ -686,14 +687,16 @@
   });
   async function stageAura() {
     confirmAura = false;
-    if (!selectedPath || report?.detected_target !== 'nintendo_3ds' || !report.root_token || busy) return;
+    if (!selectedPath || report?.detected_target !== 'nintendo_3ds' || !report.root_token || busy || !auraUpdate.canCopy) return;
+    const sdOnly = auraUpdate.current;
     auraStageBusy = true;
     auraStageNotice = null;
     auraStageError = null;
     try {
-      await stageAura3dsToSd(selectedPath,report.root_token,launchers.map(f=>f.path+':'+f.status));
+      await stageAura3dsToSd(selectedPath,report.root_token,launchers.map(f=>f.review??''));
       await selectCard(selectedPath, targetOverride);
-      auraStageNotice = `Aura ${auraVersion} copied and verified. Open Aura on the 3DS. For a first install or a build before DEV 2, use FBI → SD → cias → Aura.cia.`;
+      softwareStatusRefreshKey++;
+      auraStageNotice = sdOnly ? 'SD files verified. Your HOME Menu app is already current.' : `Aura ${auraVersion} copied and verified. Open Aura on the 3DS. For a first install or a build before DEV 2, use FBI → SD → cias → Aura.cia.`;
 
     } catch (err) {
       auraStageError = err instanceof Error ? err.message : String(err);
@@ -717,6 +720,7 @@
           <Icon name="refresh" size={16}/>
         </button>
       </div>
+      <div class="device-scroll">
       <nav aria-label="Connected devices">
         {#each cards as vol (vol.path)}
           {@const active = vol.path === selectedPath && activeTab !== 'push3ds'}
@@ -747,11 +751,12 @@
           {/each}
         </details>
       {/if}
+      </div>
       <div class="rail-head">Other connections</div>
       <button class="utility" class:active={activeTab === 'push3ds'} aria-current={activeTab === 'push3ds' ? 'page' : undefined} disabled={busy}
         onclick={() => activeTab = 'push3ds'}><Icon name="wifi"/> Air Sync</button>
       {#if $sharedAir}<button class="utility" onclick={clearAir}><Icon name="x"/> Clear shared key</button>{/if}
-      <button class="utility" disabled={busy} onclick={()=>openGames(selectedVolume?.path)}><Icon name="swap"/> Transfers {#if queuedGames}<span class="alert-count">{queuedGames}</span>{/if}</button>
+      <button class="utility" disabled={busy} onclick={()=>openGames(activeTab==='push3ds'?'air':selectedVolume?.path)}><Icon name="swap"/> Transfers {#if queuedGames}<span class="alert-count">{queuedGames}</span>{/if}</button>
       <div class="spacer"></div>
       <button class="utility" disabled={busy} onclick={()=>showReleases=true}><Icon name="download"/> Lens updates</button>
       <button class="utility" disabled={busy} onclick={()=>support={
@@ -811,7 +816,7 @@
           {#each pages as tab}
             {#if tab !== 'switcher' || canUseSwitcher}
               <button class:chosen={activeTab === tab} aria-current={activeTab === tab ? 'page' : undefined}
-                onclick={() => handleOpenBrowse(tab)}>{tabs[tab]}{#if tab==='software' && report.target==='nintendo_3ds' && auraUpdate.attention}<span class="alert-count" aria-label="Aura update available">1</span>{/if}{#if tab === 'overview' && report.warnings.length && activeTab !== tab}<span class="alert-count" aria-label={report.warnings.length + ' alerts'}>{report.warnings.length}</span>{/if}</button>
+                onclick={() => handleOpenBrowse(tab)}>{tabs[tab]}{#if tab==='software' && report.target==='nintendo_3ds' && auraUpdate.attention}<span class="alert-count" aria-label={auraUpdate.label}>1</span>{/if}{#if tab === 'overview' && report.warnings.length && activeTab !== tab}<span class="alert-count" aria-label={report.warnings.length + ' alerts'}>{report.warnings.length}</span>{/if}</button>
             {/if}
           {/each}
         </nav>
@@ -884,6 +889,9 @@
       {/key}
     {:else if !selectedPlan && activeTab === 'overview' && canUseBrowse}
       {#key selectedPath}
+        {#if launcherIssue}
+          <div class="aura-alert" role="status"><div>{launcherIssue}</div><Button disabled={busy} onclick={()=>softwareStatusRefreshKey++}>Try again</Button></div>
+        {/if}
         {#if report.target==='nintendo_3ds' && auraUpdate.attention}
           <div class="aura-alert">
             <img src="/previews/aura-3ds.svg" alt="" />
@@ -1018,10 +1026,14 @@
   onChanged={path=>{void refreshVolumes(false);if(path===selectedPath)void loadInventory(path)}}/>
 <Modal open={confirmAura} title="Review Aura files" onclose={() => confirmAura = false}>
   <AuraChanges files={launchers}/>
-  <p>Copy Aura and its DS bridge to <strong>{targetName}</strong>?</p>
-  <p class="mono">{selectedPath}</p>
-  <p>Matching Aura files may be replaced. Keep a backup before you continue.</p>
-  <Button variant="primary" disabled={busy||checkingLaunchers||auraUpdate.blocked||launchers.some(f=>f.status==='unknown')||!launchers.length} onclick={stageAura}>{auraUpdate.pending||auraUpdate.restart||auraUpdate.current?'Copy again to':'Copy Aura to'} {targetName}</Button>
+  {#if auraUpdate.canCopy}
+    <p>Copy Aura and its DS bridge to <strong>{targetName}</strong>?</p>
+    <p class="mono">{selectedPath}</p>
+    <p>Existing Aura files may be replaced. Keep a backup before you continue.</p>
+    <Button variant="primary" disabled={busy||checkingLaunchers} onclick={stageAura}>Copy Aura to {targetName}</Button>
+  {:else}
+    <Button variant="primary" onclick={()=>confirmAura=false}>Done</Button>
+  {/if}
 </Modal>
 
 <Modal open={packOpen} title="Tau Omega Target Pack Manifests (D-029)" onclose={() => (packOpen = false)}>
@@ -1062,6 +1074,8 @@
   button {color:inherit;background:none;border:none;padding:0;cursor:pointer;font:inherit}
   button:disabled {opacity:.55;cursor:default}
   .brand,.rail-head,.utility,.volume,.controls,.exit {display:flex;align-items:center;gap:12px}
+  .device-scroll {min-height:120px;overflow-y:auto;scrollbar-width:thin}
+  aside > :global(*:not(.device-scroll,.spacer)) {flex-shrink:0}
   .brand {font-size:18px;font-weight:720;letter-spacing:-.03em;padding-left:9px;gap:7px}
   .dev-label {font:700 11px/1.5 ui-monospace,monospace;letter-spacing:.04em;color:#16332d;background:#b3f5c9;padding:2px 6px;border-radius:5px}
   .brand small {margin-left:auto;font:500 11px ui-monospace,monospace;letter-spacing:0;color:var(--note)}
@@ -1134,7 +1148,17 @@
     .shell:not(.guided) {--ink:#f3f8f6;--note:#b2c7bf;--rail:#14211e;--paper:#1b2926;--rule:#384c45;--purple:#bbb6ff;--orange:#ffb184}
     .volume.active,.utility.active,.black {background:#324e46}
   }
+  @media (max-height:820px) {
+    aside {padding-block:14px}
+    .rail-head {margin-block:13px 6px}
+    .volume {min-height:60px;padding-block:6px}
+    .volume img {width:42px}
+    .utility {padding-block:8px;margin-bottom:2px}
+    .spacer {min-height:12px}
+  }
   @media (max-width:1000px) {
+    .brand {font-size:16px;flex-wrap:wrap}
+    .brand small {margin-left:0}
     .volume img {width:38px}
     .volume strong {font-size:14px}
     .volume small {font-size:11px}

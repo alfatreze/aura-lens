@@ -22,7 +22,7 @@ static VOLUME_LOCKS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 pub(crate) struct VolumeWriteGuard {
     canon_path: PathBuf,
     // Keep an exclusive host-side advisory lock until the last mutation finishes.
-    _lock: File,
+    lock: File,
 }
 
 impl VolumeWriteGuard {
@@ -64,7 +64,7 @@ impl VolumeWriteGuard {
                 card_path.display()
             ));
         }
-        Ok(Self { canon_path: canon, _lock: lock })
+        Ok(Self { canon_path: canon, lock })
     }
 }
 
@@ -73,6 +73,9 @@ impl Drop for VolumeWriteGuard {
         if let Some(locks) = VOLUME_LOCKS.get()
             && let Ok(mut set) = locks.lock()
         {
+            // Release before advertising availability, even if a spawned child
+            // still has a duplicate of the descriptor during fork/exec.
+            let _ = self.lock.unlock();
             set.remove(&self.canon_path);
         }
     }
@@ -176,11 +179,20 @@ fn collect_files(
         *remaining = remaining.checked_sub(1).ok_or("Backup scan exceeded the entry limit.")?;
         let entry = entry_res
             .map_err(|e| format!("Failed iterating {}: {e}", root.display()))?;
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let name = entry.file_name().into_string()
+            .map_err(|_| format!("Rename the non-UTF-8 entry in {} before backup.", root.display()))?;
+        if name.contains('\\') {
+            return Err(format!("Rename /{name} before backup. Backslashes are not supported."));
+        }
         if should_skip_backup_entry(&name) {
             continue;
         }
         let path = entry.path();
+        if root == base && ["backup-state.json", "backup-manifest.json"].iter().any(|file| {
+            ["", ".bak", ".part"].iter().any(|suffix| name.eq_ignore_ascii_case(&format!("{file}{suffix}")))
+        }) {
+            return Err(format!("Move or rename /{name} before backup. Lens needs this name for backup records."));
+        }
         let meta = fs::symlink_metadata(&path)
             .map_err(|e| format!("Failed reading metadata for {}: {e}", path.display()))?;
         if meta.file_type().is_symlink() {
@@ -249,6 +261,8 @@ struct BackupManifestFileEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct BackupManifestDoc {
     source_card: String,
+    #[serde(default)]
+    source_id: Option<String>,
     backup_mode: BackupMode,
     created_unix: u64,
     files_copied: u64,
@@ -263,6 +277,8 @@ struct BackupManifestDoc {
 struct BackupStateDoc {
     schema_version: u32,
     source_card: String,
+    #[serde(default)]
+    source_id: Option<String>,
     backup_mode: BackupMode,
     updated_unix: u64,
     #[serde(default)]
@@ -323,6 +339,7 @@ pub fn is_large_game_binary(rel: &Path) -> bool {
 }
 
 struct PausedSnapshot<'a> {
+    source_id: &'a str,
     backup_mode: BackupMode,
     files_copied: u64,
     files_verified: u64,
@@ -356,8 +373,9 @@ fn save_paused_report(
         paused_reason: Some(paused_reason),
     };
     let doc = BackupStateDoc {
-        schema_version: 2,
+        schema_version: 3,
         source_card: canon_card.display().to_string(),
+        source_id: Some(snap.source_id.to_owned()),
         backup_mode: snap.backup_mode,
         updated_unix: unix_timestamp(),
         registered_temps: snap.registered_temps.to_vec(),
@@ -408,7 +426,7 @@ impl<F: FnMut(ProgressEvent)> StreamTracker<'_, F> {
 
 fn stream_copy_file<F: FnMut(ProgressEvent)>(
     src: &Path,
-    tmp_dest: &Path,
+    temp: tempfile::NamedTempFile,
     dest: &Path,
     file_size: u64,
     buf: &mut [u8],
@@ -417,7 +435,7 @@ fn stream_copy_file<F: FnMut(ProgressEvent)>(
     tracker.emit(0, file_size);
 
     let mut reader = File::open(src)?;
-    let mut writer = File::create_new(tmp_dest)?;
+    let (mut writer, tmp_dest) = temp.into_parts();
     let mut hasher = Sha256::new();
     let mut file_done = 0u64;
 
@@ -456,7 +474,7 @@ fn stream_copy_file<F: FnMut(ProgressEvent)>(
         .map(|b| format!("{b:02x}"))
         .collect();
 
-    let (staged_len, staged_sha) = stream_file_sha256_and_len(tmp_dest, buf)?;
+    let (staged_len, staged_sha) = stream_file_sha256_and_len(&tmp_dest, buf)?;
     if staged_len != file_size || staged_sha != src_sha {
         return Err(std::io::Error::new(
             ErrorKind::InvalidData,
@@ -464,7 +482,7 @@ fn stream_copy_file<F: FnMut(ProgressEvent)>(
         ));
     }
 
-    fs::rename(tmp_dest, dest)?;
+    tmp_dest.persist(dest).map_err(|e| e.error)?;
 
     let (final_len, final_sha) = stream_file_sha256_and_len(dest, buf)?;
     if final_len != file_size || final_sha != src_sha {
@@ -478,9 +496,20 @@ fn stream_copy_file<F: FnMut(ProgressEvent)>(
     Ok(src_sha)
 }
 
+// Prefer the volume UUID digest when available. BSD device numbers can
+// change when the same card is remounted. Folders use the device and inode.
+fn backup_source_id(card: &Path) -> Result<String, String> {
+    let token = aura_lens_core::inspect::root_token(card).map_err(|e| e.message)?;
+    Ok(match token.split_once('.') {
+        Some((_, uuid)) => format!("volume-{uuid}"),
+        None => token,
+    })
+}
+
 fn validate_and_bind_resume_folder(
     backup_dir: &Path,
     canon_card: &Path,
+    source_id: &str,
     mode: BackupMode,
 ) -> Result<(Vec<String>, BTreeMap<String, String>), String> {
     let expected_card = canon_card.display().to_string();
@@ -507,6 +536,11 @@ fn validate_and_bind_resume_folder(
                     "Backup folder belongs to a different source card ('{}', expected '{}').",
                     state.source_card, expected_card
                 ));
+            }
+            if (state.schema_version >= 3 && state.source_id.is_none())
+                || state.source_id.as_deref().is_some_and(|id| id != source_id)
+            {
+                return Err("The card at this location changed. Reconnect the original card or start a new backup.".into());
             }
             if state.backup_mode != mode {
                 return Err(format!(
@@ -536,6 +570,9 @@ fn validate_and_bind_resume_folder(
                     "Backup manifest belongs to a different source card ('{}', expected '{}').",
                     manifest.source_card, expected_card
                 ));
+            }
+            if manifest.source_id.as_deref().is_some_and(|id| id != source_id) {
+                return Err("The card at this location changed. Reconnect the original card or start a new backup.".into());
             }
             if manifest.backup_mode != mode {
                 return Err(format!(
@@ -623,15 +660,23 @@ where
         return Err("Backup destination cannot be inside the SD card itself.".into());
     }
 
-    let mut existing_digests = BTreeMap::new();
-    let backup_dir = if resume_existing {
+    if resume_existing && canon_card.starts_with(&canon_dest) {
+        return Err("A resumed backup cannot contain the source card.".into());
+    }
+
+    // Prevent Lens writers/eject during a snapshot, including other processes.
+    // Read-only backups are also available for unrecognised cards.
+    let _source_guard = VolumeWriteGuard::lock_for_eject(&canon_card)?;
+    let source_id = backup_source_id(&canon_card)?;
+    let _destination_guard = resume_existing.then(|| VolumeWriteGuard::lock_for_eject(&canon_dest)).transpose()?;
+    let mut backup_dir = canon_dest.clone();
+    let mut existing_digests = if resume_existing {
         let (reg_temps, digests) =
-            validate_and_bind_resume_folder(&canon_dest, &canon_card, mode)?;
+            validate_and_bind_resume_folder(&canon_dest, &canon_card, &source_id, mode)?;
         clean_registered_backup_temps(&canon_dest, &reg_temps)?;
-        existing_digests = digests;
-        canon_dest.clone()
+        digests
     } else {
-        canon_dest.join(format!("aura-lens-backup-{}", unix_timestamp()))
+        BTreeMap::new()
     };
 
     let mut all_files = Vec::new();
@@ -659,8 +704,8 @@ where
 
     for (idx, (src, rel, size)) in files.iter().enumerate() {
         let rel_str = rel.to_string_lossy().replace('\\', "/");
-        let dest = backup_dir.join(rel);
         let verified_sha_opt = if resume_existing {
+            let dest = resolve_confined_card_path(&backup_dir, &rel_str)?;
             match fs::symlink_metadata(&dest) {
                 Ok(m) if !m.file_type().is_symlink() && m.is_file() && m.len() == *size => {
                     match (
@@ -709,6 +754,7 @@ where
                 &backup_dir,
                 &canon_card,
                 PausedSnapshot {
+                    source_id: &source_id,
                     backup_mode: mode,
                     files_copied: 0,
                     files_verified,
@@ -727,14 +773,19 @@ where
     }
 
     if !resume_existing {
-        fs::create_dir_all(&backup_dir)
-            .map_err(|e| format!("Failed creating backup folder: {e}"))?;
+        // An existing backup (or symlink) must never be reused by a new job.
+        backup_dir = tempfile::Builder::new()
+            .prefix(&format!("aura-lens-backup-{}-", unix_timestamp()))
+            .tempdir_in(&canon_dest)
+            .map_err(|e| format!("Failed creating backup folder: {e}"))?
+            .keep();
     }
 
     // Persist bound backup-state.json before copying files so any crash/pause identifies card, mode & temps.
     let initial_state = BackupStateDoc {
-        schema_version: 2,
+        schema_version: 3,
         source_card: canon_card.display().to_string(),
+        source_id: Some(source_id.clone()),
         backup_mode: mode,
         updated_unix: unix_timestamp(),
         registered_temps: Vec::new(),
@@ -779,7 +830,7 @@ where
     for (offset, idx) in pending_indices.into_iter().enumerate() {
         let (src, rel, size) = &files[idx];
         let rel_str = rel.to_string_lossy().replace('\\', "/");
-        let dest = backup_dir.join(rel);
+        let dest = resolve_confined_card_path(&backup_dir, &rel_str)?;
         if let Some(parent) = dest.parent()
             && let Err(e) = fs::create_dir_all(parent)
         {
@@ -788,6 +839,7 @@ where
                 &backup_dir,
                 &canon_card,
                 PausedSnapshot {
+                    source_id: &source_id,
                     backup_mode: mode,
                     files_copied,
                     files_verified,
@@ -803,31 +855,24 @@ where
             ));
         }
 
-        let tmp_name = format!(
-            ".{}.{}.dsdoc.tmp",
-            dest.file_name().and_then(|n| n.to_str()).unwrap_or("file"), std::process::id()
-        );
-        let tmp_rel = match rel.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => {
-                format!("{}/{tmp_name}", parent.to_string_lossy().replace('\\', "/"))
-            }
-            _ => tmp_name.clone(),
-        };
-        let tmp_dest = dest
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join(&tmp_name);
-
-        if !registered_temps.contains(&tmp_rel) {
-            registered_temps.push(tmp_rel.clone());
-        }
+        let temp = tempfile::Builder::new()
+            .prefix(".lens-")
+            .suffix(".dsdoc.tmp")
+            .tempfile_in(dest.parent().unwrap_or(&backup_dir))
+            .map_err(|e| format!("Failed creating a temporary backup file for {}: {e}", rel.display()))?;
+        let tmp_rel = temp.path().strip_prefix(&backup_dir)
+            .map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
+        registered_temps.push(tmp_rel.clone());
         let mid_state = BackupStateDoc {
-            schema_version: 2,
+            schema_version: 3,
             source_card: canon_card.display().to_string(),
+            source_id: Some(source_id.clone()),
             backup_mode: mode,
             updated_unix: unix_timestamp(),
             registered_temps: registered_temps.clone(),
-            file_digests: existing_digests.clone(),
+            // Resuming re-hashes *both* files. Avoid reserializing the
+            // entire growing digest index after each copy (quadratic I/O).
+            file_digests: BTreeMap::new(),
             report: BackupReport {
                 backup_dir: backup_dir.display().to_string(),
                 backup_mode: mode,
@@ -843,7 +888,7 @@ where
                 paused_reason: None,
             },
         };
-        let _ = write_backup_state_doc(&backup_dir, &mid_state);
+        write_backup_state_doc(&backup_dir, &mid_state)?;
 
         let mut tracker = StreamTracker {
             start: run_start,
@@ -858,10 +903,10 @@ where
         };
 
         let copied_sha =
-            match stream_copy_file(src, &tmp_dest, &dest, *size, &mut buf, &mut tracker) {
+            match stream_copy_file(src, temp, &dest, *size, &mut buf, &mut tracker) {
                 Ok(sha) => sha,
                 Err(e) => {
-                    let _ = fs::remove_file(&tmp_dest);
+                    registered_temps.clear();
                     let reason = format!(
                         "Backup paused on {} ({e}). Free up space if needed and click Resume Backup.",
                         rel.display()
@@ -870,6 +915,7 @@ where
                         &backup_dir,
                         &canon_card,
                         PausedSnapshot {
+                            source_id: &source_id,
                             backup_mode: mode,
                             files_copied,
                             files_verified,
@@ -900,8 +946,12 @@ where
     }
 
     let manifest_path = backup_dir.join("backup-manifest.json");
+    if backup_source_id(&canon_card)? != source_id {
+        return Err("The source changed during backup. Reconnect the original card and resume.".into());
+    }
     let manifest_doc = BackupManifestDoc {
         source_card: canon_card.display().to_string(),
+        source_id: Some(source_id.clone()),
         backup_mode: mode,
         created_unix: unix_timestamp(),
         files_copied,
@@ -2444,6 +2494,74 @@ mod tests {
     }
 
     #[test]
+    fn new_backups_are_independent_and_checkpoint_size_does_not_grow_with_hashes() {
+        let card = tempdir().unwrap();
+        let parent = tempdir().unwrap();
+        fs::write(card.path().join("game.sav"), b"original").unwrap();
+        let first = backup_card(card.path(), parent.path(), BackupMode::Full, |_| {}).unwrap();
+        fs::write(card.path().join("game.sav"), b"updated").unwrap();
+        fs::write(card.path().join("other.sav"), b"progress").unwrap();
+        let mut checked = false;
+        let second = backup_card(card.path(), parent.path(), BackupMode::Full, |ev| {
+            assert!(VolumeWriteGuard::acquire(card.path()).is_err());
+            if ev.current == 2 {
+                let checkpoint = fs::read_dir(parent.path()).unwrap()
+                    .map(|entry| entry.unwrap().path().join("backup-state.json"))
+                    .find(|path| path.is_file()).unwrap();
+                let state: BackupStateDoc = serde_json::from_slice(&fs::read(checkpoint).unwrap()).unwrap();
+                assert!(state.file_digests.is_empty());
+                assert_eq!(state.registered_temps.len(), 1);
+                assert!(state.source_id.is_some());
+                checked = true;
+            }
+        }).unwrap();
+        assert!(checked);
+        assert_ne!(first.backup_dir, second.backup_dir);
+        assert_eq!(fs::read(Path::new(&first.backup_dir).join("game.sav")).unwrap(), b"original");
+        let manifest: BackupManifestDoc = serde_json::from_slice(
+            &fs::read(second.manifest_path.unwrap()).unwrap()).unwrap();
+        assert_eq!(manifest.files.len(), 2);
+    }
+
+    #[test]
+    fn backup_refuses_metadata_collisions_before_creating_a_folder() {
+        let card = tempdir().unwrap();
+        let parent = tempdir().unwrap();
+        for name in ["BACKUP-Manifest.json", "backup-state.json.part", "backup-state.json.bak"] {
+            fs::write(card.path().join(name), b"progress").unwrap();
+            assert!(backup_card(card.path(), parent.path(), BackupMode::Full, |_| {}).is_err());
+            assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 0);
+            fs::remove_file(card.path().join(name)).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resume_refuses_redirected_backup_parents_and_replaced_cards() {
+        let root = tempdir().unwrap();
+        let card = root.path().join("card");
+        fs::create_dir_all(card.join("saves")).unwrap();
+        fs::write(card.join("saves/game.sav"), b"first").unwrap();
+        let report = backup_card(&card, root.path(), BackupMode::Full, |_| {}).unwrap();
+        let backup = PathBuf::from(report.backup_dir);
+        let external = root.path().join("external");
+        fs::rename(backup.join("saves"), &external).unwrap();
+        std::os::unix::fs::symlink(&external, backup.join("saves")).unwrap();
+        fs::write(card.join("saves/game.sav"), b"second").unwrap();
+        assert!(resume_backup_card(&card, &backup, BackupMode::Full, |_| {}).is_err());
+        assert_eq!(fs::read(external.join("game.sav")).unwrap(), b"first");
+        fs::remove_file(backup.join("saves")).unwrap();
+        fs::rename(&external, backup.join("saves")).unwrap();
+
+        fs::rename(&card, root.path().join("ejected")).unwrap();
+        fs::create_dir_all(card.join("saves")).unwrap();
+        fs::write(card.join("saves/game.sav"), b"unrelated").unwrap();
+        let error = resume_backup_card(&card, &backup, BackupMode::Full, |_| {}).unwrap_err();
+        assert!(error.contains("original card"));
+        assert_eq!(fs::read(backup.join("saves/game.sav")).unwrap(), b"first");
+    }
+
+    #[test]
     fn resume_backup_skips_completed_files_and_cleans_tmp_files() {
         let root = tempdir().unwrap();
         let card = root.path().join("card");
@@ -2471,6 +2589,7 @@ mod tests {
         let state = BackupStateDoc {
             schema_version: 2,
             source_card: canon_card.display().to_string(),
+            source_id: None, // Older checkpoints only carried the path.
             backup_mode: BackupMode::Full,
             updated_unix: 1,
             registered_temps: vec![".b.bin.dsdoc.tmp".into()],
